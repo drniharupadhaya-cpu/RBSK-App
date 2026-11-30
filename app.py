@@ -1044,6 +1044,7 @@ elif menu == "2. Child Screening":
         "[Disease] Skin Conditions",
         "[Disease] Ptosis",
         "[Disease] Otitis Media",
+        "[Disease] Cancer",
         "[Disease] Septicemia",
         "[Disease] LBW",
         "[Disease] Kidney stones/ disease",
