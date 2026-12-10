@@ -1062,6 +1062,7 @@ elif menu == "2. Child Screening":
         "[Disease] Squint eyes",
         "[Disease] Intestinal obstruction",
         "[Delay] Vision Impairment",
+        "[Delay] CEREBRAL PALSY",
         "[Delay] Hearing Impairment",
         "[Delay] Neuro-motor Impairment",
         "[Delay] Motor Delay",
