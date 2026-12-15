@@ -1055,6 +1055,8 @@ elif menu == "2. Child Screening":
         "[Disease] Reactive Airways Disease",
         "[Disease] Nephrotic syndrome",
         "[Disease] Fecolith / intestinal infection",
+        "[Disease] Inguinal hernia",
+        "[Disease] Umbilical hernia",
         "[Disease] Convulsive Disorders",
         "[Disease] Jaundice",
         "[Disease] Pterygium",
