@@ -1,14 +1,10 @@
 streamlit
 pandas
 gspread==5.12.4
-oauth2client
 google-auth
 fpdf2
 plotly
 reportlab
 Pillow
 openpyxl
-matplotlib
-google-api-python-client
-google-auth-httplib2
 uharfbuzz

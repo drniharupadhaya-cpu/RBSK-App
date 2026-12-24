@@ -3,35 +3,47 @@ import pandas as pd
 from datetime import date, datetime
 import gspread
 import json
-from fpdf import FPDF
 import tempfile
 import os
 import time
 import datetime
 from io import BytesIO
-from reportlab.pdfgen import canvas
-from reportlab.lib.pagesizes import A4
-from reportlab.lib import colors
-import plotly.express as px
 import numpy as np # Added globally for maximum speed
 
 # ==========================================
 # MASTER DATA ENGINE (Optimized for Speed & Multiple Users)
 # ==========================================
-# 🚀 FIX 1: Removed ttl=600 so memory never auto-wipes while users are typing!
-@st.cache_data()
-def get_daily_logs():
+# Memory fix: bounded cache (max_entries only, no ttl: manual Sync refresh, per staff workflow) so stale copies are evicted
+# instead of accumulating forever on Streamlit Community Cloud (~1 GB limit).
+# Only the two source frames are cached; the combined frame is built on
+# demand below so the cache does not hold a third, duplicated copy.
+@st.cache_data(max_entries=1)
+def _get_daily_logs_cached():
     """Fetches daily screenings ONCE and shares it with Modules 1, 3, and 12."""
     try:
         aw = pd.DataFrame(spreadsheet.worksheet("daily_screenings_aw").get_all_records())
         sch = pd.DataFrame(spreadsheet.worksheet("daily_screenings_schools").get_all_records())
-        
+
         if not aw.empty: aw['Location_Type'] = 'Anganwadi'
         if not sch.empty: sch['Location_Type'] = 'School'
-        
-        return aw, sch, pd.concat([aw, sch], ignore_index=True)
+
+        return aw, sch
     except:
-        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
+
+def get_daily_logs():
+    aw, sch = _get_daily_logs_cached()
+    if aw.empty and sch.empty:
+        return aw, sch, pd.DataFrame()
+    return aw, sch, pd.concat([aw, sch], ignore_index=True)
+
+# Existing callers use get_daily_logs.clear() after saving records.
+get_daily_logs.clear = _get_daily_logs_cached.clear
+
+@st.cache_data(max_entries=1)
+def get_cmtc_referral_df():
+    """Cached CMTC referral table (was re-fetched uncached on every rerun)."""
+    return pd.DataFrame(spreadsheet.worksheet("cmtc_referral").get_all_records())
 
 def get_age(dob_str):
     try:
@@ -96,10 +108,15 @@ current_role = st.session_state.get("role", "Admin")
 # ==========================================
 # GLOBAL PDF ENGINE: OFFICIAL RBSK FORMAT
 # ==========================================
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.ttfonts import TTFont
-
 def generate_refer_card(data):
+    # Imported here, not at module top, so reportlab is only loaded when a
+    # referral card is actually generated (saves memory for every session).
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+
     buffer = BytesIO()
     c = canvas.Canvas(buffer, pagesize=A4)
     width, height = A4
@@ -200,15 +217,17 @@ def generate_refer_card(data):
 # ==========================================
 # DATABASE CONNECTION (Zero-Lag Optimized)
 # ==========================================
-@st.cache_resource(ttl=1800)
+@st.cache_resource(ttl=1800, max_entries=1)
 def get_spreadsheet():
     creds_dict = json.loads(st.secrets["gcp_service_account"])
     client = gspread.service_account_from_dict(creds_dict)
     sheet_url = "https://docs.google.com/spreadsheets/d/1i5wAkI7k98E80qhHRe6xQOhF4Qj9Z0DH8wjPsQ7gRZc/edit?gid=2111634358#gid=2111634358"
     return client.open_by_url(sheet_url)
 
-# 🚀 FIX 1: Removed ttl=600 so memory never auto-wipes while users are typing!
-@st.cache_data()
+# Memory fix: this loads 12 worksheets (incl. all students) as all-string
+# DataFrames. max_entries bounds retained copies; no ttl, so no
+# mid-session auto-refresh. Sidebar "Sync Latest Cloud Data" refreshes.
+@st.cache_data(max_entries=1)
 def load_all_data():
     sheet = get_spreadsheet()
     def safe_load(tab_name, retries=3):
@@ -288,7 +307,7 @@ if current_role == "Admin":
         except IndexError:
             st.sidebar.error("⚠️ Could not find the 'TEAM' column in one of the master sheets. Please check your Google Sheet headers!")
 
-    @st.cache_data()
+    @st.cache_data(max_entries=1)
     def get_today_stats():
         try:
             today_str = str(datetime.date.today())
@@ -907,7 +926,7 @@ elif menu == "1. Daily Tour Plan":
         # ==========================================
         st.markdown("#### ⚖️ Nutrition: SAM/MAM Triage & Recovery")
         try:
-            df_cmtc = pd.DataFrame(spreadsheet.worksheet("cmtc_referral").get_all_records())
+            df_cmtc = get_cmtc_referral_df()
             df_cmtc = df_cmtc.loc[:, ~df_cmtc.columns.str.contains('^Unnamed')]
 
             if not df_cmtc.empty and 'Status' in df_cmtc.columns and 'Current Status' in df_cmtc.columns:
@@ -1159,7 +1178,7 @@ elif menu == "2. Child Screening":
             else: return "Normal"
 
     # 🚀 Fixed-Cycle Background Checker
-    @st.cache_data(ttl=60)
+    @st.cache_data(ttl=60, max_entries=20)
     def get_recent_screenings(sheet_name, inst_name):
         try:
             records = spreadsheet.worksheet(sheet_name).get_all_values()
@@ -1613,7 +1632,7 @@ elif menu == "2. Child Screening":
         with c_col2:
             view_category = st.radio("Select View Category:", ["👶 Anganwadis", "🏫 Schools"], horizontal=True)
             
-        @st.cache_data(ttl=300)
+        @st.cache_data(ttl=300, max_entries=4)
         def fetch_master_and_build_coverage(team_id, v_category):
             # 1. Configuration Check
             if v_category == "👶 Anganwadis":
@@ -1627,9 +1646,11 @@ elif menu == "2. Child Screening":
                 daily_sheet = "daily_screenings_schools"
                 status_idx = 10
                 
-            try:
-                master_raw = pd.DataFrame(spreadsheet.worksheet(master_sheet_name).get_all_records())
-            except:
+            # Reuse the master frames load_all_data() already fetched
+            # (same sheets: "aw new data" / "1240315 ALL STUDENTS NAMES")
+            # instead of downloading a second full copy.
+            master_raw = df_aw_master if v_category == "👶 Anganwadis" else df_all_students
+            if master_raw.empty:
                 return pd.DataFrame()
                 
             # Find the exact columns
@@ -2663,7 +2684,7 @@ elif menu == "4. Visual Analysis":
 elif menu == "5. HBNC Newborn Visit":
     render_header("HBNC Newborn Visit", "Track physical visits and telephonic Techo consultations", "👶", "#f472b6")
     
-    @st.cache_data(ttl=600)
+    @st.cache_data(ttl=600, max_entries=1)
     def get_hbnc_logs():
         try: return pd.DataFrame(spreadsheet.worksheet("hbnc_screenings").get_all_records())
         except: return pd.DataFrame()
@@ -3816,7 +3837,8 @@ elif menu == "11. Annual FY Planner":
         ]
         
         df_schedule = pd.DataFrame(schedule_data)
-        
+
+        import plotly.express as px
         fig_gantt = px.timeline(
             df_schedule, x_start="Start", x_end="Finish", y="Task", color="Category",
             color_discrete_map={
@@ -3931,12 +3953,10 @@ elif menu == "12. Automated State Report":
 
     # 🚀 Fetch Master Mapping globally so both tabs run lightning fast!
     with st.spinner("Synchronizing Master Team Databases..."):
-        try:
-            master_aw = pd.DataFrame(spreadsheet.worksheet("aw new data").get_all_records())
-            master_sch = pd.DataFrame(spreadsheet.worksheet("1240315 ALL STUDENTS NAMES").get_all_records())
-        except:
-            master_aw = pd.DataFrame()
-            master_sch = pd.DataFrame()
+        # Memory fix: reuse the master frames load_all_data() already
+        # fetched instead of re-downloading both sheets on every rerun.
+        master_aw = df_aw_master
+        master_sch = df_all_students
 
         # 🚀 THE FIX: Strict Matching Priority
         def find_m_col(df, keys):
@@ -4548,7 +4568,7 @@ elif menu == "16. CMTC Inpatient Tracker":
     render_header("CMTC Inpatient Ward", "Track 14-day SAM/MAM admissions, daily weights, and discharges", "🏥", "#ef4444")
     
     # --- CACHE & DATA FETCH ---
-    @st.cache_data(ttl=600)
+    @st.cache_data(ttl=600, max_entries=1)
     def get_cmtc_ward_data():
         try: 
             raw = spreadsheet.worksheet("cmtc_admissions").get_all_records()
@@ -4758,7 +4778,7 @@ elif menu == "14. TECHO Entry Queue":
     st.info("⚡ Auto-Sync Engine: Select your location first, then upload your TECHO export file to match and clear!")
 
     # 🚀 THE FIX: MEMORY CACHE TO STOP READ ERRORS
-    @st.cache_data(ttl=600)
+    @st.cache_data(ttl=600, max_entries=2)
     def get_techo_queue_data(sheet_name):
         try:
             return spreadsheet.worksheet(sheet_name).get_all_records()
@@ -4987,26 +5007,18 @@ elif menu == "15. Clinical & IFA Tracker":
     render_header("Clinical Operations", "Referrals, Inventory & Monitoring", "🏥", "#0ea5e9")
     
     # --- CACHING FUNCTIONS ---
-    @st.cache_data(ttl=600)
     def get_master_lists():
-        try:
-            aw_df = pd.DataFrame(spreadsheet.worksheet("aw new data").get_all_records())
-        except:
-            aw_df = pd.DataFrame()
-            
-        try:
-            sch_df = pd.DataFrame(spreadsheet.worksheet("1240315 ALL STUDENTS NAMES").get_all_records())
-        except:
-            sch_df = pd.DataFrame()
-            
-        return aw_df, sch_df
+        # Memory fix: these are the same sheets load_all_data() already
+        # fetched ("aw new data" / "1240315 ALL STUDENTS NAMES"); caching
+        # them again here held a second full copy of both master tables.
+        return df_aw_master, df_all_students
 
-    @st.cache_data(ttl=600)
+    @st.cache_data(ttl=600, max_entries=1)
     def get_cmtc_data():
         try: return spreadsheet.worksheet("cmtc_referral").get_all_records()
         except: return []
 
-    @st.cache_data(ttl=600)
+    @st.cache_data(ttl=600, max_entries=1)
     def get_ifa_data():
         try: return pd.DataFrame(spreadsheet.worksheet("ifa_inventory").get_all_records())
         except: return pd.DataFrame()
