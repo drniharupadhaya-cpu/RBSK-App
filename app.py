@@ -273,8 +273,13 @@ MODULE_TABS = {
 }
 
 @st.cache_data(max_entries=6)
-def load_tab(tab_name):
-    """Fetch ONE worksheet (same parsing/429-retry as the old boot loader)."""
+def load_tab(tab_name, _sync_generation=0):
+    """Fetch ONE worksheet (same parsing/429-retry as the old boot loader).
+
+    _sync_generation is part of the cache key: bumping it for one tab
+    refetches only that tab for this session, instead of clearing every
+    cache for every user (the old global st.cache_data.clear()).
+    """
     sheet = get_spreadsheet()
     retries = 3
     for attempt in range(retries):
@@ -315,6 +320,38 @@ df_aw = df_students = df_schools = pd.DataFrame()
 selected_team = "District Admin (All Teams)"
 today_stats_placeholder = None
 
+def _tab_sync_generation(tab_name):
+    """Per-session generation counter for one worksheet tab."""
+    return st.session_state.get("_tab_sync_generations", {}).get(tab_name, 0)
+
+def _module_sync_generation(menu_choice):
+    """Per-session generation counter for a module's own cached loaders."""
+    return st.session_state.get("_module_sync_generations", {}).get(menu_choice, 0)
+
+def clear_module_caches(menu_choice):
+    """Targeted Sync: refetch only the current module's data.
+
+    Bumps the generation for this module's boot tabs and its in-module
+    cached loaders, and clears the shared daily-logs cache (2 tabs,
+    also feeds the Screened Today counter). Other modules' tabs, other
+    users' sessions, login/session_state and form state are untouched.
+    No TTL is added; refresh still happens only on manual Sync.
+    """
+    tab_gens = dict(st.session_state.get("_tab_sync_generations", {}))
+    for var_name in MODULE_TABS.get(menu_choice, ()):
+        tab_name = TAB_SOURCES[var_name]
+        tab_gens[tab_name] = tab_gens.get(tab_name, 0) + 1
+    st.session_state["_tab_sync_generations"] = tab_gens
+    module_gens = dict(st.session_state.get("_module_sync_generations", {}))
+    module_gens[menu_choice] = module_gens.get(menu_choice, 0) + 1
+    st.session_state["_module_sync_generations"] = module_gens
+    get_daily_logs.clear()
+    _today_stats = globals().get("get_today_stats")
+    if _today_stats is not None:
+        _today_stats.clear()
+    if menu_choice == "16. CMTC Inpatient Tracker":
+        get_cmtc_referral_df.clear()
+
 def load_module_data(menu_choice):
     """Load only the worksheets the selected module needs, then apply
     the sidebar team filter to the alias frames (Admin only)."""
@@ -322,7 +359,10 @@ def load_module_data(menu_choice):
     global df_aw_master, df_all_students, df_q_perf, df_q_loc
     global df_q_demo, df_team_4d, df_aw, df_students, df_schools
     for var_name in MODULE_TABS.get(menu_choice, ()):
-        globals()[var_name] = load_tab(TAB_SOURCES[var_name])
+        globals()[var_name] = load_tab(
+            TAB_SOURCES[var_name],
+            _sync_generation=_tab_sync_generation(TAB_SOURCES[var_name]),
+        )
     df_aw = df_aw_master
     df_students = df_all_students
     df_schools = df_directory
@@ -373,8 +413,8 @@ if current_role == "Admin":
     
     # 🚀 FIX 2: THE MANUAL SYNC BUTTON 
     if st.sidebar.button("🔄 Sync Latest Cloud Data", type="primary", use_container_width=True):
-        st.cache_data.clear()
-        st.toast("✅ Master Database Synced!", icon="🔄")
+        clear_module_caches(st.session_state.get("_last_menu", "1. Daily Tour Plan"))
+        st.toast("✅ Current module data synced!", icon="🔄")
         time.sleep(0.5)
         st.rerun()
         
@@ -413,7 +453,7 @@ elif current_role == "CMTC":
     st.sidebar.divider()
     
     if st.sidebar.button("🔄 Sync Latest Cloud Data", type="primary", use_container_width=True):
-        st.cache_data.clear()
+        clear_module_caches("16. CMTC Inpatient Tracker")
         st.rerun()
         
     st.sidebar.divider()
@@ -423,6 +463,7 @@ elif current_role == "CMTC":
     ]
 
 menu = st.sidebar.radio("Go to:", menu_options)
+st.session_state["_last_menu"] = menu
 
 # Lazy-load: fetch only this module's worksheets (CMTC: none of the
 # boot tabs; Module 16 fetches cmtc_admissions itself).
@@ -1074,8 +1115,7 @@ elif menu == "2. Child Screening":
         
     # 🚀 NEW: The Manual Override Sync Button!
     if st.button("🔄 Sync & Refresh Roster"):
-        try: get_recent_screenings.clear()
-        except: st.cache_data.clear()
+        clear_module_caches(menu)
         st.toast("Roster synchronized with Master Database!", icon="✅")
         import time
         time.sleep(0.5)
@@ -1231,7 +1271,7 @@ elif menu == "2. Child Screening":
 
     # 🚀 Fixed-Cycle Background Checker
     @st.cache_data(ttl=60, max_entries=20)
-    def get_recent_screenings(sheet_name, inst_name):
+    def get_recent_screenings(sheet_name, inst_name, _sync_generation=0):
         try:
             records = spreadsheet.worksheet(sheet_name).get_all_values()
             return [r for r in records if len(r) > 2 and r[1] == inst_name]
@@ -1312,7 +1352,7 @@ elif menu == "2. Child Screening":
 
             # 🚀 STRICT CYCLE ROSTER LOGIC: Scan ONLY the active cycle to find screened kids!
             target_sheet = "daily_screenings_aw" if category == "👶 Anganwadi" else "daily_screenings_schools"
-            inst_records = get_recent_screenings(target_sheet, selected_inst)
+            inst_records = get_recent_screenings(target_sheet, selected_inst, _module_sync_generation(menu))
             
             current_cutoff_date = active_aw_cutoff if category == "👶 Anganwadi" else active_sch_cutoff
             
@@ -1685,7 +1725,7 @@ elif menu == "2. Child Screening":
             view_category = st.radio("Select View Category:", ["👶 Anganwadis", "🏫 Schools"], horizontal=True)
             
         @st.cache_data(ttl=300, max_entries=4)
-        def fetch_master_and_build_coverage(team_id, v_category):
+        def fetch_master_and_build_coverage(team_id, v_category, _sync_generation=0):
             # 1. Configuration Check
             if v_category == "👶 Anganwadis":
                 master_sheet_name = "aw new data"
@@ -1785,7 +1825,7 @@ elif menu == "2. Child Screening":
             return pd.DataFrame(coverage_list)
             
         with st.spinner(f"Crunching latest data for {selected_team}..."):
-            cov_df = fetch_master_and_build_coverage(selected_team, view_category)
+            cov_df = fetch_master_and_build_coverage(selected_team, view_category, _module_sync_generation(menu))
             
         if not cov_df.empty:
             total_inst = len(cov_df)
@@ -1824,8 +1864,7 @@ elif menu == "3. 4D Defect Registry":
 
     # 🔄 SYNC BUTTON
     if st.button("🔄 Sync & Refresh Database"):
-        try: get_daily_logs.clear()
-        except: st.cache_data.clear()
+        clear_module_caches(menu)
         st.toast("Database refreshed!", icon="✅")
         import time
         time.sleep(0.5)
@@ -2120,7 +2159,7 @@ elif menu == "3. 4D Defect Registry":
                                                 if r_idx is not None: ws.update_cell(i+1, r_idx+1, ch['remarks'])
                                                 break
                                     st.success(f"Successfully updated {len(changes)} child(ren)!")
-                                    st.cache_data.clear()
+                                    clear_module_caches(menu)
                                     import time
                                     time.sleep(0.5)
                                     st.rerun()
@@ -2737,11 +2776,11 @@ elif menu == "5. HBNC Newborn Visit":
     render_header("HBNC Newborn Visit", "Track physical visits and telephonic Techo consultations", "👶", "#f472b6")
     
     @st.cache_data(ttl=600, max_entries=1)
-    def get_hbnc_logs():
+    def get_hbnc_logs(_sync_generation=0):
         try: return pd.DataFrame(spreadsheet.worksheet("hbnc_screenings").get_all_records())
         except: return pd.DataFrame()
         
-    df_hbnc_live = get_hbnc_logs()
+    df_hbnc_live = get_hbnc_logs(_module_sync_generation(menu))
 
     tab_physical, tab_telephonic = st.tabs(["🏠 1. Physical Field Visits", "📞 2. Telephonic Techo Queue"])
     
@@ -3995,7 +4034,7 @@ elif menu == "12. Automated State Report":
     col_btn1, col_btn2 = st.columns([8, 2])
     with col_btn2:
         if st.button("🔄 Force Sync Latest Data"):
-            st.cache_data.clear()
+            clear_module_caches(menu)
             st.toast("Data synchronized with live Google Sheets!", icon="✅")
             import time
             time.sleep(0.5)
@@ -4595,10 +4634,8 @@ elif menu == "13. Offline Batch Sync":
                         if cmtc_rows_to_add: spreadsheet.worksheet("cmtc_referral").append_rows(cmtc_rows_to_add)
 
                         # 🚀 SMART CACHE CLEARING
-                        try:
-                            get_daily_logs.clear()
-                        except:
-                            st.cache_data.clear() 
+                        get_daily_logs.clear()
+                        get_cmtc_referral_df.clear()
                         
                         st.toast(f"✅ Synced {len(aw_rows_to_add)} AWC & {len(sch_rows_to_add)} School records!", icon="🎉")
                         if cmtc_rows_to_add:
@@ -4621,14 +4658,14 @@ elif menu == "16. CMTC Inpatient Tracker":
     
     # --- CACHE & DATA FETCH ---
     @st.cache_data(ttl=600, max_entries=1)
-    def get_cmtc_ward_data():
+    def get_cmtc_ward_data(_sync_generation=0):
         try: 
             raw = spreadsheet.worksheet("cmtc_admissions").get_all_records()
             return raw
         except Exception as e: 
             return []
 
-    raw_ward_data = get_cmtc_ward_data()
+    raw_ward_data = get_cmtc_ward_data(_module_sync_generation(menu))
     
     # Safely load into Pandas with updated columns
     if raw_ward_data:
@@ -4831,7 +4868,7 @@ elif menu == "14. TECHO Entry Queue":
 
     # 🚀 THE FIX: MEMORY CACHE TO STOP READ ERRORS
     @st.cache_data(ttl=600, max_entries=2)
-    def get_techo_queue_data(sheet_name):
+    def get_techo_queue_data(sheet_name, _sync_generation=0):
         try:
             return spreadsheet.worksheet(sheet_name).get_all_records()
         except:
@@ -4852,7 +4889,7 @@ elif menu == "14. TECHO Entry Queue":
     
     try:
         active_sheet = spreadsheet.worksheet(target_sheet_name) # Keep this open for writing
-        data = get_techo_queue_data(target_sheet_name) # 🚀 Pulls from memory, NOT Google!
+        data = get_techo_queue_data(target_sheet_name, _module_sync_generation(menu)) # 🚀 Pulls from memory, NOT Google!
         
         if data:
             df = pd.DataFrame(data)
@@ -5066,12 +5103,12 @@ elif menu == "15. Clinical & IFA Tracker":
         return df_aw_master, df_all_students
 
     @st.cache_data(ttl=600, max_entries=1)
-    def get_cmtc_data():
+    def get_cmtc_data(_sync_generation=0):
         try: return spreadsheet.worksheet("cmtc_referral").get_all_records()
         except: return []
 
     @st.cache_data(ttl=600, max_entries=1)
-    def get_ifa_data():
+    def get_ifa_data(_sync_generation=0):
         try: return pd.DataFrame(spreadsheet.worksheet("ifa_inventory").get_all_records())
         except: return pd.DataFrame()
 
@@ -5437,7 +5474,7 @@ elif menu == "15. Clinical & IFA Tracker":
         st.subheader("📝 SAM/MAM Treatment Progress")
         
         try:
-            raw_data = get_cmtc_data() 
+            raw_data = get_cmtc_data(_module_sync_generation(menu)) 
             
             if raw_data:
                 # 1. LOAD & PURGE GHOST COLUMNS (Removes 'Unnamed: 9' etc.)
@@ -5650,7 +5687,7 @@ elif menu == "15. Clinical & IFA Tracker":
 
             st.divider()
             st.write("### 📊 Recent Inventory Updates")
-            all_inv = get_ifa_data().fillna("") 
+            all_inv = get_ifa_data(_module_sync_generation(menu)).fillna("") 
             if not all_inv.empty:
                 filter_word = "Anganwadi" if "Anganwadi" in ifa_level else "School"
                 filtered_inv = all_inv[all_inv['Level'].str.contains(filter_word, na=False)].tail(10)
