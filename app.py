@@ -17,6 +17,21 @@ import numpy as np # Added globally for maximum speed
 # instead of accumulating forever on Streamlit Community Cloud (~1 GB limit).
 # Only the two source frames are cached; the combined frame is built on
 # demand below so the cache does not hold a third, duplicated copy.
+# Load-failure reporting: a failed Sheet fetch must never look like
+# "no records". Cached loaders return (data, error); callers report the
+# error once per rerun via this helper. Genuinely empty tabs get a
+# separate "loaded but empty" info message in load_module_data().
+_LOAD_ERRORS_SHOWN = set()
+
+def _report_load_error(key, label, error):
+    if error and key not in _LOAD_ERRORS_SHOWN:
+        _LOAD_ERRORS_SHOWN.add(key)
+        st.warning(
+            f"⚠️ Could not load {label} from Google Sheets — showing empty "
+            f"data below. This does NOT mean there are no records. "
+            f"Press 🔄 Sync to retry. Detail: {error}"
+        )
+
 @st.cache_data(max_entries=1)
 def _get_daily_logs_cached():
     """Fetches daily screenings ONCE and shares it with Modules 1, 3, and 12."""
@@ -27,12 +42,13 @@ def _get_daily_logs_cached():
         if not aw.empty: aw['Location_Type'] = 'Anganwadi'
         if not sch.empty: sch['Location_Type'] = 'School'
 
-        return aw, sch
-    except:
-        return pd.DataFrame(), pd.DataFrame()
+        return aw, sch, None
+    except Exception as e:
+        return pd.DataFrame(), pd.DataFrame(), str(e)
 
 def get_daily_logs():
-    aw, sch = _get_daily_logs_cached()
+    aw, sch, load_error = _get_daily_logs_cached()
+    _report_load_error("daily_logs", "daily screening logs", load_error)
     if aw.empty and sch.empty:
         return aw, sch, pd.DataFrame()
     return aw, sch, pd.concat([aw, sch], ignore_index=True)
@@ -41,9 +57,19 @@ def get_daily_logs():
 get_daily_logs.clear = _get_daily_logs_cached.clear
 
 @st.cache_data(max_entries=1)
+def _get_cmtc_referral_cached():
+    try:
+        return pd.DataFrame(spreadsheet.worksheet("cmtc_referral").get_all_records()), None
+    except Exception as e:
+        return pd.DataFrame(), str(e)
+
 def get_cmtc_referral_df():
     """Cached CMTC referral table (was re-fetched uncached on every rerun)."""
-    return pd.DataFrame(spreadsheet.worksheet("cmtc_referral").get_all_records())
+    df, load_error = _get_cmtc_referral_cached()
+    _report_load_error("cmtc_referral", "CMTC referral table", load_error)
+    return df
+
+get_cmtc_referral_df.clear = _get_cmtc_referral_cached.clear
 
 def get_age(dob_str):
     try:
@@ -289,15 +315,14 @@ def load_tab(tab_name, _sync_generation=0):
             # so an integer header from Google Sheets cannot crash the app.
             df.columns = df.columns.astype(str).str.strip()
             time.sleep(1.5)  # Keeps Google from blocking us on tab fetches
-            return df
+            return df, None
         except Exception as e:
             error_msg = str(e)
             if '429' in error_msg or 'RESOURCE_EXHAUSTED' in error_msg:
                 if attempt < retries - 1:
                     time.sleep(5)
                     continue
-            st.error(f"🚨 FAILED ON TAB '{tab_name}': {e}")
-            return pd.DataFrame()
+            return pd.DataFrame(), error_msg
 
 try:
     spreadsheet = get_spreadsheet()
@@ -359,10 +384,16 @@ def load_module_data(menu_choice):
     global df_aw_master, df_all_students, df_q_perf, df_q_loc
     global df_q_demo, df_team_4d, df_aw, df_students, df_schools
     for var_name in MODULE_TABS.get(menu_choice, ()):
-        globals()[var_name] = load_tab(
-            TAB_SOURCES[var_name],
-            _sync_generation=_tab_sync_generation(TAB_SOURCES[var_name]),
+        tab_name = TAB_SOURCES[var_name]
+        df_tab, load_error = load_tab(
+            tab_name,
+            _sync_generation=_tab_sync_generation(tab_name),
         )
+        globals()[var_name] = df_tab
+        if load_error:
+            _report_load_error(f"tab:{tab_name}", f"tab '{tab_name}'", load_error)
+        elif df_tab.empty:
+            st.info(f"ℹ️ Tab '{tab_name}' loaded successfully but has no rows yet.")
     df_aw = df_aw_master
     df_students = df_all_students
     df_schools = df_directory
@@ -404,7 +435,8 @@ if current_role == "Admin":
                 return len(df[df[date_col].astype(str).str.contains(today_str)])
                 
             return count_today(aw_df) + count_today(sch_df)
-        except:
+        except Exception as e:
+            _report_load_error("today_stats", "Screened Today counter", str(e))
             return 0
 
     st.sidebar.markdown("### 🏛️ RBSK Team Portal")
@@ -1274,8 +1306,9 @@ elif menu == "2. Child Screening":
     def get_recent_screenings(sheet_name, inst_name, _sync_generation=0):
         try:
             records = spreadsheet.worksheet(sheet_name).get_all_values()
-            return [r for r in records if len(r) > 2 and r[1] == inst_name]
-        except: return []
+            return [r for r in records if len(r) > 2 and r[1] == inst_name], None
+        except Exception as e:
+            return [], str(e)
 
     import datetime
     today_date = datetime.date.today()
@@ -1352,7 +1385,8 @@ elif menu == "2. Child Screening":
 
             # 🚀 STRICT CYCLE ROSTER LOGIC: Scan ONLY the active cycle to find screened kids!
             target_sheet = "daily_screenings_aw" if category == "👶 Anganwadi" else "daily_screenings_schools"
-            inst_records = get_recent_screenings(target_sheet, selected_inst, _module_sync_generation(menu))
+            inst_records, _load_err = get_recent_screenings(target_sheet, selected_inst, _module_sync_generation(menu))
+            _report_load_error("recent_screenings", "recent screenings roster", _load_err)
             
             current_cutoff_date = active_aw_cutoff if category == "👶 Anganwadi" else active_sch_cutoff
             
@@ -2777,10 +2811,13 @@ elif menu == "5. HBNC Newborn Visit":
     
     @st.cache_data(ttl=600, max_entries=1)
     def get_hbnc_logs(_sync_generation=0):
-        try: return pd.DataFrame(spreadsheet.worksheet("hbnc_screenings").get_all_records())
-        except: return pd.DataFrame()
+        try:
+            return pd.DataFrame(spreadsheet.worksheet("hbnc_screenings").get_all_records()), None
+        except Exception as e:
+            return pd.DataFrame(), str(e)
         
-    df_hbnc_live = get_hbnc_logs(_module_sync_generation(menu))
+    df_hbnc_live, _load_err = get_hbnc_logs(_module_sync_generation(menu))
+    _report_load_error("hbnc_screenings", "HBNC screenings", _load_err)
 
     tab_physical, tab_telephonic = st.tabs(["🏠 1. Physical Field Visits", "📞 2. Telephonic Techo Queue"])
     
@@ -4661,11 +4698,12 @@ elif menu == "16. CMTC Inpatient Tracker":
     def get_cmtc_ward_data(_sync_generation=0):
         try: 
             raw = spreadsheet.worksheet("cmtc_admissions").get_all_records()
-            return raw
-        except Exception as e: 
-            return []
+            return raw, None
+        except Exception as e:
+            return [], str(e)
 
-    raw_ward_data = get_cmtc_ward_data(_module_sync_generation(menu))
+    raw_ward_data, _load_err = get_cmtc_ward_data(_module_sync_generation(menu))
+    _report_load_error("cmtc_admissions", "CMTC ward admissions", _load_err)
     
     # Safely load into Pandas with updated columns
     if raw_ward_data:
@@ -4870,9 +4908,9 @@ elif menu == "14. TECHO Entry Queue":
     @st.cache_data(ttl=600, max_entries=2)
     def get_techo_queue_data(sheet_name, _sync_generation=0):
         try:
-            return spreadsheet.worksheet(sheet_name).get_all_records()
-        except:
-            return []
+            return spreadsheet.worksheet(sheet_name).get_all_records(), None
+        except Exception as e:
+            return [], str(e)
 
     queue_type = st.radio("Select which queue to work on:", ["👶 Anganwadi Queue", "🏫 School Queue"])
     
@@ -4889,7 +4927,8 @@ elif menu == "14. TECHO Entry Queue":
     
     try:
         active_sheet = spreadsheet.worksheet(target_sheet_name) # Keep this open for writing
-        data = get_techo_queue_data(target_sheet_name, _module_sync_generation(menu)) # 🚀 Pulls from memory, NOT Google!
+        data, _load_err = get_techo_queue_data(target_sheet_name, _module_sync_generation(menu)) # 🚀 Pulls from memory, NOT Google!
+        _report_load_error("techo_queue", "TECHO queue", _load_err)
         
         if data:
             df = pd.DataFrame(data)
@@ -5104,13 +5143,17 @@ elif menu == "15. Clinical & IFA Tracker":
 
     @st.cache_data(ttl=600, max_entries=1)
     def get_cmtc_data(_sync_generation=0):
-        try: return spreadsheet.worksheet("cmtc_referral").get_all_records()
-        except: return []
+        try:
+            return spreadsheet.worksheet("cmtc_referral").get_all_records(), None
+        except Exception as e:
+            return [], str(e)
 
     @st.cache_data(ttl=600, max_entries=1)
     def get_ifa_data(_sync_generation=0):
-        try: return pd.DataFrame(spreadsheet.worksheet("ifa_inventory").get_all_records())
-        except: return pd.DataFrame()
+        try:
+            return pd.DataFrame(spreadsheet.worksheet("ifa_inventory").get_all_records()), None
+        except Exception as e:
+            return pd.DataFrame(), str(e)
 
     # --- FETCH INSTITUTE LISTS ROBUSTLY ---
     master_aw_data, master_sch_data = get_master_lists()
@@ -5474,7 +5517,8 @@ elif menu == "15. Clinical & IFA Tracker":
         st.subheader("📝 SAM/MAM Treatment Progress")
         
         try:
-            raw_data = get_cmtc_data(_module_sync_generation(menu)) 
+            raw_data, _load_err = get_cmtc_data(_module_sync_generation(menu))
+            _report_load_error("cmtc_referral_m15", "CMTC referral table", _load_err)
             
             if raw_data:
                 # 1. LOAD & PURGE GHOST COLUMNS (Removes 'Unnamed: 9' etc.)
@@ -5687,7 +5731,9 @@ elif menu == "15. Clinical & IFA Tracker":
 
             st.divider()
             st.write("### 📊 Recent Inventory Updates")
-            all_inv = get_ifa_data(_module_sync_generation(menu)).fillna("") 
+            _ifa_df, _load_err = get_ifa_data(_module_sync_generation(menu))
+            _report_load_error("ifa_inventory", "IFA inventory", _load_err)
+            all_inv = _ifa_df.fillna("") 
             if not all_inv.empty:
                 filter_word = "Anganwadi" if "Anganwadi" in ifa_level else "School"
                 filtered_inv = all_inv[all_inv['Level'].str.contains(filter_word, na=False)].tail(10)
