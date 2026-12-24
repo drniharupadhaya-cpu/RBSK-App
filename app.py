@@ -49,6 +49,12 @@ def _get_daily_logs_cached():
 def get_daily_logs():
     aw, sch, load_error = _get_daily_logs_cached()
     _report_load_error("daily_logs", "daily screening logs", load_error)
+    for _label, _df in (("daily_screenings_aw", aw), ("daily_screenings_schools", sch)):
+        if not _df.empty and not any("date" in str(c).lower() for c in _df.columns):
+            _report_load_error(
+                f"schema:{_label}", f"tab '{_label}' (no DATE column found)",
+                "header check failed",
+            )
     if aw.empty and sch.empty:
         return aw, sch, pd.DataFrame()
     return aw, sch, pd.concat([aw, sch], ignore_index=True)
@@ -250,6 +256,64 @@ def get_spreadsheet():
     sheet_url = "https://docs.google.com/spreadsheets/d/1i5wAkI7k98E80qhHRe6xQOhF4Qj9Z0DH8wjPsQ7gRZc/edit?gid=2111634358#gid=2111634358"
     return client.open_by_url(sheet_url)
 
+def sheet_write_with_retry(write_fn, description="sheet write"):
+    """Run a Google Sheets write, retrying only quota (429) rejections.
+
+    A 429 means Google rejected the request before processing it, so
+    retrying cannot duplicate an append. Other errors (and the final
+    429 after backoff) are re-raised for the caller's existing error
+    handling. Backoff: 2s, 5s, 10s.
+    """
+    delays = [2, 5, 10]
+    for attempt in range(len(delays) + 1):
+        try:
+            return write_fn()
+        except Exception as e:
+            msg = str(e)
+            is_quota = ("429" in msg or "RESOURCE_EXHAUSTED" in msg
+                        or "Quota exceeded" in msg)
+            if not is_quota or attempt == len(delays):
+                raise
+            st.warning(
+                f"🚦 Google quota limit hit during {description}; "
+                f"retrying in {delays[attempt]}s (attempt {attempt + 2} of {len(delays) + 1})..."
+            )
+            time.sleep(delays[attempt])
+
+# Tabs whose code depends on a TEAM-like column (team filtering).
+_TEAM_COLUMN_TABS = {"df_aw_master", "df_all_students"}
+
+def _check_tab_schema(var_name, tab_name, df):
+    """Warn (never stop) if a loaded tab's headers look renamed/broken.
+
+    Checks only what the code actually depends on: non-blank, unique
+    headers, and a TEAM-like column on the two master tabs. Exact
+    expected header names are NOT hardcoded, so legitimate Sheet
+    columns are never flagged.
+    """
+    if df.empty:
+        return
+    headers = [str(c).strip() for c in df.columns]
+    problems = []
+    if not any(headers):
+        problems.append("all headers are blank")
+    blanks = headers.count("")
+    if blanks:
+        problems.append(f"{blanks} blank header(s)")
+    dupes = sorted({h for h in headers if h and headers.count(h) > 1})
+    if dupes:
+        problems.append(f"duplicate header(s): {', '.join(dupes)}")
+    if var_name in _TEAM_COLUMN_TABS and not any(
+        "team" in h.lower() for h in headers
+    ):
+        problems.append("no TEAM column found (team filtering will not work)")
+    if problems:
+        st.sidebar.warning(
+            f"⚠️ Sheet tab '{tab_name}' header check: "
+            + "; ".join(problems)
+            + ". Please check the Google Sheet headers."
+        )
+
 # Lazy-load fix: previously load_all_data() fetched all 12 worksheets
 # (incl. all students) on every cold start, before the menu was chosen --
 # even for CMTC users who only need Module 16. Now each worksheet is
@@ -394,6 +458,7 @@ def load_module_data(menu_choice):
             _report_load_error(f"tab:{tab_name}", f"tab '{tab_name}'", load_error)
         elif df_tab.empty:
             st.info(f"ℹ️ Tab '{tab_name}' loaded successfully but has no rows yet.")
+        _check_tab_schema(var_name, tab_name, df_tab)
     df_aw = df_aw_master
     df_students = df_all_students
     df_schools = df_directory
@@ -1432,7 +1497,7 @@ elif menu == "2. Child Screening":
                                 rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DoB','')), str(match.get('Gender','')), 0, 0, 0, 0, "None", "", str(match.get('TechoID','')), "ABSENT", "Pending", bulk_class])
                             else:
                                 rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DOB','')), str(match.get('Gender','')), 0, 0, 0, "None", str(match.get('CONTACT NUMBER','')), "ABSENT", "Pending", bulk_class])
-                        ws_bulk.append_rows(rows_to_push)
+                        sheet_write_with_retry(lambda: ws_bulk.append_rows(rows_to_push), "bulk screening upload")
                         st.toast("Bulk absences recorded!", icon="✅")
                         get_recent_screenings.clear() 
                         import time
@@ -1693,7 +1758,7 @@ elif menu == "2. Child Screening":
                                         
                                         new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_hb, merged_disease, merged_contact, "Online Entry", "Pending", merged_class]
                                         
-                                    ws.update(range_name=f"A{row_to_update}", values=[new_row])
+                                    sheet_write_with_retry(lambda: ws.update(range_name=f"A{row_to_update}", values=[new_row]), "screening record update")
                                     st.toast(f"✅ Safely merged records for {final_child_name}!", icon="🤝")
                                     
                                     if category == "👶 Anganwadi" and merged_status in ["SAM", "MAM"]:
@@ -1708,7 +1773,7 @@ elif menu == "2. Child Screening":
                                         cmtc_data = [str(screening_date), selected_inst, final_child_name, str(dob), merged_contact, merged_h, merged_w, merged_m, merged_status, "Pending"]
                                         
                                         if cmtc_row:
-                                            cmtc_ws.update(range_name=f"A{cmtc_row}", values=[cmtc_data]) 
+                                            sheet_write_with_retry(lambda: cmtc_ws.update(range_name=f"A{cmtc_row}", values=[cmtc_data]), "CMTC referral update") 
                                         else:
                                             cmtc_ws.append_row(cmtc_data) 
                                         
@@ -2185,13 +2250,20 @@ elif menu == "3. 4D Defect Registry":
                                     dt_idx = heads.index("Next Follow-Up Date") if "Next Follow-Up Date" in heads else None
                                     r_idx = heads.index("Remarks") if "Remarks" in heads else None
                                     
+                                    from gspread.cell import Cell
+                                    cells_to_write = []
                                     for ch in changes:
                                         for i, row in enumerate(all_v):
                                             if i > 0 and str(row[n_idx]).strip() == ch['name'] and str(row[d_idx]).strip() == ch['4d']:
-                                                if s_idx is not None: ws.update_cell(i+1, s_idx+1, ch['status'])
-                                                if dt_idx is not None: ws.update_cell(i+1, dt_idx+1, ch['date'])
-                                                if r_idx is not None: ws.update_cell(i+1, r_idx+1, ch['remarks'])
+                                                if s_idx is not None: cells_to_write.append(Cell(i+1, s_idx+1, ch['status']))
+                                                if dt_idx is not None: cells_to_write.append(Cell(i+1, dt_idx+1, ch['date']))
+                                                if r_idx is not None: cells_to_write.append(Cell(i+1, r_idx+1, ch['remarks']))
                                                 break
+                                    if cells_to_write:
+                                        sheet_write_with_retry(
+                                            lambda: ws.update_cells(cells_to_write),
+                                            "4D registry update",
+                                        )
                                     st.success(f"Successfully updated {len(changes)} child(ren)!")
                                     clear_module_caches(menu)
                                     import time
@@ -3046,7 +3118,7 @@ elif menu == "5. HBNC Newborn Visit":
                         final_to_push = final_to_push.astype(str).replace(['nan', 'NaN', 'None'], "")
                         
                         data_to_push = [final_to_push.columns.values.tolist()] + final_to_push.values.tolist()
-                        spreadsheet.worksheet("hbnc_telephonic").update(data_to_push)
+                        sheet_write_with_retry(lambda: spreadsheet.worksheet("hbnc_telephonic").update(data_to_push), "HBNC telephonic update")
                         
                         st.toast("Cloud Database Synchronized!", icon="☁️")
                         import time
@@ -4666,9 +4738,9 @@ elif menu == "13. Offline Batch Sync":
                                 # [Date, Inst, Name, DOB, Gender, Height, Weight, Hb, Disease, Contact, Source, TECHO_Status, Class]
                                 sch_rows_to_add.append([s_date, inst, name, dob, gender, height, weight, hb, final_disease, contact, "Offline Sync", "Pending", student_class])
 
-                        if aw_rows_to_add: spreadsheet.worksheet("daily_screenings_aw").append_rows(aw_rows_to_add)
-                        if sch_rows_to_add: spreadsheet.worksheet("daily_screenings_schools").append_rows(sch_rows_to_add)
-                        if cmtc_rows_to_add: spreadsheet.worksheet("cmtc_referral").append_rows(cmtc_rows_to_add)
+                        if aw_rows_to_add: sheet_write_with_retry(lambda: spreadsheet.worksheet("daily_screenings_aw").append_rows(aw_rows_to_add), "offline sync (Anganwadi)")
+                        if sch_rows_to_add: sheet_write_with_retry(lambda: spreadsheet.worksheet("daily_screenings_schools").append_rows(sch_rows_to_add), "offline sync (Schools)")
+                        if cmtc_rows_to_add: sheet_write_with_retry(lambda: spreadsheet.worksheet("cmtc_referral").append_rows(cmtc_rows_to_add), "offline sync (CMTC referral)")
 
                         # 🚀 SMART CACHE CLEARING
                         get_daily_logs.clear()
@@ -4846,7 +4918,7 @@ elif menu == "16. CMTC Inpatient Tracker":
                         df_ward = df_ward.astype(str).replace(['nan', 'NaN', 'None', '<NA>', 'NaT'], "")
                         
                         data_to_push = [df_ward.columns.values.tolist()] + df_ward.values.tolist()
-                        spreadsheet.worksheet("cmtc_admissions").update(data_to_push)
+                        sheet_write_with_retry(lambda: spreadsheet.worksheet("cmtc_admissions").update(data_to_push), "CMTC ward update")
                         
                         st.toast("Ward records updated safely!", icon="✅")
                         get_cmtc_ward_data.clear()
@@ -5058,7 +5130,7 @@ elif menu == "14. TECHO Entry Queue":
                                                                 cells_to_update.append(gspread.Cell(row=row_idx + 2, col=status_idx, value="Done"))
                                                         
                                                         if cells_to_update:
-                                                            active_sheet.update_cells(cells_to_update)
+                                                            sheet_write_with_retry(lambda: active_sheet.update_cells(cells_to_update), "TECHO queue update")
                                                             
                                                         st.toast(f"✅ Successfully synced {len(selected_matches)} records!", icon="🎉")
                                                         get_techo_queue_data.clear() # 🚀 CLEAR MEMORY SO IT REFRESHES
@@ -5105,7 +5177,7 @@ elif menu == "14. TECHO Entry Queue":
                                                     cells_to_update.append(gspread.Cell(row=row_idx + 2, col=status_idx, value="Done"))
                                             
                                             if cells_to_update:
-                                                active_sheet.update_cells(cells_to_update)
+                                                sheet_write_with_retry(lambda: active_sheet.update_cells(cells_to_update), "TECHO queue update")
                                                 
                                             st.toast(f"✅ {len(children_to_update)} Statuses updated!", icon="🎉")
                                             get_techo_queue_data.clear() # 🚀 CLEAR MEMORY SO IT REFRESHES
@@ -5622,7 +5694,7 @@ elif menu == "15. Clinical & IFA Tracker":
                                 cleaned_list.append(clean_row)
 
                             data_to_save = [ref_data.columns.values.tolist()] + cleaned_list
-                            spreadsheet.worksheet("cmtc_referral").update(data_to_save)
+                            sheet_write_with_retry(lambda: spreadsheet.worksheet("cmtc_referral").update(data_to_save), "CMTC referral save")
                             get_cmtc_data.clear() 
                             
                             st.toast("Referral status safely merged and updated!", icon="✅")
