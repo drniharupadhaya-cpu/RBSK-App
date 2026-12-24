@@ -224,57 +224,78 @@ def get_spreadsheet():
     sheet_url = "https://docs.google.com/spreadsheets/d/1i5wAkI7k98E80qhHRe6xQOhF4Qj9Z0DH8wjPsQ7gRZc/edit?gid=2111634358#gid=2111634358"
     return client.open_by_url(sheet_url)
 
-# Memory fix: this loads 12 worksheets (incl. all students) as all-string
-# DataFrames. max_entries bounds retained copies; no ttl, so no
-# mid-session auto-refresh. Sidebar "Sync Latest Cloud Data" refreshes.
-@st.cache_data(max_entries=1)
-def load_all_data():
+# Lazy-load fix: previously load_all_data() fetched all 12 worksheets
+# (incl. all students) on every cold start, before the menu was chosen --
+# even for CMTC users who only need Module 16. Now each worksheet is
+# fetched on demand, only when the selected module needs it, and cached
+# per tab. max_entries=6 bounds retained frames (largest module needs 4);
+# NO ttl is added, so there is no mid-session auto-refresh: data refreshes
+# only via the manual "Sync Latest Cloud Data" button (which clears all
+# data caches, exactly as before) or existing clears after saves.
+# Login/session_state is untouched by this change.
+# Note: "ANEMIA" (df_anemia) and "hbnc_screenings" (df_hbnc) were loaded
+# at boot but never used by any module (Modules 5/7 fetch their own data),
+# so they are no longer fetched at all; the names stay as empty frames.
+TAB_SOURCES = {
+    "df_4d": "4d_list",
+    "df_directory": "ALL SCHOOL DETAILS",
+    "df_aw_contacts": "aw_master_directory",
+    "df_staff": "master_staff_directory",
+    "df_aw_master": "aw new data",
+    "df_all_students": "1240315 ALL STUDENTS NAMES",
+    "df_q_perf": "Q_Performance",
+    "df_q_loc": "Q_Location_4D",
+    "df_q_demo": "Q_Demo_4D",
+    "df_team_4d": "Team_4D_Report",
+}
+
+# Which boot worksheets each module actually uses (verified by tracing
+# every df_* reference per module). Modules not listed / empty tuples
+# fetch their own tabs inside the module, as they already did.
+MODULE_TABS = {
+    "1. Daily Tour Plan": ("df_aw_master", "df_all_students"),
+    "2. Child Screening": ("df_aw_master", "df_all_students"),
+    "3. 4D Defect Registry": ("df_4d", "df_directory", "df_aw_master"),
+    "4. Visual Analysis": ("df_q_perf", "df_q_loc", "df_q_demo", "df_team_4d"),
+    "5. HBNC Newborn Visit": (),
+    "6. Success Story Builder": (),
+    "7. Anemia Tracker": (),
+    "8. School Directory": ("df_directory",),
+    "9. Anganwadi Directory": ("df_aw_contacts", "df_aw_master"),
+    "10. Staff Directory": ("df_staff",),
+    "11. Annual FY Planner": ("df_aw_master", "df_all_students"),
+    "12. Automated State Report": ("df_aw_master", "df_all_students"),
+    "13. Offline Batch Sync": (),
+    "14. TECHO Entry Queue": (),
+    "15. Clinical & IFA Tracker": ("df_aw_master", "df_all_students"),
+    "16. CMTC Inpatient Tracker": (),
+    "17. Village-Wise Analysis": ("df_aw_master", "df_all_students"),
+}
+
+@st.cache_data(max_entries=6)
+def load_tab(tab_name):
+    """Fetch ONE worksheet (same parsing/429-retry as the old boot loader)."""
     sheet = get_spreadsheet()
-    def safe_load(tab_name, retries=3):
-        for attempt in range(retries):
-            try:
-                df = pd.DataFrame(sheet.worksheet(tab_name).get_all_records()).astype(str)
-                
-                # 🚀 ARCHITECT FIX: Force all column headers to strings before stripping spaces!
-                # This prevents the app from crashing if Google Sheets returns an integer header.
-                df.columns = df.columns.astype(str).str.strip() 
-                
-                time.sleep(1.5)  # 🚦 Keeps Google from blocking us during initial boot!
-                
-                return df
-            except Exception as e:
-                error_msg = str(e)
-                if '429' in error_msg or 'RESOURCE_EXHAUSTED' in error_msg:
-                    if attempt < retries - 1:
-                        time.sleep(5) 
-                        continue 
-                st.error(f"🚨 FAILED ON TAB '{tab_name}': {e}")
-                return pd.DataFrame()
-
-    df_4d = safe_load("4d_list")
-    df_anemia = safe_load("ANEMIA")
-    df_directory = safe_load("ALL SCHOOL DETAILS")
-    df_aw_contacts = safe_load("aw_master_directory")
-    df_staff = safe_load("master_staff_directory")
-    df_aw_master = safe_load("aw new data")
-    df_all_students = safe_load("1240315 ALL STUDENTS NAMES")
-    df_q_perf = safe_load("Q_Performance")
-    df_q_loc = safe_load("Q_Location_4D")
-    df_q_demo = safe_load("Q_Demo_4D")
-    df_team_4d = safe_load("Team_4D_Report")
-    df_hbnc = safe_load("hbnc_screenings")
-
-    return df_4d, df_anemia, df_directory, df_aw_contacts, df_staff, df_aw_master, df_all_students, df_q_perf, df_q_loc, df_q_demo, df_team_4d, df_hbnc
+    retries = 3
+    for attempt in range(retries):
+        try:
+            df = pd.DataFrame(sheet.worksheet(tab_name).get_all_records()).astype(str)
+            # Force all column headers to strings before stripping spaces,
+            # so an integer header from Google Sheets cannot crash the app.
+            df.columns = df.columns.astype(str).str.strip()
+            time.sleep(1.5)  # Keeps Google from blocking us on tab fetches
+            return df
+        except Exception as e:
+            error_msg = str(e)
+            if '429' in error_msg or 'RESOURCE_EXHAUSTED' in error_msg:
+                if attempt < retries - 1:
+                    time.sleep(5)
+                    continue
+            st.error(f"🚨 FAILED ON TAB '{tab_name}': {e}")
+            return pd.DataFrame()
 
 try:
-    spreadsheet = get_spreadsheet() 
-    
-    df_4d, df_anemia, df_directory, df_aw_contacts, df_staff, df_aw_master, df_all_students, df_q_perf, df_q_loc, df_q_demo, df_team_4d, df_hbnc = load_all_data() 
-    
-    df_aw = df_aw_master
-    df_students = df_all_students
-    df_schools = df_directory
-    
+    spreadsheet = get_spreadsheet()
 except Exception as e:
     if "429" in str(e) or "Quota exceeded" in str(e):
         st.error("🚦 Whoa there! Google is enforcing a speed limit. Please wait exactly 60 seconds and refresh the page!")
@@ -282,6 +303,39 @@ except Exception as e:
     else:
         st.error(f"An error occurred while loading data: {e}")
         st.stop()
+
+# Globals start empty and are filled by load_module_data() below, after
+# the sidebar menu choice is known. df_aw / df_students are the
+# team-filtered aliases of the master frames, exactly as before;
+# df_aw_master / df_all_students themselves stay unfiltered.
+df_4d = df_anemia = df_directory = df_aw_contacts = df_staff = pd.DataFrame()
+df_aw_master = df_all_students = df_q_perf = df_q_loc = pd.DataFrame()
+df_q_demo = df_team_4d = df_hbnc = pd.DataFrame()
+df_aw = df_students = df_schools = pd.DataFrame()
+selected_team = "District Admin (All Teams)"
+today_stats_placeholder = None
+
+def load_module_data(menu_choice):
+    """Load only the worksheets the selected module needs, then apply
+    the sidebar team filter to the alias frames (Admin only)."""
+    global df_4d, df_directory, df_aw_contacts, df_staff
+    global df_aw_master, df_all_students, df_q_perf, df_q_loc
+    global df_q_demo, df_team_4d, df_aw, df_students, df_schools
+    for var_name in MODULE_TABS.get(menu_choice, ()):
+        globals()[var_name] = load_tab(TAB_SOURCES[var_name])
+    df_aw = df_aw_master
+    df_students = df_all_students
+    df_schools = df_directory
+    if current_role == "Admin" and selected_team != "District Admin (All Teams)":
+        try:
+            if not df_aw.empty:
+                team_col_aw = [c for c in df_aw.columns if 'team' in str(c).strip().lower()][0]
+                df_aw = df_aw[df_aw[team_col_aw].astype(str).str.strip().str.upper() == selected_team]
+            if not df_students.empty:
+                team_col_stu = [c for c in df_students.columns if 'team' in str(c).strip().lower()][0]
+                df_students = df_students[df_students[team_col_stu].astype(str).str.strip().str.upper() == selected_team]
+        except IndexError:
+            st.sidebar.error("⚠️ Could not find the 'TEAM' column in one of the master sheets. Please check your Google Sheet headers!")
 
 # ==========================================
 # 🌍 DISTRICT COMMAND & SIDEBAR NAVIGATION
@@ -294,18 +348,8 @@ if current_role == "Admin":
     selected_team = st.sidebar.selectbox("🏥 Select Active Team:", team_options)
     st.sidebar.divider()
 
-    if selected_team != "District Admin (All Teams)":
-        try:
-            team_col_aw = [c for c in df_aw.columns if 'team' in str(c).strip().lower()][0]
-            team_col_stu = [c for c in df_students.columns if 'team' in str(c).strip().lower()][0]
-            team_col_sch = [c for c in df_schools.columns if 'team' in str(c).strip().lower()][0]
-
-            df_aw = df_aw[df_aw[team_col_aw].astype(str).str.strip().str.upper() == selected_team]
-            df_students = df_students[df_students[team_col_stu].astype(str).str.strip().str.upper() == selected_team]
-            df_schools = df_schools[df_schools[team_col_sch].astype(str).str.strip().str.upper() == selected_team]
-            
-        except IndexError:
-            st.sidebar.error("⚠️ Could not find the 'TEAM' column in one of the master sheets. Please check your Google Sheet headers!")
+    # Team filtering of df_aw/df_students happens in load_module_data(),
+    # once the selected module (and its worksheets) is known.
 
     @st.cache_data(max_entries=1)
     def get_today_stats():
@@ -339,16 +383,9 @@ if current_role == "Admin":
     st.sidebar.title("🩺 RBSK Menu")
     st.sidebar.write("Dr. Workspace")
 
-    today_total = get_today_stats()
-
-    st.sidebar.markdown(f"""
-    <div style="background-color: #1e293b; padding: 15px; border-radius: 10px; border-left: 5px solid #10b981; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
-        <p style="margin: 0; color: #94a3b8; font-size: 14px; text-transform: uppercase; letter-spacing: 1px;">📅 Screened Today</p>
-        <h2 style="margin: 5px 0 0 0; color: #ffffff; font-size: 28px;">
-            {today_total} <span style="font-size: 14px; color: #10b981; font-weight: normal;">Children</span>
-        </h2>
-    </div>
-    """, unsafe_allow_html=True)
+    # Filled after the menu choice below; placeholder keeps the counter
+    # in its usual sidebar position.
+    today_stats_placeholder = st.sidebar.empty()
 
     menu_options = [
         "1. Daily Tour Plan", 
@@ -386,6 +423,21 @@ elif current_role == "CMTC":
     ]
 
 menu = st.sidebar.radio("Go to:", menu_options)
+
+# Lazy-load: fetch only this module's worksheets (CMTC: none of the
+# boot tabs; Module 16 fetches cmtc_admissions itself).
+load_module_data(menu)
+
+if today_stats_placeholder is not None:
+    today_total = get_today_stats()
+    today_stats_placeholder.markdown(f"""
+    <div style="background-color: #1e293b; padding: 15px; border-radius: 10px; border-left: 5px solid #10b981; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+        <p style="margin: 0; color: #94a3b8; font-size: 14px; text-transform: uppercase; letter-spacing: 1px;">📅 Screened Today</p>
+        <h2 style="margin: 5px 0 0 0; color: #ffffff; font-size: 28px;">
+            {today_total} <span style="font-size: 14px; color: #10b981; font-weight: normal;">Children</span>
+        </h2>
+    </div>
+    """, unsafe_allow_html=True)
 
 st.sidebar.markdown("---")
 if st.sidebar.button("🔓 Logout"):
@@ -1646,7 +1698,7 @@ elif menu == "2. Child Screening":
                 daily_sheet = "daily_screenings_schools"
                 status_idx = 10
                 
-            # Reuse the master frames load_all_data() already fetched
+            # Reuse the master frames the lazy loader already fetched
             # (same sheets: "aw new data" / "1240315 ALL STUDENTS NAMES")
             # instead of downloading a second full copy.
             master_raw = df_aw_master if v_category == "👶 Anganwadis" else df_all_students
@@ -3953,7 +4005,7 @@ elif menu == "12. Automated State Report":
 
     # 🚀 Fetch Master Mapping globally so both tabs run lightning fast!
     with st.spinner("Synchronizing Master Team Databases..."):
-        # Memory fix: reuse the master frames load_all_data() already
+        # Memory fix: reuse the master frames the lazy loader already
         # fetched instead of re-downloading both sheets on every rerun.
         master_aw = df_aw_master
         master_sch = df_all_students
@@ -5008,7 +5060,7 @@ elif menu == "15. Clinical & IFA Tracker":
     
     # --- CACHING FUNCTIONS ---
     def get_master_lists():
-        # Memory fix: these are the same sheets load_all_data() already
+        # Memory fix: these are the same sheets the lazy loader already
         # fetched ("aw new data" / "1240315 ALL STUDENTS NAMES"); caching
         # them again here held a second full copy of both master tables.
         return df_aw_master, df_all_students
