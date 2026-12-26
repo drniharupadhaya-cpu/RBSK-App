@@ -77,6 +77,220 @@ def get_cmtc_referral_df():
 
 get_cmtc_referral_df.clear = _get_cmtc_referral_cached.clear
 
+# ==========================================
+# STATE REVIEW DASHBOARD ENGINE (Module 1)
+# Pure helpers: no Sheet writes, no TTL. Old free-text disease names
+# are cleaned HERE for analysis only; Sheet data is never modified.
+# ==========================================
+import re as _re
+
+def _sr_norm_text(val):
+    """Lowercase, strip punctuation/extra spaces for matching keys."""
+    s = str(val or "").strip().lower()
+    if s in ("nan", "none", "nat", "<na>"):
+        return ""
+    s = _re.sub(r"[^a-z0-9]+", " ", s)
+    return _re.sub(r"\s+", " ", s).strip()
+
+def _sr_normalize_team(val):
+    s = str(val or "").strip().upper()
+    m = _re.search(r"(1240315|1240309)", s)
+    if m:
+        return "TEAM-" + m.group(1)
+    return s if s and s not in ("NAN", "NONE") else "UNASSIGNED"
+
+def _sr_parse_dates(series):
+    """Parse mixed ISO / DD-MM-YYYY / DD/MM/YYYY dates. NaT if invalid."""
+    s = series.astype(str).str.strip()
+    s = s.replace({"": None, "nan": None, "None": None, "NaT": None})
+    try:
+        return pd.to_datetime(s, errors="coerce", dayfirst=True, format="mixed")
+    except (TypeError, ValueError):
+        return pd.to_datetime(s, errors="coerce", dayfirst=True)
+
+def _sr_child_key(name, dob, institution):
+    """Unique-child key: normalized name + DOB + institution."""
+    dob_s = str(dob or "").strip()
+    parsed = _sr_parse_dates(pd.Series([dob_s])).iloc[0]
+    dob_key = parsed.strftime("%Y-%m-%d") if pd.notna(parsed) else _sr_norm_text(dob_s)
+    return "|".join([_sr_norm_text(name), dob_key, _sr_norm_text(institution)])
+
+# Canonical condition -> category. Keys are _sr_norm_text() forms of
+# old free-text variants staff typed before the strict 4D dropdown.
+_SR_DISEASE_ALIASES = {
+    "dc": "[Disease] Dental Conditions / Dental Caries",
+    "dental caries": "[Disease] Dental Conditions / Dental Caries",
+    "dental": "[Disease] Dental Conditions / Dental Caries",
+    "dental conditions dental caries": "[Disease] Dental Conditions / Dental Caries",
+    "disease dental conditions dental caries": "[Disease] Dental Conditions / Dental Caries",
+    "skin": "[Disease] Skin Conditions",
+    "skin disease": "[Disease] Skin Conditions",
+    "skin infection": "[Disease] Skin Conditions",
+    "skin conditions": "[Disease] Skin Conditions",
+    "disease skin conditions": "[Disease] Skin Conditions",
+    "acne": "[Disease] Skin Conditions",
+    "krimi": "[Delay] Worms",
+    "worms": "[Delay] Worms",
+    "worm": "[Delay] Worms",
+    "delay worms": "[Delay] Worms",
+    "re": "[Delay] Refractive error",
+    "refractive error": "[Delay] Refractive error",
+    "delay refractive error": "[Delay] Refractive error",
+    "mild anemia": "[Deficiency] Mild Anemia",
+    "moderate anemia": "[Deficiency] Moderate Anemia",
+    "severe anemia": "[Deficiency] Severe Anemia",
+    "anemia": "[Deficiency] Anemia (grade not recorded)",
+    "sam": "[Deficiency] Severe Acute Malnutrition (SAM)",
+    "severe acute malnutrition sam": "[Deficiency] Severe Acute Malnutrition (SAM)",
+    "deficiency severe acute malnutrition sam": "[Deficiency] Severe Acute Malnutrition (SAM)",
+    "mam": "[Deficiency] Moderate Acute Malnutrition (MAM)",
+    "moderate acute malnutrition mam": "[Deficiency] Moderate Acute Malnutrition (MAM)",
+    "speech delay": "[Delay] Language Delay",
+    "language delay": "[Delay] Language Delay",
+    "delay language delay": "[Delay] Language Delay",
+    "vision impairment": "[Delay] Vision Impairment",
+    "vision impairment blindness": "[Delay] Vision Impairment",
+    "delay vision impairment": "[Delay] Vision Impairment",
+    "chd": "[Defect] Congenital Heart Disease",
+    "congenital heart disease": "[Defect] Congenital Heart Disease",
+    "defect congenital heart disease": "[Defect] Congenital Heart Disease",
+    "cleft lip": "[Defect] Cleft Lip & Palate / Cleft Palate alone",
+    "cleft palate": "[Defect] Cleft Lip & Palate / Cleft Palate alone",
+    "cleft lip palate cleft palate alone": "[Defect] Cleft Lip & Palate / Cleft Palate alone",
+    "defect cleft lip palate cleft palate alone": "[Defect] Cleft Lip & Palate / Cleft Palate alone",
+    "club foot": "[Defect] Club Foot",
+    "defect club foot": "[Defect] Club Foot",
+    "down syndrome": "[Defect] Down's Syndrome",
+    "downs syndrome": "[Defect] Down's Syndrome",
+    "defect down s syndrome": "[Defect] Down's Syndrome",
+    "congenital cataract": "[Defect] Congenital Cataract",
+    "defect congenital cataract": "[Defect] Congenital Cataract",
+    "neural tube defect": "[Defect] Neural Tube Defect",
+    "defect neural tube defect": "[Defect] Neural Tube Defect",
+    "congenital deafness": "[Defect] Congenital Deafness",
+    "congenital blindness": "[Defect] Congenital Blindness",
+    "hydrocephalus": "[Defect] Hydrocephalus",
+    "squint": "[Disease] Squint eyes",
+    "squint eyes": "[Disease] Squint eyes",
+    "disease squint eyes": "[Disease] Squint eyes",
+    "obesity": "[Deficiency] Obesity",
+    "deficiency obesity": "[Deficiency] Obesity",
+    "tobacco": "[Other] Substance Abuse",
+    "tobacco addiction": "[Other] Substance Abuse",
+    "other substance abuse": "[Other] Substance Abuse",
+    "painful mensis": "[Other] Pain during menstruation",
+    "painful menses": "[Other] Pain during menstruation",
+    "pain during menstruation": "[Other] Pain during menstruation",
+    "dysmenorrhea": "[Other] Pain during menstruation",
+    "other pain during menstruation": "[Other] Pain during menstruation",
+    "irregular menstruation": "[Other] Irregular menstruation",
+    "irregular periods": "[Other] Irregular menstruation",
+    "other irregular menstruation": "[Other] Irregular menstruation",
+    "amenorrhoea": "[Other] Amenorrhoea",
+    "amenorrhea": "[Other] Amenorrhoea",
+    "delay in menstruation": "[Other] Delay in menstruation",
+    "other delay in menstruation": "[Other] Delay in menstruation",
+    "convulsive disorders": "[Disease] Convulsive Disorders",
+    "disease convulsive disorders": "[Disease] Convulsive Disorders",
+    "reactive airways disease": "[Disease] Reactive Airways Disease",
+    "disease reactive airways disease": "[Disease] Reactive Airways Disease",
+    "thalessemia": "[Deficiency] Thalassemia",
+    "thalassemia": "[Deficiency] Thalassemia",
+    "deficiency thalessemia": "[Deficiency] Thalassemia",
+    "stunting": "[Deficiency] Stunting",
+    "deficiency stunting": "[Deficiency] Stunting",
+    "goiter": "[Deficiency] Goiter",
+    "goitre": "[Deficiency] Goiter",
+    "sickle cell anemia": "[Deficiency] Sickle Cell Anemia",
+    "vitamin a deficiency bitot spots": "[Deficiency] Vitamin A Deficiency (Bitot Spots)",
+    "vitamin d deficiency rickets": "[Deficiency] Vitamin D Deficiency (Rickets)",
+    "rickets": "[Deficiency] Vitamin D Deficiency (Rickets)",
+    "otitis media": "[Disease] Otitis Media",
+    "disease otitis media": "[Disease] Otitis Media",
+    "inguinal hernia": "[Disease] Inguinal hernia",
+    "umbilical hernia": "[Disease] Umbilical hernia",
+    "neuro motor impairment": "[Delay] Neuro-motor Impairment",
+    "delay neuro motor impairment": "[Delay] Neuro-motor Impairment",
+    "motor delay": "[Delay] Motor Delay",
+    "cognitive delay": "[Delay] Cognitive Delay",
+    "hearing impairment": "[Delay] Hearing Impairment",
+    "cerebral palsy": "[Delay] Cerebral Palsy",
+    "delay cerebral palsy": "[Delay] Cerebral Palsy",
+}
+_SR_NONE_TOKENS = {"", "0", "none", "nan", "normal", "no", "na", "null", "false", "healthy", "-"}
+
+def _sr_category_of(condition):
+    m = _re.match(r"\[(Defect|Deficiency|Disease|Delay|Other)\]", str(condition))
+    return m.group(1) if m else "Other"
+
+def _sr_normalize_disease_token(token):
+    """One token -> canonical condition, None for no-disease, or
+    '[Other] Unmapped: <original>' so nothing is silently dropped."""
+    raw = str(token or "").strip()
+    # Strip emoji / symbols staff or the app added (anemia grade dots).
+    cleaned = _re.sub(r"[^\w\s\-\(\)\&\?/]", " ", raw, flags=_re.UNICODE)
+    key = _sr_norm_text(cleaned.replace("?", " "))
+    if key in _SR_NONE_TOKENS:
+        return None
+    if key in _SR_DISEASE_ALIASES:
+        return _SR_DISEASE_ALIASES[key]
+    # Already-canonical dropdown value, e.g. [Disease] Skin Conditions:
+    # bracket word survives in key; rebuild a tidy canonical label.
+    m = _re.match(r"\[(Defect|Deficiency|Disease|Delay|Other)\]\s*(.+)", raw)
+    if m:
+        return f"[{m.group(1)}] {m.group(2).strip()}"
+    return f"[Other] Unmapped: {raw}"
+
+def _sr_split_diseases(value):
+    """Split combined entries on + , ; and normalize each condition.
+    'DC, krimi' -> dental + worms; '0 + Moderate Anemia' -> anemia."""
+    if value is None:
+        return []
+    parts = _re.split(r"[+,;]", str(value))
+    out = []
+    for part in parts:
+        # Space-joined combos typed without separator, e.g. 'DC KRIMI'.
+        tokens = [part]
+        norm = _sr_norm_text(part)
+        if norm not in _SR_DISEASE_ALIASES and norm not in _SR_NONE_TOKENS:
+            words = norm.split()
+            if len(words) == 2 and all(w in _SR_DISEASE_ALIASES for w in words):
+                tokens = words
+        for tok in tokens:
+            cond = _sr_normalize_disease_token(tok)
+            if cond and cond not in out:
+                out.append(cond)
+    return out
+
+_SR_MAJOR_DEFECT_KEYWORDS = (
+    "cleft", "club foot", "congenital heart", "neural tube",
+    "congenital cataract", "down", "hydrocephalus",
+    "congenital deafness", "congenital blindness",
+    "developmental dysplasia", "retinopathy of prematurity",
+)
+
+def _sr_is_major_defect(condition):
+    c = str(condition).lower()
+    return _sr_category_of(condition) == "Defect" and any(
+        k in c for k in _SR_MAJOR_DEFECT_KEYWORDS)
+
+@st.cache_data(max_entries=1)
+def _get_cmtc_admissions_cached():
+    try:
+        return pd.DataFrame(spreadsheet.worksheet("cmtc_admissions").get_all_records()), None
+    except Exception as e:
+        return pd.DataFrame(), str(e)
+
+def get_cmtc_admissions_df():
+    """CMTC admissions, loaded only when Module 1 dashboard asks.
+    Bounded cache, no TTL; cleared by manual Sync on Module 1."""
+    df, load_error = _get_cmtc_admissions_cached()
+    _report_load_error("cmtc_admissions", "CMTC admissions table", load_error)
+    return df
+
+get_cmtc_admissions_df.clear = _get_cmtc_admissions_cached.clear
+
+
 def get_age(dob_str):
     try:
         birth = pd.to_datetime(dob_str, dayfirst=True)
@@ -440,6 +654,11 @@ def clear_module_caches(menu_choice):
         _today_stats.clear()
     if menu_choice == "16. CMTC Inpatient Tracker":
         get_cmtc_referral_df.clear()
+    if menu_choice == "1. Daily Tour Plan":
+        # State Review dashboard reads both CMTC registers; manual Sync
+        # on Module 1 refetches them. No TTL anywhere.
+        get_cmtc_referral_df.clear()
+        get_cmtc_admissions_df.clear()
 
 def load_module_data(menu_choice):
     """Load only the worksheets the selected module needs, then apply
@@ -589,7 +808,7 @@ elif menu == "1. Daily Tour Plan":
     render_header("Executive Dashboard", "Live team overview and daily screening stats", "📊", "#3b82f6")
 
     # 👇 New Tab initialized here
-    tab_tour, tab_charts, tab_review = st.tabs(["📅 Daily Tour Plan", "📈 Executive Analytics", "🏆 State Review Matrix"])
+    tab_tour, tab_review = st.tabs(["📅 Daily Tour Plan", "🏆 State Review Dashboard"])
 
     with tab_tour:
         st.markdown("#### 🗺️ Manage Daily Tour Plan")
@@ -831,375 +1050,548 @@ elif menu == "1. Daily Tour Plan":
         st.checkbox("Ensure blank referral cards are printed (Backup)")
         st.checkbox("Charge tablet/mobile to 100%")
 
-    with tab_charts:
-        import plotly.express as px
-        aw_logs, sch_logs, df = get_daily_logs()
-
-        if df.empty:
-            st.info("📊 The database is currently empty. Once your team enters screenings in , the charts will automatically appear here!")
-        else:
-            st.markdown("#### 📈 District Command Center")
-            
-            # --- TOP LEVEL DISTRICT METRICS ---
-            total_screened = len(df)
-            total_aw = len(df[df['Location_Type'] == 'Anganwadi']) if 'Location_Type' in df.columns else 0
-            total_sch = len(df[df['Location_Type'] == 'School']) if 'Location_Type' in df.columns else 0
-            
-            # Smart sniff for Status column
-            status_col = next((c for c in df.columns if 'STATUS' in str(c).upper() or 'SAM' in str(c).upper() or 'MAM' in str(c).upper()), None)
-            
-            if status_col:
-                referred_df = df[~df[status_col].astype(str).str.lower().isin(['normal', 'none', '', 'nan', 'healthy', 'false'])]
-                total_referred = len(referred_df)
-            else:
-                referred_df = pd.DataFrame()
-                total_referred = 0
-
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Total Screened", total_screened)
-            c2.metric("Anganwadi", total_aw)
-            c3.metric("School", total_sch)
-            c4.metric("🚨 Referrals", total_referred, delta="Requires Action", delta_color="inverse")
-
-            st.divider()
-            
-            # ==========================================
-            # 🚀 NEW: TEAM ANALYTICS ENGINE
-            # ==========================================
-            st.markdown("#### 👥 Team Performance & Health Demographics")
-            
-            # Dynamic sniffers for Team and Date columns
-            team_col = next((c for c in df.columns if any(k in str(c).upper() for k in ["TEAM", "MHT", "STAFF", "INSTITUTE"])), None)
-            date_col = next((c for c in df.columns if any(k in str(c).upper() for k in ["DATE", "SCREENING"])), None)
-
-            if team_col:
-                # Create a copy to avoid SettingWithCopyWarning
-                df_team = df.copy()
-                df_team[team_col] = df_team[team_col].astype(str).str.strip().str.upper()
-                
-                # 1. HEALTHY VS DISEASED SPLIT (Stacked Bar Chart)
-                if status_col:
-                    def categorize_health(val):
-                        v = str(val).strip().lower()
-                        if v in ['normal', 'none', '', 'nan', 'healthy', 'false']: return 'Healthy'
-                        return 'Referred/4D Detected'
-                    
-                    df_team['Health_Category'] = df_team[status_col].apply(categorize_health)
-                    health_stats = df_team.groupby([team_col, 'Health_Category']).size().reset_index(name='Child_Count')
-                    
-                    fig_team_health = px.bar(
-                        health_stats, 
-                        x=team_col, 
-                        y='Child_Count', 
-                        color='Health_Category',
-                        title="Team-Wise Health Breakdown",
-                        color_discrete_map={'Healthy': '#10b981', 'Referred/4D Detected': '#ef4444'},
-                        barmode='stack',
-                        text='Child_Count'
-                    )
-                    fig_team_health.update_layout(xaxis_title="Mobile Health Team", yaxis_title="Number of Children")
-                    st.plotly_chart(fig_team_health, use_container_width=True)
-
-                # 2. DAILY AVERAGE & TOTALS TABLE
-                if date_col:
-                    st.markdown("**📊 Team Productivity Matrix**")
-                    df_team[date_col] = df_team[date_col].astype(str).str.strip()
-                    
-                    # Calculate stats
-                    team_productivity = df_team.groupby(team_col).agg(
-                        Total_Screened=(team_col, 'count'),
-                        Unique_Working_Days=(date_col, 'nunique')
-                    ).reset_index()
-                    
-                    # Prevent division by zero
-                    team_productivity['Unique_Working_Days'] = team_productivity['Unique_Working_Days'].replace(0, 1)
-                    team_productivity['Average_Daily_Screening'] = (team_productivity['Total_Screened'] / team_productivity['Unique_Working_Days']).round(1)
-                    
-                    # Format for UI
-                    team_productivity = team_productivity.rename(columns={
-                        team_col: "Mobile Health Team",
-                        "Total_Screened": "Total Screened (All Time)",
-                        "Unique_Working_Days": "Active Field Days",
-                        "Average_Daily_Screening": "Avg. Children/Day"
-                    })
-                    
-                    # Sort by highest average
-                    team_productivity = team_productivity.sort_values(by="Avg. Children/Day", ascending=False).reset_index(drop=True)
-                    st.dataframe(team_productivity, use_container_width=True, hide_index=True)
-            else:
-                st.warning("⚠️ Could not detect a 'Team' or 'Institute' column in your data to generate team-wise analytics.")
-
-            st.divider()
-
-            # --- ORIGINAL LOCATION & DISEASE CHARTS ---
-            chart_col1, chart_col2 = st.columns(2)
-
-            with chart_col1:
-                st.markdown("**Screenings by Location**")
-                if 'Location_Type' in df.columns:
-                    loc_counts = df['Location_Type'].value_counts().reset_index()
-                    loc_counts.columns = ['Location', 'Count']
-                    fig_loc = px.pie(loc_counts, values='Count', names='Location', hole=0.4, 
-                                     color_discrete_sequence=['#10b981', '#3b82f6'])
-                    fig_loc.update_traces(textposition='inside', textinfo='percent+label')
-                    st.plotly_chart(fig_loc, use_container_width=True)
-
-            with chart_col2:
-                st.markdown("**Referrals by Condition (4D)**")
-                # Dynamic sniff for Disease column
-                disease_col = next((c for c in referred_df.columns if 'DISEASE' in str(c).upper() or '4D' in str(c).upper()), None)
-                
-                if not referred_df.empty and disease_col:
-                    # Clean up diseases for chart
-                    referred_df['Clean_Disease'] = referred_df[disease_col].astype(str).str.strip()
-                    disease_counts = referred_df[referred_df['Clean_Disease'] != 'nan']['Clean_Disease'].value_counts().reset_index()
-                    disease_counts.columns = ['Condition', 'Cases']
-                    
-                    # Only show top 10 conditions so chart doesn't look messy
-                    disease_counts = disease_counts.head(10)
-                    
-                    fig_dis = px.bar(disease_counts, x='Cases', y='Condition', orientation='h',
-                                     color='Cases', color_continuous_scale='Reds')
-                    fig_dis.update_layout(yaxis={'categoryorder':'total ascending'})
-                    st.plotly_chart(fig_dis, use_container_width=True)
-                else:
-                    st.info("No referral conditions to map yet. Great job MHT-1!")
-
-    # 👇 New State Review Matrix Tab Integrated Here
     with tab_review:
-        st.subheader("🏆 Visavadar Block Executive Summary")
-        st.write("Optimized Zero-Lag view designed for State & District Review Meetings.")
+        st.subheader("🏆 State Review Dashboard — Visavadar Block")
+        st.caption(
+            "One ready-to-print dashboard. Achieved = each child counted "
+            "ONCE (name + DOB + institution) in the selected period; total "
+            "screening entries are shown separately. Old free-text disease "
+            "names are auto-cleaned here only — the Google Sheet is not changed."
+        )
 
-        # ==========================================
-        # STEP 1: ZERO-LAG DATA AGGREGATION ENGINE
-        # ==========================================
-        with st.spinner("Crunching Block-Level Matrix..."):
-            # 1. Compile Denominator (Targets) from Master Sheets
-            target_data = []
-            if not df_aw_master.empty:
-                team_col_aw = next((c for c in df_aw_master.columns if 'TEAM' in str(c).upper()), None)
-                if team_col_aw:
-                    target_data.extend(df_aw_master[team_col_aw].dropna().astype(str).str.strip().str.upper().tolist())
-                    
-            if not df_all_students.empty:
-                team_col_sch = next((c for c in df_all_students.columns if 'TEAM' in str(c).upper()), None)
-                if team_col_sch:
-                    target_data.extend(df_all_students[team_col_sch].dropna().astype(str).str.strip().str.upper().tolist())
+        # ---------- Period selector (default current FY) ----------
+        _today = datetime.date.today()
+        _fy_start_year = _today.year if _today.month >= 4 else _today.year - 1
+        _period_options = [
+            f"FY {_fy_start_year}-{str(_fy_start_year + 1)[-2:]} (1 Apr {_fy_start_year} – 31 Mar {_fy_start_year + 1})",
+            f"FY {_fy_start_year - 1}-{str(_fy_start_year)[-2:]} (1 Apr {_fy_start_year - 1} – 31 Mar {_fy_start_year})",
+            "All time",
+            "Custom range",
+        ]
+        _pc1, _pc2 = st.columns([2, 2])
+        with _pc1:
+            _period_choice = st.selectbox("📅 Period", _period_options, index=0, key="sr_period")
+        if _period_choice == _period_options[0]:
+            _p_start, _p_end = datetime.date(_fy_start_year, 4, 1), datetime.date(_fy_start_year + 1, 3, 31)
+        elif _period_choice == _period_options[1]:
+            _p_start, _p_end = datetime.date(_fy_start_year - 1, 4, 1), datetime.date(_fy_start_year, 3, 31)
+        elif _period_choice == "All time":
+            _p_start, _p_end = datetime.date(2000, 1, 1), datetime.date(2100, 12, 31)
+        else:
+            with _pc2:
+                _custom = st.date_input(
+                    "Custom start – end",
+                    [datetime.date(_fy_start_year, 4, 1), _today],
+                    key="sr_custom_range",
+                )
+            if isinstance(_custom, (list, tuple)) and len(_custom) == 2:
+                _p_start, _p_end = _custom
+            else:
+                _p_start, _p_end = datetime.date(_fy_start_year, 4, 1), _today
+        _period_label = _period_choice if _period_choice != "Custom range" else f"{_p_start} to {_p_end}"
 
-            df_targets = pd.DataFrame(target_data, columns=['Team'])
-            df_targets['Team'] = df_targets['Team'].replace('', 'UNASSIGNED')
-            team_targets = df_targets['Team'].value_counts().reset_index()
-            team_targets.columns = ['Team', 'Total Target']
+        def _in_period(dates):
+            return (dates.dt.date >= _p_start) & (dates.dt.date <= _p_end)
 
-            # 2. Compile Numerator (Achievements) from Daily Logs
-            aw_logs, sch_logs, df_combined = get_daily_logs()
-            
-            # Reconstruct global team mapping dictionary for absolute safety
-            team_map = {}
-            if not df_aw_master.empty and team_col_aw:
-                aw_inst_col = next((c for c in df_aw_master.columns if any(k in str(c).upper() for k in ["INSTITUTE", "AWC", "CENTER"])), None)
-                if aw_inst_col:
-                    team_map.update(dict(zip(df_aw_master[aw_inst_col].astype(str).str.strip(), df_aw_master[team_col_aw].astype(str).str.strip().str.upper())))
-                    
-            if not df_all_students.empty and team_col_sch:
-                sch_inst_col = next((c for c in df_all_students.columns if any(k in str(c).upper() for k in ["INSTITUTION", "SCHOOL"])), None)
-                if sch_inst_col:
-                    team_map.update(dict(zip(df_all_students[sch_inst_col].astype(str).str.strip(), df_all_students[team_col_sch].astype(str).str.strip().str.upper())))
+        # ---------- Targets (master rosters) ----------
+        def _target_counts(df_master):
+            counts = {}
+            if df_master is None or df_master.empty:
+                return counts
+            team_col = next((c for c in df_master.columns if "team" in str(c).lower()), None)
+            if not team_col:
+                return counts
+            for val in df_master[team_col].astype(str):
+                team = _sr_normalize_team(val)
+                counts[team] = counts.get(team, 0) + 1
+            return counts
 
-            achieved_data = []
-            inst_col_comb = None
-            if not df_combined.empty:
-                inst_col_comb = next((c for c in df_combined.columns if any(k in str(c).upper() for k in ["INST", "SCHOOL", "AWC", "CENTER"])), None)
-                if inst_col_comb:
-                    df_combined['Mapped Team'] = df_combined[inst_col_comb].astype(str).str.strip().map(team_map).fillna("UNASSIGNED")
-                    achieved_data = df_combined['Mapped Team'].tolist()
+        def _institution_team_map(df_master, inst_candidates):
+            mapping, conflicts = {}, 0
+            if df_master is None or df_master.empty:
+                return mapping, conflicts
+            team_col = next((c for c in df_master.columns if "team" in str(c).lower()), None)
+            inst_col = next((c for c in df_master.columns
+                             if str(c).strip().lower() in inst_candidates), None)
+            if not team_col or not inst_col:
+                return mapping, conflicts
+            for inst, team_val in zip(df_master[inst_col].astype(str),
+                                      df_master[team_col].astype(str)):
+                key = _sr_norm_text(inst)
+                team = _sr_normalize_team(team_val)
+                if not key or team == "UNASSIGNED":
+                    continue
+                if key in mapping and mapping[key] != team:
+                    conflicts += 1  # same institution under both teams
+                    continue
+                mapping[key] = team
+            return mapping, conflicts
 
-            df_achieved = pd.DataFrame(achieved_data, columns=['Team'])
-            team_achieved = df_achieved['Team'].value_counts().reset_index()
-            team_achieved.columns = ['Team', 'Total Screened']
+        _aw_targets = _target_counts(df_aw_master)
+        _sch_targets = _target_counts(df_all_students)
+        _aw_map, _aw_conflicts = _institution_team_map(df_aw_master, {"awc name"})
+        _sch_map, _sch_conflicts = _institution_team_map(df_all_students, {"school"})
 
-            # 3. Merge Matrix
-            df_matrix = pd.merge(team_targets, team_achieved, on='Team', how='outer').fillna(0)
-            df_matrix = df_matrix[df_matrix['Team'] != "UNASSIGNED"]
-            df_matrix['Pending'] = (df_matrix['Total Target'] - df_matrix['Total Screened']).clip(lower=0)
-            df_matrix['Coverage %'] = (df_matrix['Total Screened'] / df_matrix['Total Target'] * 100).fillna(0).round(1)
+        # ---------- Achieved: unique children in period ----------
+        _aw_logs, _sch_logs, _combined_logs = get_daily_logs()
+        _quality = {"entries_total": 0, "entries_period": 0, "bad_dates": 0,
+                    "outside_period": 0}
 
-            # 4. 4D Extraction Pipeline
-            df_4d_cases = pd.DataFrame()
-            disease_col = None
-            if not df_combined.empty:
-                disease_col = next((c for c in df_combined.columns if any(k in str(c).upper() for k in ["DISEASE", "4D", "DEFECT"])), None)
-                if disease_col and 'Mapped Team' in df_combined.columns:
-                    def is_disease(val):
-                        v = str(val).strip().lower()
-                        return v not in ['', 'nan', 'none', 'no', 'null', 'na', 'false', 'normal']
-                    df_4d_cases = df_combined[df_combined[disease_col].apply(is_disease)].copy()
+        def _prepare_logs(df_logs, location, inst_col_name, name_col_name, team_map):
+            """Return period-filtered frame with Team + ChildKey columns."""
+            if df_logs is None or df_logs.empty:
+                return pd.DataFrame()
+            df = df_logs.copy()
+            df.columns = [str(c).strip() for c in df.columns]
+            date_col = next((c for c in df.columns if "date" in c.lower()), None)
+            inst_col = inst_col_name if inst_col_name in df.columns else next(
+                (c for c in df.columns if any(k in c.lower()
+                 for k in ("institute", "institution", "school", "awc"))), None)
+            name_col = name_col_name if name_col_name in df.columns else next(
+                (c for c in df.columns if "name" in c.lower()), None)
+            dob_col = next((c for c in df.columns if c.strip().lower() == "dob"), None)
+            if not date_col or not inst_col or not name_col:
+                return pd.DataFrame()
+            _quality["entries_total"] += len(df)
+            dates = _sr_parse_dates(df[date_col])
+            _quality["bad_dates"] += int(dates.isna().sum())
+            keep = dates.notna() & _in_period(dates)
+            _quality["outside_period"] += int((dates.notna() & ~_in_period(dates)).sum())
+            df = df[keep].copy()
+            df["_date"] = dates[keep]
+            _quality["entries_period"] += len(df)
+            df["Location_Type"] = location
+            df["_inst"] = df[inst_col].astype(str)
+            df["_name"] = df[name_col].astype(str)
+            df["Team"] = df["_inst"].map(lambda v: team_map.get(_sr_norm_text(v), "UNASSIGNED"))
+            dob_vals = df[dob_col].astype(str) if dob_col else [""] * len(df)
+            df["ChildKey"] = [
+                _sr_child_key(n, d, i) if _sr_norm_text(n) else f"row|{location}|{idx}"
+                for idx, (n, d, i) in enumerate(zip(df["_name"], dob_vals, df["_inst"]))
+            ]
+            return df
 
-        # ==========================================
-        # STEP 2: TOP ROW KPIs
-        # ==========================================
-        total_target_block = df_matrix['Total Target'].sum()
-        total_screened_block = df_matrix['Total Screened'].sum()
-        overall_pct = (total_screened_block / total_target_block * 100) if total_target_block > 0 else 0
-        total_4d_detected = len(df_4d_cases) if not df_4d_cases.empty else 0
+        _aw_period = _prepare_logs(_aw_logs, "Anganwadi", "Institute", "Child Name", _aw_map)
+        _sch_period = _prepare_logs(_sch_logs, "School", "Institution", "Student Name", _sch_map)
+        _period_frames = [f for f in (_aw_period, _sch_period) if not f.empty]
+        _period_df = (pd.concat(_period_frames, ignore_index=True)
+                      if _period_frames else pd.DataFrame())
 
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("🎯 Block Total Target", f"{int(total_target_block):,}")
-        k2.metric("✅ Total Screened", f"{int(total_screened_block):,}")
-        k3.metric("📈 Overall Coverage", f"{overall_pct:.1f}%")
-        k4.metric("🚨 Total 4D Cases", total_4d_detected)
+        def _unique_count(df):
+            return int(df["ChildKey"].nunique()) if not df.empty else 0
 
-        st.divider()
+        _teams = sorted({t for t in list(_aw_targets) + list(_sch_targets)
+                         if t != "UNASSIGNED"})
+        _matrix_rows = []
+        for team in _teams:
+            aw_t, sch_t = _aw_targets.get(team, 0), _sch_targets.get(team, 0)
+            aw_a = _unique_count(_aw_period[_aw_period["Team"] == team]) if not _aw_period.empty else 0
+            sch_a = _unique_count(_sch_period[_sch_period["Team"] == team]) if not _sch_period.empty else 0
+            tot_t, tot_a = aw_t + sch_t, aw_a + sch_a
+            _matrix_rows.append({
+                "Team": team,
+                "AW Target": aw_t, "AW Screened (unique)": aw_a,
+                "AW Pending": max(aw_t - aw_a, 0),
+                "AW %": round(aw_a / aw_t * 100, 1) if aw_t else 0.0,
+                "School Target": sch_t, "School Screened (unique)": sch_a,
+                "School Pending": max(sch_t - sch_a, 0),
+                "School %": round(sch_a / sch_t * 100, 1) if sch_t else 0.0,
+                "Total Target": tot_t, "Total Screened (unique)": tot_a,
+                "Total Pending": max(tot_t - tot_a, 0),
+                "Coverage %": round(tot_a / tot_t * 100, 1) if tot_t else 0.0,
+            })
+        _df_matrix = pd.DataFrame(_matrix_rows)
+        _unassigned_aw = _unique_count(_aw_period[_aw_period["Team"] == "UNASSIGNED"]) if not _aw_period.empty else 0
+        _unassigned_sch = _unique_count(_sch_period[_sch_period["Team"] == "UNASSIGNED"]) if not _sch_period.empty else 0
+        _unassigned_unique = _unassigned_aw + _unassigned_sch
+        _total_target = int(_df_matrix["Total Target"].sum()) if not _df_matrix.empty else 0
+        _assigned_unique = int(_df_matrix["Total Screened (unique)"].sum()) if not _df_matrix.empty else 0
+        _screened_unique_all = _unique_count(_period_df)
+        _coverage = round(_assigned_unique / _total_target * 100, 1) if _total_target else 0.0
+        _pending = max(_total_target - _assigned_unique, 0)
 
-        # ==========================================
-        # STEP 3: MIDDLE ROW (COVERAGE MATRIX)
-        # ==========================================
-        st.markdown("#### 👥 Team-Wise Coverage Matrix")
-        c1, c2 = st.columns([1, 1.5])
-        with c1:
-            st.dataframe(df_matrix[['Team', 'Total Target', 'Total Screened', 'Pending', 'Coverage %']], hide_index=True, use_container_width=True)
-        with c2:
-            import plotly.express as px
-            fig_cov = px.bar(
-                df_matrix.melt(id_vars='Team', value_vars=['Total Target', 'Total Screened'], var_name='Metric', value_name='Children'),
-                x='Team', y='Children', color='Metric', barmode='group',
-                color_discrete_map={'Total Target': '#94a3b8', 'Total Screened': '#10b981'}
+        # ---------- KPI row ----------
+        st.markdown(f"#### 🎯 Coverage — {_period_label}")
+        _k1, _k2, _k3, _k4, _k5 = st.columns(5)
+        _k1.metric("🎯 Total Target", f"{_total_target:,}")
+        _k2.metric("✅ Screened (unique children)", f"{_assigned_unique:,}",
+                   help="Team-assigned unique children. Unassigned shown below.")
+        _k3.metric("📈 Coverage %", f"{_coverage}%")
+        _k4.metric("⏳ Pending", f"{_pending:,}")
+        _k5.metric("🧾 Screening entries (period)", f"{_quality['entries_period']:,}",
+                   help="All entries incl. repeat screenings of same child.")
+        if _unassigned_unique:
+            st.warning(
+                f"⚠️ {_unassigned_unique:,} unique children screened "
+                f"(AW {_unassigned_aw:,}, School {_unassigned_sch:,}) could not be "
+                "matched to a team because the institution name in daily logs does "
+                "not match the master roster. They are NOT in coverage % above and "
+                "are shown as UNASSIGNED in the matrix — fix institution spelling "
+                "to assign them."
             )
-            fig_cov.update_layout(margin=dict(l=0, r=0, t=30, b=0), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
-            st.plotly_chart(fig_cov, use_container_width=True)
 
-        st.divider()
+        st.markdown("#### 👥 Team-wise Coverage Matrix (Anganwadi + School)")
+        _matrix_display = _df_matrix.copy()
+        if not _matrix_display.empty:
+            _total_row = {"Team": "TOTAL (assigned)"}
+            for col in _matrix_display.columns[1:]:
+                if col.endswith("%"):
+                    continue
+                _total_row[col] = int(_matrix_display[col].sum())
+            _total_row["AW %"] = round(_total_row["AW Screened (unique)"] / _total_row["AW Target"] * 100, 1) if _total_row["AW Target"] else 0.0
+            _total_row["School %"] = round(_total_row["School Screened (unique)"] / _total_row["School Target"] * 100, 1) if _total_row["School Target"] else 0.0
+            _total_row["Coverage %"] = _coverage
+            _matrix_display = pd.concat(
+                [_matrix_display, pd.DataFrame([_total_row])], ignore_index=True)
+        if _unassigned_unique:
+            _matrix_display = pd.concat([_matrix_display, pd.DataFrame([{
+                "Team": "UNASSIGNED (institution not matched)",
+                "AW Screened (unique)": _unassigned_aw,
+                "School Screened (unique)": _unassigned_sch,
+                "Total Screened (unique)": _unassigned_unique,
+            }])], ignore_index=True)
+        st.dataframe(_matrix_display.fillna("—"), hide_index=True, use_container_width=True)
 
-        # ==========================================
-        # STEP 4: BOTTOM ROW (4D DISEASE MATRIX)
-        # ==========================================
-        st.markdown("#### 🦠 Cross-Tabulation: 4D Disease Matrix")
-        if not df_4d_cases.empty and disease_col:
-            disease_pivot = pd.crosstab(df_4d_cases[disease_col], df_4d_cases['Mapped Team'])
-            st.dataframe(disease_pivot, use_container_width=True)
-        else:
-            st.info("No 4D cases recorded across the block yet.")
-
-        st.divider()
-
-        # ==========================================
-        # STEP 5: MAJOR BIRTH DEFECTS REGISTRY
-        # ==========================================
-        st.markdown("#### 🚨 Major Birth Defects (Category 1) Registry")
-        critical_keywords = ['cleft lip', 'cleft palate', 'club foot', 'chd', 'congenital heart', 'neural tube', 'congenital cataract', 'down syndrome']
-
-        if not df_4d_cases.empty and disease_col:
-            df_4d_cases['Is_Critical'] = df_4d_cases[disease_col].apply(lambda x: any(k in str(x).lower() for k in critical_keywords))
-            critical_cases = df_4d_cases[df_4d_cases['Is_Critical']].copy()
-
-            if not critical_cases.empty:
-                child_name_col = next((c for c in critical_cases.columns if any(k in str(c).upper() for k in ["NAME", "CHILD", "STUDENT"])), None)
-                contact_col = next((c for c in critical_cases.columns if any(k in str(c).upper() for k in ["CONTACT", "PHONE", "MOBILE"])), None)
-
-                disp_cols = {}
-                if child_name_col: disp_cols['Child Name'] = critical_cases[child_name_col]
-                if inst_col_comb: disp_cols['Institution'] = critical_cases[inst_col_comb]
-                disp_cols['Team'] = critical_cases['Mapped Team']
-                disp_cols['Condition (4D)'] = critical_cases[disease_col]
-                if contact_col: disp_cols['Contact'] = critical_cases[contact_col]
-
-                st.dataframe(pd.DataFrame(disp_cols), hide_index=True, use_container_width=True)
-            else:
-                st.success("No critical Category 1 Birth Defects detected currently.")
-        else:
-             st.info("No cases to filter.")
-
-        st.divider()
-
-        # ==========================================
-        # STEP 6: SAM/MAM TRIAGE SUMMARY
-        # ==========================================
-        st.markdown("#### ⚖️ Nutrition: SAM/MAM Triage & Recovery")
+        # Small executive charts
         try:
-            df_cmtc = get_cmtc_referral_df()
-            df_cmtc = df_cmtc.loc[:, ~df_cmtc.columns.str.contains('^Unnamed')]
-
-            if not df_cmtc.empty and 'Status' in df_cmtc.columns and 'Current Status' in df_cmtc.columns:
-                total_sam = len(df_cmtc[df_cmtc['Status'].astype(str).str.strip().str.upper() == 'SAM'])
-                total_mam = len(df_cmtc[df_cmtc['Status'].astype(str).str.strip().str.upper() == 'MAM'])
-                recovered = len(df_cmtc[df_cmtc['Current Status'].astype(str).str.strip().str.title().isin(['Recovered', 'Discharged'])])
-
-                m1, m2, m3 = st.columns(3)
-                m1.error(f"🔴 Total SAM Cases: {total_sam}")
-                m2.warning(f"🟡 Total MAM Cases: {total_mam}")
-                m3.success(f"🟢 Successfully Recovered: {recovered}")
-            else:
-                st.info("No nutritional cases logged in CMTC referral.")
-        except:
-            st.warning("Could not establish connection to CMTC Referral data.")
-
+            import plotly.express as px
+            _ch1, _ch2 = st.columns(2)
+            with _ch1:
+                if not _df_matrix.empty:
+                    _fig_cov = px.bar(
+                        _df_matrix.melt(id_vars="Team",
+                                        value_vars=["Total Target", "Total Screened (unique)"],
+                                        var_name="Metric", value_name="Children"),
+                        x="Team", y="Children", color="Metric", barmode="group",
+                        title="Target vs Screened (unique) by Team",
+                        color_discrete_map={"Total Target": "#94a3b8",
+                                            "Total Screened (unique)": "#10b981"})
+                    st.plotly_chart(_fig_cov, use_container_width=True)
+            with _ch2:
+                _loc_df = pd.DataFrame({
+                    "Location": ["Anganwadi", "School"],
+                    "Unique children": [_unique_count(_aw_period), _unique_count(_sch_period)],
+                })
+                if _loc_df["Unique children"].sum() > 0:
+                    _fig_loc = px.pie(_loc_df, values="Unique children", names="Location",
+                                      hole=0.4, title="Screened (unique) by Location",
+                                      color_discrete_sequence=["#10b981", "#3b82f6"])
+                    _fig_loc.update_traces(textposition="inside", textinfo="percent+label")
+                    st.plotly_chart(_fig_loc, use_container_width=True)
+        except Exception:
+            pass  # charts are decorative; tables carry the numbers
         st.divider()
 
-        # ==========================================
-        # STEP 7: EXECUTIVE PDF EXPORT
-        # ==========================================
-        st.markdown("#### 🖨️ Generate Executive Report")
-        if st.button("📄 Generate Block Executive Summary (PDF)", type="primary"):
-            with st.spinner("Compiling PDF..."):
+        # ---------- SAM / MAM: detected vs CMTC admitted ----------
+        st.markdown("#### ⚖️ Nutrition: SAM / MAM Detected & CMTC Admissions")
+        _sam_rows = []
+        try:
+            _df_ref = get_cmtc_referral_df()
+            if _df_ref is not None and not _df_ref.empty:
+                _df_ref = _df_ref.copy()
+                _df_ref.columns = [str(c).strip() for c in _df_ref.columns]
+                _ref_dates = (_sr_parse_dates(_df_ref["Date"])
+                              if "Date" in _df_ref.columns else pd.Series([pd.NaT] * len(_df_ref)))
+                _ref_period = _df_ref[_ref_dates.notna() & _in_period(_ref_dates)].copy()
+                _ref_bad_dates = int(_ref_dates.isna().sum())
+            else:
+                _ref_period, _ref_bad_dates = pd.DataFrame(), 0
+        except Exception:
+            _ref_period, _ref_bad_dates = pd.DataFrame(), 0
+        try:
+            _df_adm = get_cmtc_admissions_df()
+            if _df_adm is not None and not _df_adm.empty:
+                _df_adm = _df_adm.copy()
+                _df_adm.columns = [str(c).strip() for c in _df_adm.columns]
+                _adm_dates = (_sr_parse_dates(_df_adm["Admission Date"])
+                              if "Admission Date" in _df_adm.columns
+                              else pd.Series([pd.NaT] * len(_df_adm)))
+                _adm_period = _df_adm[_adm_dates.notna() & _in_period(_adm_dates)].copy()
+            else:
+                _adm_period = pd.DataFrame()
+        except Exception:
+            _adm_period = pd.DataFrame()
+
+        for _label in ("SAM", "MAM"):
+            _detected = _counselled = _recovered = _pending_fu = _adm_date_filled = 0
+            if not _ref_period.empty and "Status" in _ref_period.columns:
+                _sub = _ref_period[_ref_period["Status"].astype(str).str.strip().str.upper() == _label]
+                _detected = len(_sub)
+                if "Current Status" in _sub.columns:
+                    _cur = _sub["Current Status"].astype(str).str.strip().str.lower()
+                    _counselled = int((_cur == "counselled").sum())
+                    _recovered = int(_cur.isin(["recovered", "discharged"]).sum())
+                    _pending_fu = int((_cur == "").sum())
+                if "Admission Date" in _sub.columns:
+                    _adm_date_filled = int(_sub["Admission Date"].astype(str).str.strip()
+                                           .replace({"nan": "", "None": ""}).ne("").sum())
+            _admitted_total = _currently = _discharged = 0
+            if not _adm_period.empty and "Diagnosis" in _adm_period.columns:
+                _asub = _adm_period[_adm_period["Diagnosis"].astype(str).str.strip().str.upper() == _label]
+                _admitted_total = len(_asub)
+                if "Status" in _asub.columns:
+                    _ast = _asub["Status"].astype(str).str.strip().str.lower()
+                    _currently = int((_ast == "admitted").sum())
+                    _discharged = int(_ast.str.contains("discharg").sum())
+            _sam_rows.append({
+                "Category": _label,
+                "Detected (referral register)": _detected,
+                "Counselled": _counselled,
+                "Recovered / Discharged (referral)": _recovered,
+                "Pending follow-up (blank status)": _pending_fu,
+                "Admission date filled (referral)": _adm_date_filled,
+                "Admitted in CMTC (admissions register)": _admitted_total,
+                "Currently admitted": _currently,
+                "Discharged (admissions)": _discharged,
+            })
+        _df_sam = pd.DataFrame(_sam_rows)
+        st.dataframe(_df_sam, hide_index=True, use_container_width=True)
+        st.caption(
+            "Detected/counselled/recovered come from cmtc_referral; admitted counts "
+            "come from the separate cmtc_admissions register. The two registers have "
+            "no common ID, so 'pending admission' is not calculated by subtraction — "
+            "that would be a false number. Blank Current Status = pending follow-up."
+            + (f" {_ref_bad_dates} referral rows have no readable date and are excluded "
+               "from period counts." if _ref_bad_dates else "")
+        )
+        st.divider()
+
+        # ---------- 4D: normalized conditions ----------
+        st.markdown("#### 🦠 4D Analysis (old free-text names auto-cleaned)")
+        _cond_records = []  # one row per unique child + condition
+        _seen_child_cond = set()
+        _birth_defect_rows = []
+        if not _period_df.empty and "Diseases" in _period_df.columns:
+            for _, _row in _period_df.iterrows():
+                for _cond in _sr_split_diseases(_row.get("Diseases", "")):
+                    _key = (_row["ChildKey"], _cond)
+                    if _key in _seen_child_cond:
+                        continue
+                    _seen_child_cond.add(_key)
+                    _cond_records.append({
+                        "Condition": _cond,
+                        "Category": _sr_category_of(_cond),
+                        "Team": _row["Team"],
+                        "Location": _row["Location_Type"],
+                        "ChildKey": _row["ChildKey"],
+                    })
+                    if _sr_is_major_defect(_cond):
+                        _birth_defect_rows.append({
+                            "Child Name": _row.get("_name", ""),
+                            "DOB": str(_row.get("DOB", "")),
+                            "Gender": str(_row.get("Gender", "")),
+                            "Institution": _row.get("_inst", ""),
+                            "Team": _row["Team"],
+                            "Condition": _cond,
+                            "Contact": str(_row.get("Contact Number", "")),
+                            "Screening Date": _row["_date"].strftime("%d-%m-%Y")
+                            if pd.notna(_row.get("_date")) else "",
+                        })
+        _df_cond = pd.DataFrame(_cond_records)
+        _children_with_condition = int(_df_cond["ChildKey"].nunique()) if not _df_cond.empty else 0
+        st.metric("Children with ≥1 condition (unique, period)", f"{_children_with_condition:,}")
+
+        _cat_order = ["Defect", "Deficiency", "Disease", "Delay", "Other"]
+        if not _df_cond.empty:
+            _df_cat = (_df_cond.groupby("Category")
+                       .agg(**{"Child-condition count": ("ChildKey", "count"),
+                               "Unique children": ("ChildKey", "nunique")})
+                       .reindex([c for c in _cat_order if c in set(_df_cond["Category"])])
+                       .reset_index())
+        else:
+            _df_cat = pd.DataFrame(columns=["Category", "Child-condition count", "Unique children"])
+        st.markdown("**4D Category Summary**")
+        st.dataframe(_df_cat, hide_index=True, use_container_width=True)
+
+        if not _df_cond.empty:
+            _pivot = pd.crosstab(_df_cond["Condition"], _df_cond["Team"])
+            for _t in _teams + ["UNASSIGNED"]:
+                if _t not in _pivot.columns:
+                    _pivot[_t] = 0
+            _pivot = _pivot[_teams + ["UNASSIGNED"]]
+            _pivot["Total"] = _pivot.sum(axis=1)
+            _pivot = _pivot.sort_values("Total", ascending=False).reset_index()
+            _pivot.insert(1, "Category", _pivot["Condition"].map(_sr_category_of))
+        else:
+            _pivot = pd.DataFrame(columns=["Condition", "Category"] + _teams + ["UNASSIGNED", "Total"])
+        st.markdown("**Condition-wise (normalized) × Team** — unique children per condition")
+        st.dataframe(_pivot, hide_index=True, use_container_width=True)
+
+        _unmapped = _pivot[_pivot["Condition"].str.startswith("[Other] Unmapped:")] \
+            if not _pivot.empty else pd.DataFrame()
+        if not _unmapped.empty:
+            with st.expander(f"🔍 Unmapped old names ({len(_unmapped)}) — review & tell Muse to add mapping"):
+                st.dataframe(_unmapped[["Condition", "Total"]], hide_index=True,
+                             use_container_width=True)
+        try:
+            import plotly.express as px
+            if not _pivot.empty:
+                _top10 = _pivot.head(10).iloc[::-1]
+                _fig_dis = px.bar(_top10, x="Total", y="Condition", orientation="h",
+                                  title="Top 10 Conditions (unique children)",
+                                  color="Total", color_continuous_scale="Reds")
+                st.plotly_chart(_fig_dis, use_container_width=True)
+        except Exception:
+            pass
+        st.divider()
+
+        # ---------- Major birth defects line list ----------
+        st.markdown("#### 🚨 Major Birth Defects — Line List")
+        _df_birth = pd.DataFrame(_birth_defect_rows)
+        if not _df_birth.empty:
+            _df_birth = _df_birth.drop_duplicates(
+                subset=["Child Name", "DOB", "Institution", "Condition"])
+            st.dataframe(_df_birth, hide_index=True, use_container_width=True)
+        else:
+            st.success("No major birth defects recorded in this period.")
+        st.divider()
+
+        # ---------- Data quality ----------
+        with st.expander("🧹 Data-quality notes (why numbers differ from old tabs)"):
+            st.write(
+                f"- Screening entries total in logs: {_quality['entries_total']:,}; "
+                f"in selected period: {_quality['entries_period']:,}; "
+                f"outside period: {_quality['outside_period']:,}; "
+                f"unreadable dates excluded: {_quality['bad_dates']:,}.\n"
+                f"- Unique children screened in period (incl. unassigned): "
+                f"{_screened_unique_all:,}; repeat entries removed from coverage: "
+                f"{max(_quality['entries_period'] - _screened_unique_all, 0):,}.\n"
+                f"- Unassigned unique children: {_unassigned_unique:,} "
+                "(institution name mismatch; shown, not hidden).\n"
+                f"- Institutions appearing under both teams in master rosters: "
+                f"AW {_aw_conflicts}, School {_sch_conflicts} rows ignored for mapping "
+                "(first team kept).\n"
+                "- Coverage % = team-assigned unique children ÷ target. "
+                "Pending = target − assigned unique (never below 0)."
+            )
+
+        # ---------- Downloads: Excel / CSV / full PDF ----------
+        st.markdown("#### 🖨️ Download State Review Report")
+        _dl1, _dl2, _dl3 = st.columns(3)
+        with _dl1:
+            try:
+                _xlsx_buf = BytesIO()
+                with pd.ExcelWriter(_xlsx_buf, engine="openpyxl") as _writer:
+                    pd.DataFrame([
+                        {"Item": "Period", "Value": _period_label},
+                        {"Item": "Total Target", "Value": _total_target},
+                        {"Item": "Screened unique (assigned)", "Value": _assigned_unique},
+                        {"Item": "Screened unique (incl. unassigned)", "Value": _screened_unique_all},
+                        {"Item": "Coverage % (assigned/target)", "Value": _coverage},
+                        {"Item": "Pending", "Value": _pending},
+                        {"Item": "Screening entries in period", "Value": _quality["entries_period"]},
+                        {"Item": "Unassigned unique", "Value": _unassigned_unique},
+                    ]).to_excel(_writer, sheet_name="KPI", index=False)
+                    _matrix_display.to_excel(_writer, sheet_name="Team Matrix", index=False)
+                    _df_sam.to_excel(_writer, sheet_name="SAM-MAM", index=False)
+                    _df_cat.to_excel(_writer, sheet_name="4D Category", index=False)
+                    _pivot.to_excel(_writer, sheet_name="4D Condition x Team", index=False)
+                    (_df_birth if not _df_birth.empty else
+                     pd.DataFrame(columns=["Child Name", "Condition"])).to_excel(
+                        _writer, sheet_name="Birth Defects", index=False)
+                st.download_button(
+                    "⬇️ Excel (all sections)", data=_xlsx_buf.getvalue(),
+                    file_name=f"State_Review_{_today.isoformat()}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True)
+            except Exception as _e:
+                st.caption(f"Excel export unavailable: {_e}")
+        with _dl2:
+            st.download_button(
+                "⬇️ CSV (team matrix)",
+                data=_matrix_display.to_csv(index=False).encode("utf-8"),
+                file_name=f"State_Review_Matrix_{_today.isoformat()}.csv",
+                mime="text/csv", use_container_width=True)
+        with _dl3:
+            if st.button("📄 Generate Full PDF Report", type="primary",
+                         use_container_width=True):
                 try:
                     from fpdf import FPDF
                     import base64
-                    import datetime
 
-                    pdf = FPDF(unit='pt', format='A4')
-                    pdf.add_page()
-                    pdf.set_font('Helvetica', 'B', 18)
-                    pdf.cell(0, 30, "VISAVADAR BLOCK - RBSK EXECUTIVE SUMMARY", align='C', ln=True)
+                    def _pdf_text(v):
+                        return str(v).encode("latin-1", "replace").decode("latin-1")
 
-                    pdf.set_font('Helvetica', '', 12)
-                    pdf.cell(0, 20, f"Generated On: {datetime.date.today().strftime('%d-%m-%Y')}", align='C', ln=True)
-                    pdf.ln(20)
+                    _pdf = FPDF(unit="pt", format="A4")
+                    _pdf.set_auto_page_break(auto=True, margin=36)
+                    _pdf.add_page()
+                    _pdf.set_font("Helvetica", "B", 16)
+                    _pdf.cell(0, 24, "VISAVADAR BLOCK - RBSK STATE REVIEW REPORT",
+                              align="C", ln=True)
+                    _pdf.set_font("Helvetica", "", 11)
+                    _pdf.cell(0, 16, _pdf_text(
+                        f"Period: {_period_label} | Generated: {_today.strftime('%d-%m-%Y')}"),
+                        align="C", ln=True)
+                    _pdf.cell(0, 16, "Achieved = unique children (name+DOB+institution). "
+                              "Old disease names auto-cleaned for analysis only.",
+                              align="C", ln=True)
+                    _pdf.ln(8)
 
-                    # KPI Table
-                    pdf.set_font('Helvetica', 'B', 14)
-                    pdf.set_fill_color(220, 220, 220)
-                    pdf.cell(0, 25, " 1. OVERALL KPI", border=1, ln=True, fill=True)
+                    def _pdf_section(title):
+                        _pdf.set_font("Helvetica", "B", 13)
+                        _pdf.set_fill_color(220, 220, 220)
+                        _pdf.cell(0, 22, _pdf_text(" " + title), border=1, ln=True, fill=True)
+                        _pdf.set_font("Helvetica", "", 10)
 
-                    pdf.set_font('Helvetica', '', 12)
-                    pdf.cell(150, 25, "Block Target:", border=1)
-                    pdf.cell(120, 25, f"{int(total_target_block)}", border=1, ln=True)
-                    pdf.cell(150, 25, "Total Screened:", border=1)
-                    pdf.cell(120, 25, f"{int(total_screened_block)}", border=1, ln=True)
-                    pdf.cell(150, 25, "Coverage:", border=1)
-                    pdf.cell(120, 25, f"{overall_pct:.1f}%", border=1, ln=True)
-                    pdf.ln(10)
+                    def _pdf_table(df, col_widths=None, font_size=9):
+                        if df is None or df.empty:
+                            _pdf.cell(0, 16, "No data.", ln=True)
+                            _pdf.ln(6)
+                            return
+                        cols = list(df.columns)
+                        widths = col_widths or [523 / len(cols)] * len(cols)
+                        _pdf.set_font("Helvetica", "B", font_size)
+                        for col, w in zip(cols, widths):
+                            _pdf.cell(w, 16, _pdf_text(str(col))[:28], border=1, align="C")
+                        _pdf.ln()
+                        _pdf.set_font("Helvetica", "", font_size)
+                        for _, row in df.iterrows():
+                            for col, w in zip(cols, widths):
+                                _pdf.cell(w, 15, _pdf_text(str(row[col]))[:34],
+                                          border=1, align="C")
+                            _pdf.ln()
+                        _pdf.ln(8)
 
-                    # Matrix Table
-                    pdf.set_font('Helvetica', 'B', 14)
-                    pdf.cell(0, 25, " 2. TEAM PERFORMANCE", border=1, ln=True, fill=True)
-                    
-                    pdf.set_font('Helvetica', 'B', 11)
-                    pdf.cell(150, 20, "Team Name", border=1)
-                    pdf.cell(100, 20, "Target", border=1)
-                    pdf.cell(100, 20, "Screened", border=1)
-                    pdf.cell(100, 20, "Pending", border=1)
-                    pdf.cell(80, 20, "Coverage %", border=1, ln=True)
-
-                    pdf.set_font('Helvetica', '', 11)
-                    for _, row in df_matrix.iterrows():
-                        pdf.cell(150, 20, str(row['Team']), border=1)
-                        pdf.cell(100, 20, str(int(row['Total Target'])), border=1)
-                        pdf.cell(100, 20, str(int(row['Total Screened'])), border=1)
-                        pdf.cell(100, 20, str(int(row['Pending'])), border=1)
-                        pdf.cell(80, 20, f"{row['Coverage %']}%", border=1, ln=True)
-
-                    pdf_bytes = bytes(pdf.output())
-                    b64 = base64.b64encode(pdf_bytes).decode()
-
+                    _pdf_section("1. OVERALL KPI")
+                    _pdf_table(pd.DataFrame([
+                        {"Item": "Total Target", "Value": _total_target},
+                        {"Item": "Screened (unique, assigned)", "Value": _assigned_unique},
+                        {"Item": "Screened (unique, incl. unassigned)", "Value": _screened_unique_all},
+                        {"Item": "Coverage %", "Value": _coverage},
+                        {"Item": "Pending", "Value": _pending},
+                        {"Item": "Screening entries in period", "Value": _quality["entries_period"]},
+                        {"Item": "Unassigned unique", "Value": _unassigned_unique},
+                        {"Item": "Children with >=1 condition", "Value": _children_with_condition},
+                    ]), col_widths=[330, 193])
+                    _pdf_section("2. TEAM-WISE COVERAGE (AW + SCHOOL)")
+                    _pdf_table(_matrix_display.fillna("-"), font_size=7)
+                    _pdf_section("3. SAM / MAM & CMTC ADMISSIONS")
+                    _pdf_table(_df_sam, font_size=7)
+                    _pdf_section("4. 4D CATEGORY SUMMARY")
+                    _pdf_table(_df_cat)
+                    _pdf_section("5. CONDITION-WISE x TEAM (NORMALIZED)")
+                    _pdf_table(_pivot, font_size=7)
+                    _pdf_section("6. MAJOR BIRTH DEFECTS LINE LIST")
+                    _pdf_table(_df_birth if not _df_birth.empty else
+                               pd.DataFrame([{"Result": "No major birth defects in period"}]),
+                               font_size=7)
+                    _pdf.set_font("Helvetica", "I", 9)
+                    _pdf.multi_cell(0, 13, _pdf_text(
+                        "Notes: Coverage = team-assigned unique children / target. "
+                        "Unassigned = institution name in daily logs not matching master "
+                        "roster. SAM/MAM detected from referral register; admitted from "
+                        "CMTC admissions register (separate registers, no common ID)."))
+                    _pdf_bytes = bytes(_pdf.output())
+                    _b64 = base64.b64encode(_pdf_bytes).decode()
                     st.markdown(
-                        f'<a href="data:application/pdf;base64,{b64}" download="Executive_Summary_{datetime.date.today()}.pdf" '
-                        f'style="display:block;padding:12px;background:#3b82f6;color:white;text-align:center;'
-                        f'font-weight:bold;border-radius:6px;text-decoration:none;">'
-                        f'⬇️ Download Executive Summary PDF</a>',
-                        unsafe_allow_html=True
-                    )
-                except Exception as e:
-                    st.error(f"Failed to generate PDF: {e}")
+                        f'<a href="data:application/pdf;base64,{_b64}" '
+                        f'download="State_Review_Report_{_today.isoformat()}.pdf" '
+                        'style="display:block;padding:12px;background:#3b82f6;color:white;'
+                        'text-align:center;font-weight:bold;border-radius:6px;'
+                        'text-decoration:none;">⬇️ Download Full State Review PDF</a>',
+                        unsafe_allow_html=True)
+                except Exception as _e:
+                    st.error(f"Failed to generate PDF: {_e}")
 
 # ==========================================
 # MODULE 2: EMR SCREENING (180-Day Roster & Manual Sync)
