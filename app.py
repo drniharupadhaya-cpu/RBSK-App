@@ -230,37 +230,224 @@ def _sr_normalize_disease_token(token):
     # Strip emoji / symbols staff or the app added (anemia grade dots).
     cleaned = _re.sub(r"[^\w\s\-\(\)\&\?/]", " ", raw, flags=_re.UNICODE)
     key = _sr_norm_text(cleaned.replace("?", " "))
-    if key in _SR_NONE_TOKENS:
+    if key in _SR_NONE_TOKENS or key.startswith("normal child") or key in ("none10", "non"):
         return None
     if key in _SR_DISEASE_ALIASES:
         return _SR_DISEASE_ALIASES[key]
-    # Already-canonical dropdown value, e.g. [Disease] Skin Conditions:
-    # bracket word survives in key; rebuild a tidy canonical label.
+    # Already-canonical dropdown value, e.g. [Disease] Skin Conditions.
+    # Clean the inner name too ([Disease] Nephrotic sundrome, trailing
+    # spaces, CEREBRAL PALSY) via alias/keyword before keeping it as-is.
     m = _re.match(r"\[(Defect|Deficiency|Disease|Delay|Other)\]\s*(.+)", raw)
     if m:
+        inner_key = _sr_norm_text(m.group(2))
+        if inner_key in _SR_DISEASE_ALIASES:
+            return _SR_DISEASE_ALIASES[inner_key]
+        kw = _sr_keyword_conditions(inner_key)
+        if kw:
+            return kw[0]
         return f"[{m.group(1)}] {m.group(2).strip()}"
+    kw = _sr_keyword_conditions(key)
+    if kw:
+        return kw[0]
     return f"[Other] Unmapped: {raw}"
 
 def _sr_split_diseases(value):
-    """Split combined entries on + , ; and normalize each condition.
-    'DC, krimi' -> dental + worms; '0 + Moderate Anemia' -> anemia."""
+    """Split combined entries and normalize each condition.
+
+    Separators: + , ; / and the word 'and'. Protected phrases that contain
+    a slash are kept whole: 'Cleft Lip & Palate / Cleft Palate alone',
+    'Kidney stones/ disease', and history prefixes H/O, H/0.
+    'DC/skin boil' -> dental + skin; '0 + Moderate Anemia' -> anemia.
+    A token matching several keyword rules yields each condition once.
+    """
     if value is None:
         return []
-    parts = _re.split(r"[+,;]", str(value))
+    text = str(value)
+    protected = {
+        "cleft lip & palate / cleft palate alone": "CLEFTLIPPALATE",
+        "kidney stones/ disease": "KIDNEYSTONESDISEASE",
+        "kidney stones / disease": "KIDNEYSTONESDISEASE",
+    }
+    low = text.lower()
+    for phrase, placeholder in protected.items():
+        if phrase in low:
+            text = _re.sub(_re.escape(phrase), placeholder, text, flags=_re.I)
+            low = text.lower()
+    text = _re.sub(r"\bh\s*/\s*[o0]\b", "history", text, flags=_re.I)
+    parts = _re.split(r"[+,;/]|\band\b", text, flags=_re.I)
     out = []
     for part in parts:
-        # Space-joined combos typed without separator, e.g. 'DC KRIMI'.
-        tokens = [part]
-        norm = _sr_norm_text(part)
-        if norm not in _SR_DISEASE_ALIASES and norm not in _SR_NONE_TOKENS:
-            words = norm.split()
-            if len(words) == 2 and all(w in _SR_DISEASE_ALIASES for w in words):
-                tokens = words
-        for tok in tokens:
-            cond = _sr_normalize_disease_token(tok)
-            if cond and cond not in out:
-                out.append(cond)
+        part = part.replace("CLEFTLIPPALATE", "Cleft Lip & Palate / Cleft Palate alone")
+        part = part.replace("KIDNEYSTONESDISEASE", "Kidney stones/ disease")
+        if not part.strip():
+            continue
+        key = _sr_norm_text(part.replace("?", " "))
+        if key in _SR_NONE_TOKENS or key.startswith("normal child"):
+            continue
+        # Exact alias / canonical first (single condition).
+        cond = _sr_normalize_disease_token(part)
+        if cond and not cond.startswith("[Other] Unmapped:"):
+            # Still scan for a second distinct condition in the same
+            # token, e.g. "CHD and convulsion" already split, but
+            # "DC KRIMI" / "skin white patch" style combos remain.
+            conds = [cond]
+            for extra in _sr_keyword_conditions(key):
+                if extra not in conds:
+                    conds.append(extra)
+            # Keyword scan can over-fire on canonical names (e.g. Skin
+            # Conditions + boil); keep extras only for short free-text.
+            if part.strip().startswith("["):
+                conds = [cond]
+        else:
+            conds = _sr_keyword_conditions(key) or ([cond] if cond else [])
+        for c in _sr_suppress_generic(conds):
+            if c and c not in out:
+                out.append(c)
     return out
+
+def _sr_coverage_stats(target, screened):
+    """Coverage for one team/location without hiding excess.
+
+    Screened can exceed the current roster target (AW live: 6,180 screened
+    vs 4,765 target). Raw % is kept for transparency, display coverage is
+    capped at 100%, pending never goes below 0, and the surplus is shown
+    separately as excess beyond roster instead of offsetting pending
+    children in another location/team.
+    """
+    target = int(target or 0)
+    screened = int(screened or 0)
+    excess = max(screened - target, 0)
+    pending = max(target - screened, 0)
+    raw_pct = round(screened / target * 100, 1) if target else 0.0
+    capped_pct = round(min(screened, target) / target * 100, 1) if target else 0.0
+    return {"target": target, "screened": screened, "pending": pending,
+            "excess": excess, "raw_pct": raw_pct, "capped_pct": capped_pct,
+            "capped_screened": min(screened, target)}
+
+# Second-pass keyword rules for old free-text variants. Ordered specific
+# first; a token can yield several conditions (e.g. "CHD and convulsion").
+_SR_KEYWORD_RULES = [
+    (r"rheumatic heart", "[Disease] Rheumatic Heart Disease"),
+    (r"down( s)? syndrom", "[Defect] Down's Syndrome"),
+    (r"cleft|operated c ?lip|cl operated", "[Defect] Cleft Lip & Palate / Cleft Palate alone"),
+    (r"club ?foot", "[Defect] Club Foot"),
+    (r"hydrocephalus", "[Defect] Hydrocephalus"),
+    (r"neural tube", "[Defect] Neural Tube Defect"),
+    (r"retinopathy of prematurity|\brop\b", "[Defect] Retinopathy of Prematurity"),
+    (r"congenital cataract|cataract", "[Defect] Congenital Cataract"),
+    (r"congenital deaf|deaf and dumb|deafness", "[Defect] Congenital Deafness"),
+    (r"congenital blind|blindness", "[Defect] Congenital Blindness"),
+    (r"chd|congenital heart|cardiac|\bvsd\b|murm[eu]r|heart disease", "[Defect] Congenital Heart Disease"),
+    (r"juvenile diabet|diabetes|insulin inj", "[Defect] Juvenile Diabetes"),
+    (r"thal[ae]ss?emia|thal[ae]semia|thalesemia", "[Deficiency] Thalassemia"),
+    (r"sickle", "[Deficiency] Sickle Cell Anemia"),
+    (r"g6pd", "[Deficiency] G6PD"),
+    (r"thyroid lump|goit[er]e?", "[Deficiency] Goiter"),
+    (r"hypothyroid|thyroid", "[Deficiency] Hypothyroidism"),
+    (r"severe anemia|severe anaemia", "[Deficiency] Severe Anemia"),
+    (r"moderate anemia|moderate anaemia", "[Deficiency] Moderate Anemia"),
+    (r"mild anemia|mild anaemia", "[Deficiency] Mild Anemia"),
+    (r"anemia|anaemia|low hb|low hemoglobin|low haemoglobin|hb [0-9]|pall?or", "[Deficiency] Anemia (grade not recorded)"),
+    (r"\bsam\b|severe acute malnutrition|severe underweight|\bsuw\b", "[Deficiency] Severe Acute Malnutrition (SAM)"),
+    (r"\bmam\b|moderate acute malnutrition|moderate underweight|\bmuw\b", "[Deficiency] Moderate Acute Malnutrition (MAM)"),
+    (r"stunting|short height|short stature", "[Deficiency] Stunting"),
+    (r"obes|overweight", "[Deficiency] Obesity"),
+    (r"underweight|low weight", "[Deficiency] Underweight"),
+    (r"vitamin a|bitot", "[Deficiency] Vitamin A Deficiency (Bitot Spots)"),
+    (r"vitamin d|rickets", "[Deficiency] Vitamin D Deficiency (Rickets)"),
+    (r"dental|caries|premolar|\bdc\b", "[Disease] Dental Conditions / Dental Caries"),
+    (r"skin|scabies|fungal|fungle|leucoderma|white patch|white disco|dadar|urticaria|acne|skin boil|boils?|rash|itching", "[Disease] Skin Conditions"),
+    (r"worms?|krimi|kurmi|kirmi|krumi", "[Delay] Worms"),
+    (r"refractive|\bre\b", "[Delay] Refractive error"),
+    (r"squint", "[Disease] Squint eyes"),
+    (r"ptosis", "[Disease] Ptosis"),
+    (r"otitis", "[Disease] Otitis Media"),
+    (r"convuls|epilep|seizure", "[Disease] Convulsive Disorders"),
+    (r"cerebral ?palsy", "[Delay] Cerebral Palsy"),
+    (r"\bgdd\b|developmental delay|development delay|global developmental|delayed development", "[Delay] Developmental Delay"),
+    (r"intellectual|low iq|mental delay|mentally disable", "[Delay] Intellectual disability"),
+    (r"learning delay|learning disorder", "[Delay] Learning Disorder"),
+    (r"speech|language|lisp|stammer|stutter", "[Delay] Language Delay"),
+    (r"neuro ?motor", "[Delay] Neuro-motor Impairment"),
+    (r"motor delay|walking delay|locomotor|flat foot|hand deformity|foot deformity|deformity", "[Delay] Locomotor Impairment"),
+    (r"vision impair|low vision", "[Delay] Vision Impairment"),
+    (r"hearing|deaf", "[Delay] Hearing Impairment"),
+    (r"autism|behavior|behaviour", "[Delay] Behavior Disorder (Autism)"),
+    (r"adhd|hyperactive", "[Delay] Attention Deficit Hyperactivity Disorder (ADHD)"),
+    (r"nephrotic", "[Disease] Nephrotic syndrome"),
+    (r"kidney stone|renal stone|kidney disease|kidney inflam", "[Disease] Kidney stones/ disease"),
+    (r"inguinal hernia", "[Disease] Inguinal hernia"),
+    (r"umbilical hernia|raised umbilicus", "[Disease] Umbilical hernia"),
+    (r"hernia", "[Disease] Hernia"),
+    (r"appendix|appendic", "[Disease] APPENDIX"),
+    (r"jaundice", "[Disease] Jaundice"),
+    (r"tonsil", "[Disease] Tonsilitis"),
+    (r"reactive airway|asthma|\brad\b", "[Disease] Reactive Airways Disease"),
+    (r"pneumonia", "[Disease] Pneumonia"),
+    (r"cancer", "[Disease] Cancer"),
+    (r"polydactyly|extra finger", "[Disease] polydactyly"),
+    (r"nasal polyp", "[Disease] NASAL POLYPS"),
+    (r"deviated nasal|nasal septum", "[Disease] Deviated nasal septum"),
+    (r"pterygium", "[Disease] Pterygium"),
+    (r"\blbw\b|low birth|premature", "[Disease] LBW"),
+    (r"gall ?bladder", "[Other] Gall bladder stones"),
+    (r"tobacco|tobbaco|tabacco|tobeko|chopati|substance|addiction|vyasan", "[Other] Substance Abuse"),
+    (r"dysmenorr|painful?l? mens|painful menses|menstrual pain", "[Other] Pain during menstruation"),
+    (r"oligomen", "[Other] Irregular menstruation"),
+    (r"amenorr|ammen|amenh|amenn", "[Other] Amenorrhoea"),
+    (r"irregular mens|irregular period|pcod", "[Other] Irregular menstruation"),
+    (r"delay in menstruation|delayed menstruation|delayed mens", "[Other] Delay in menstruation"),
+    (r"menstruation|mensis|menses|menstrual", "[Other] Menstrual problem"),
+    (r"fever|cold|cough|diarrh", "[Other] Fever / cold / cough"),
+    (r"head ?ache|headche", "[Other] Headache"),
+    (r"abdominal pain|abd pain|stomach ?ache|stomachache|stomache|stimache|stomachs", "[Other] Abdominal pain"),
+    (r"mouth ulcer", "[Other] Mouth ulcer"),
+    (r"eye allergy|eyes allergy|watering eye|eye watering|eye redness|eye swelling|eye problem|eye pblm", "[Other] Eye allergy / watering"),
+]
+
+def _sr_suppress_generic(conds):
+    out = list(conds)
+    # Suppress generic buckets when a specific one already matched.
+    _suppress = [
+        ("[Deficiency] Anemia (grade not recorded)",
+         ("[Deficiency] Mild Anemia", "[Deficiency] Moderate Anemia",
+          "[Deficiency] Severe Anemia")),
+        ("[Other] Menstrual problem",
+         ("[Other] Pain during menstruation", "[Other] Irregular menstruation",
+          "[Other] Amenorrhoea", "[Other] Delay in menstruation")),
+        ("[Disease] Hernia",
+         ("[Disease] Inguinal hernia", "[Disease] Umbilical hernia")),
+        ("[Delay] Hearing Impairment", ("[Defect] Congenital Deafness",)),
+        ("[Delay] Vision Impairment", ("[Defect] Congenital Blindness",)),
+    ]
+    for generic, specifics in _suppress:
+        if generic in out and any(c in out for c in specifics):
+            out.remove(generic)
+    return out
+
+def _sr_keyword_conditions(key):
+    """All canonical conditions keyword-matched in a normalized key."""
+    # MUAC-only entries: <11.5 SAM, 11.5-12.4 MAM (standard cutoffs).
+    m = _re.search(r"muac\s*(\d+(?:\.\d+)?)", key)
+    out = []
+    if m:
+        try:
+            v = float(m.group(1))
+            out.append("[Deficiency] Severe Acute Malnutrition (SAM)" if v < 11.5
+                       else "[Deficiency] Moderate Acute Malnutrition (MAM)")
+        except ValueError:
+            pass
+    for pattern, condition in _SR_KEYWORD_RULES:
+        if condition in out:
+            continue
+        if _re.search(pattern, key):
+            # Avoid double-counting SAM/MAM already set from MUAC value.
+            if out and "Acute Malnutrition" in condition and any(
+                    "Acute Malnutrition" in c for c in out):
+                continue
+            out.append(condition)
+    return _sr_suppress_generic(out)
+
 
 _SR_MAJOR_DEFECT_KEYWORDS = (
     "cleft", "club foot", "congenital heart", "neural tube",
@@ -1188,17 +1375,25 @@ elif menu == "1. Daily Tour Plan":
             aw_a = _unique_count(_aw_period[_aw_period["Team"] == team]) if not _aw_period.empty else 0
             sch_a = _unique_count(_sch_period[_sch_period["Team"] == team]) if not _sch_period.empty else 0
             tot_t, tot_a = aw_t + sch_t, aw_a + sch_a
+            _aw_s = _sr_coverage_stats(aw_t, aw_a)
+            _sch_s = _sr_coverage_stats(sch_t, sch_a)
+            # Pending/excess are summed per location: AW excess beyond
+            # roster must NOT cancel School children still pending.
+            _tot_pending = _aw_s["pending"] + _sch_s["pending"]
+            _tot_excess = _aw_s["excess"] + _sch_s["excess"]
+            _tot_capped = _aw_s["capped_screened"] + _sch_s["capped_screened"]
             _matrix_rows.append({
                 "Team": team,
                 "AW Target": aw_t, "AW Screened (unique)": aw_a,
-                "AW Pending": max(aw_t - aw_a, 0),
-                "AW %": round(aw_a / aw_t * 100, 1) if aw_t else 0.0,
+                "AW Pending": _aw_s["pending"], "AW Excess": _aw_s["excess"],
+                "AW % (capped)": _aw_s["capped_pct"],
                 "School Target": sch_t, "School Screened (unique)": sch_a,
-                "School Pending": max(sch_t - sch_a, 0),
-                "School %": round(sch_a / sch_t * 100, 1) if sch_t else 0.0,
+                "School Pending": _sch_s["pending"],
+                "School Excess": _sch_s["excess"],
+                "School % (capped)": _sch_s["capped_pct"],
                 "Total Target": tot_t, "Total Screened (unique)": tot_a,
-                "Total Pending": max(tot_t - tot_a, 0),
-                "Coverage %": round(tot_a / tot_t * 100, 1) if tot_t else 0.0,
+                "Total Pending": _tot_pending, "Total Excess": _tot_excess,
+                "Coverage % (capped)": round(_tot_capped / tot_t * 100, 1) if tot_t else 0.0,
             })
         _df_matrix = pd.DataFrame(_matrix_rows)
         _unassigned_aw = _unique_count(_aw_period[_aw_period["Team"] == "UNASSIGNED"]) if not _aw_period.empty else 0
@@ -1207,19 +1402,43 @@ elif menu == "1. Daily Tour Plan":
         _total_target = int(_df_matrix["Total Target"].sum()) if not _df_matrix.empty else 0
         _assigned_unique = int(_df_matrix["Total Screened (unique)"].sum()) if not _df_matrix.empty else 0
         _screened_unique_all = _unique_count(_period_df)
-        _coverage = round(_assigned_unique / _total_target * 100, 1) if _total_target else 0.0
-        _pending = max(_total_target - _assigned_unique, 0)
+        _coverage_raw = round(_assigned_unique / _total_target * 100, 1) if _total_target else 0.0
+        # Capped coverage: excess beyond roster (per team/location) does
+        # not inflate coverage or cancel pending children elsewhere.
+        _excess_total = int(_df_matrix["Total Excess"].sum()) if not _df_matrix.empty else 0
+        _capped_screened = _assigned_unique - _excess_total
+        _coverage = round(_capped_screened / _total_target * 100, 1) if _total_target else 0.0
+        _pending = int(_df_matrix["Total Pending"].sum()) if not _df_matrix.empty else 0
 
         # ---------- KPI row ----------
         st.markdown(f"#### 🎯 Coverage — {_period_label}")
-        _k1, _k2, _k3, _k4, _k5 = st.columns(5)
+        _k1, _k2, _k3, _k4, _k5, _k6 = st.columns(6)
         _k1.metric("🎯 Total Target", f"{_total_target:,}")
         _k2.metric("✅ Screened (unique children)", f"{_assigned_unique:,}",
                    help="Team-assigned unique children. Unassigned shown below.")
-        _k3.metric("📈 Coverage %", f"{_coverage}%")
-        _k4.metric("⏳ Pending", f"{_pending:,}")
-        _k5.metric("🧾 Screening entries (period)", f"{_quality['entries_period']:,}",
+        _k3.metric("📈 Coverage % (capped)", f"{_coverage}%",
+                   help=f"Raw screened/target = {_coverage_raw}%. Capped at "
+                        "100% per team/location so excess beyond roster does "
+                        "not inflate coverage.")
+        _k4.metric("⏳ Pending", f"{_pending:,}",
+                   help="Target children not yet screened, summed per "
+                        "team/location. Excess elsewhere does not cancel them.")
+        _k5.metric("➕ Excess beyond roster", f"{_excess_total:,}",
+                   help="Unique screened above current roster target. Roster "
+                        "may be incomplete/outdated, or non-roster/new "
+                        "children were screened. Shown, not hidden.")
+        _k6.metric("🧾 Screening entries (period)", f"{_quality['entries_period']:,}",
                    help="All entries incl. repeat screenings of same child.")
+        if _excess_total:
+            st.info(
+                f"ℹ️ {_excess_total:,} unique children were screened above the "
+                "current roster target (excess beyond roster, mainly "
+                "Anganwadi). Coverage above is capped at 100% per "
+                "team/location; true screened count is unchanged. This "
+                "usually means the AW roster is incomplete/outdated or "
+                "non-roster/newborn children were screened — update the "
+                "roster to remove the excess."
+            )
         if _unassigned_unique:
             st.warning(
                 f"⚠️ {_unassigned_unique:,} unique children screened "
@@ -1235,12 +1454,16 @@ elif menu == "1. Daily Tour Plan":
         if not _matrix_display.empty:
             _total_row = {"Team": "TOTAL (assigned)"}
             for col in _matrix_display.columns[1:]:
-                if col.endswith("%"):
+                if "%" in col:
                     continue
                 _total_row[col] = int(_matrix_display[col].sum())
-            _total_row["AW %"] = round(_total_row["AW Screened (unique)"] / _total_row["AW Target"] * 100, 1) if _total_row["AW Target"] else 0.0
-            _total_row["School %"] = round(_total_row["School Screened (unique)"] / _total_row["School Target"] * 100, 1) if _total_row["School Target"] else 0.0
-            _total_row["Coverage %"] = _coverage
+            _aw_tot = _sr_coverage_stats(_total_row["AW Target"],
+                                         _total_row["AW Screened (unique)"])
+            _sch_tot = _sr_coverage_stats(_total_row["School Target"],
+                                          _total_row["School Screened (unique)"])
+            _total_row["AW % (capped)"] = _aw_tot["capped_pct"]
+            _total_row["School % (capped)"] = _sch_tot["capped_pct"]
+            _total_row["Coverage % (capped)"] = _coverage
             _matrix_display = pd.concat(
                 [_matrix_display, pd.DataFrame([_total_row])], ignore_index=True)
         if _unassigned_unique:
@@ -1414,8 +1637,12 @@ elif menu == "1. Daily Tour Plan":
             _pivot.insert(1, "Category", _pivot["Condition"].map(_sr_category_of))
         else:
             _pivot = pd.DataFrame(columns=["Condition", "Category"] + _teams + ["UNASSIGNED", "Total"])
-        st.markdown("**Condition-wise (normalized) × Team** — unique children per condition")
-        st.dataframe(_pivot, hide_index=True, use_container_width=True)
+        _pivot_mapped = (_pivot[~_pivot["Condition"].str.startswith("[Other] Unmapped:")]
+                         if not _pivot.empty else _pivot)
+        st.markdown("**Top 30 conditions (normalized) × Team** — unique children per condition")
+        st.dataframe(_pivot_mapped.head(30), hide_index=True, use_container_width=True)
+        with st.expander("📋 Full condition table (appendix, incl. unmapped)"):
+            st.dataframe(_pivot, hide_index=True, use_container_width=True)
 
         _unmapped = _pivot[_pivot["Condition"].str.startswith("[Other] Unmapped:")] \
             if not _pivot.empty else pd.DataFrame()
@@ -1461,8 +1688,11 @@ elif menu == "1. Daily Tour Plan":
                 f"- Institutions appearing under both teams in master rosters: "
                 f"AW {_aw_conflicts}, School {_sch_conflicts} rows ignored for mapping "
                 "(first team kept).\n"
-                "- Coverage % = team-assigned unique children ÷ target. "
-                "Pending = target − assigned unique (never below 0)."
+                "- Coverage % (capped) = min(screened, target) per "
+                "team/location ÷ target; raw screened/target is shown in "
+                "KPI help/Excel. Pending = sum of per-location pending; "
+                "Excess beyond roster = screened above target, shown "
+                "separately and never used to cancel pending children."
             )
 
         # ---------- Downloads: Excel / CSV / full PDF ----------
@@ -1477,8 +1707,10 @@ elif menu == "1. Daily Tour Plan":
                         {"Item": "Total Target", "Value": _total_target},
                         {"Item": "Screened unique (assigned)", "Value": _assigned_unique},
                         {"Item": "Screened unique (incl. unassigned)", "Value": _screened_unique_all},
-                        {"Item": "Coverage % (assigned/target)", "Value": _coverage},
-                        {"Item": "Pending", "Value": _pending},
+                        {"Item": "Coverage % (capped)", "Value": _coverage},
+                        {"Item": "Coverage % (raw screened/target)", "Value": _coverage_raw},
+                        {"Item": "Pending (per team/location sum)", "Value": _pending},
+                        {"Item": "Excess beyond roster", "Value": _excess_total},
                         {"Item": "Screening entries in period", "Value": _quality["entries_period"]},
                         {"Item": "Unassigned unique", "Value": _unassigned_unique},
                     ]).to_excel(_writer, sheet_name="KPI", index=False)
@@ -1486,6 +1718,9 @@ elif menu == "1. Daily Tour Plan":
                     _df_sam.to_excel(_writer, sheet_name="SAM-MAM", index=False)
                     _df_cat.to_excel(_writer, sheet_name="4D Category", index=False)
                     _pivot.to_excel(_writer, sheet_name="4D Condition x Team", index=False)
+                    (_unmapped if not _unmapped.empty else
+                     pd.DataFrame(columns=["Condition", "Total"])).to_excel(
+                        _writer, sheet_name="Unmapped (full list)", index=False)
                     (_df_birth if not _df_birth.empty else
                      pd.DataFrame(columns=["Child Name", "Condition"])).to_excel(
                         _writer, sheet_name="Birth Defects", index=False)
@@ -1510,11 +1745,44 @@ elif menu == "1. Daily Tour Plan":
                     import base64
 
                     def _pdf_text(v):
-                        return str(v).encode("latin-1", "replace").decode("latin-1")
+                        t = str(v)
+                        for a, b in (("\u2013", "-"), ("\u2014", "-"),
+                                     ("\u2265", ">="), ("\u00d7", "x"),
+                                     ("\u00f7", "/"), ("\u2019", "'")):
+                            t = t.replace(a, b)
+                        return t.encode("latin-1", "replace").decode("latin-1")
 
-                    _pdf = FPDF(unit="pt", format="A4")
+                    def _pdf_fmt(v, col=None):
+                        """Integers without .0; percentages keep 1 decimal."""
+                        try:
+                            if v is None or (isinstance(v, float) and pd.isna(v)):
+                                return "-"
+                        except Exception:
+                            pass
+                        if isinstance(v, bool):
+                            return str(v)
+                        if isinstance(v, (int, np.integer)):
+                            return f"{int(v):,}"
+                        if isinstance(v, (float, np.floating)):
+                            if col and "%" in str(col):
+                                return f"{v:.1f}"
+                            return f"{int(v):,}" if float(v).is_integer() else f"{v:.1f}"
+                        return _pdf_text(v)
+
+                    class _SRReportPDF(FPDF):
+                        def footer(self):
+                            self.set_y(-28)
+                            self.set_font("Helvetica", "I", 8)
+                            self.cell(0, 12, _pdf_text(
+                                "Visavadar Block - RBSK State Review Report | "
+                                f"Page {self.page_no()}"), align="C")
+
+                    # Landscape A4: matrix/SAM/birth-defect tables are wide.
+                    _pdf = _SRReportPDF(unit="pt", format="A4", orientation="L")
+                    _pdf.set_margins(28, 28, 28)
                     _pdf.set_auto_page_break(auto=True, margin=36)
                     _pdf.add_page()
+                    _usable = _pdf.w - 56  # ~786pt landscape
                     _pdf.set_font("Helvetica", "B", 16)
                     _pdf.cell(0, 24, "VISAVADAR BLOCK - RBSK STATE REVIEW REPORT",
                               align="C", ln=True)
@@ -1523,33 +1791,85 @@ elif menu == "1. Daily Tour Plan":
                         f"Period: {_period_label} | Generated: {_today.strftime('%d-%m-%Y')}"),
                         align="C", ln=True)
                     _pdf.cell(0, 16, "Achieved = unique children (name+DOB+institution). "
-                              "Old disease names auto-cleaned for analysis only.",
+                              "Coverage capped at 100% per team/location; excess "
+                              "beyond roster shown separately. Old disease names "
+                              "auto-cleaned for analysis only.",
                               align="C", ln=True)
                     _pdf.ln(8)
 
                     def _pdf_section(title):
+                        if _pdf.get_y() > _pdf.h - 90:
+                            _pdf.add_page()
                         _pdf.set_font("Helvetica", "B", 13)
                         _pdf.set_fill_color(220, 220, 220)
                         _pdf.cell(0, 22, _pdf_text(" " + title), border=1, ln=True, fill=True)
                         _pdf.set_font("Helvetica", "", 10)
 
-                    def _pdf_table(df, col_widths=None, font_size=9):
+                    def _pdf_wrap(text, width, font_size, bold=False):
+                        """Word-wrap by measured string width; never truncate."""
+                        _pdf.set_font("Helvetica", "B" if bold else "", font_size)
+                        words = str(text).split()
+                        if not words:
+                            return [""]
+                        lines, cur = [], ""
+                        for word in words:
+                            trial = (cur + " " + word).strip()
+                            if _pdf.get_string_width(trial) <= width - 6 or not cur:
+                                # Hard-split a single over-long word.
+                                while _pdf.get_string_width(word) > width - 6 and len(word) > 1:
+                                    cut = max(1, int(len(word) * (width - 6) /
+                                                     max(_pdf.get_string_width(word), 1)))
+                                    lines.append(word[:cut])
+                                    word = word[cut:]
+                                cur = (cur + " " + word).strip() if cur else word
+                            else:
+                                lines.append(cur)
+                                cur = word
+                        if cur:
+                            lines.append(cur)
+                        return lines or [""]
+
+                    def _pdf_table(df, col_widths=None, font_size=9, align_first_left=True):
                         if df is None or df.empty:
+                            _pdf.set_font("Helvetica", "", font_size)
                             _pdf.cell(0, 16, "No data.", ln=True)
                             _pdf.ln(6)
                             return
                         cols = list(df.columns)
-                        widths = col_widths or [523 / len(cols)] * len(cols)
-                        _pdf.set_font("Helvetica", "B", font_size)
-                        for col, w in zip(cols, widths):
-                            _pdf.cell(w, 16, _pdf_text(str(col))[:28], border=1, align="C")
-                        _pdf.ln()
-                        _pdf.set_font("Helvetica", "", font_size)
+                        widths = (col_widths if col_widths and len(col_widths) == len(cols)
+                                  else [_usable / len(cols)] * len(cols))
+                        scale = _usable / sum(widths)
+                        widths = [w * scale for w in widths]
+                        line_h = font_size + 4
+
+                        def _draw_row(values, bold=False, fill=False):
+                            wrapped = []
+                            for v, w in zip(values, widths):
+                                _pdf.set_font("Helvetica", "B" if bold else "", font_size)
+                                wrapped.append(_pdf_wrap(v, w, font_size, bold=bold))
+                            row_h = max(len(x) for x in wrapped) * line_h + 4
+                            if _pdf.get_y() + row_h > _pdf.h - 40:
+                                _pdf.add_page()
+                                if not bold:
+                                    _draw_row([str(c) for c in cols], bold=True, fill=True)
+                            x0, y0 = _pdf.l_margin, _pdf.get_y()
+                            _pdf.set_font("Helvetica", "B" if bold else "", font_size)
+                            if fill:
+                                _pdf.set_fill_color(220, 220, 220)
+                            x = x0
+                            for i, (lines, w) in enumerate(zip(wrapped, widths)):
+                                _pdf.rect(x, y0, w, row_h,
+                                          style="DF" if fill else "D")
+                                align = "L" if (align_first_left and i == 0) else "C"
+                                for j, line in enumerate(lines):
+                                    _pdf.set_xy(x + 3, y0 + 2 + j * line_h)
+                                    _pdf.cell(w - 6, line_h, _pdf_text(line), align=align)
+                                x += w
+                            _pdf.set_xy(x0, y0 + row_h)
+
+                        _draw_row([str(c) for c in cols], bold=True, fill=True)
                         for _, row in df.iterrows():
-                            for col, w in zip(cols, widths):
-                                _pdf.cell(w, 15, _pdf_text(str(row[col]))[:34],
-                                          border=1, align="C")
-                            _pdf.ln()
+                            _draw_row([_pdf_fmt(row[col], str(col) + str(row[cols[0]])) for col in cols])
                         _pdf.ln(8)
 
                     _pdf_section("1. OVERALL KPI")
@@ -1557,30 +1877,56 @@ elif menu == "1. Daily Tour Plan":
                         {"Item": "Total Target", "Value": _total_target},
                         {"Item": "Screened (unique, assigned)", "Value": _assigned_unique},
                         {"Item": "Screened (unique, incl. unassigned)", "Value": _screened_unique_all},
-                        {"Item": "Coverage %", "Value": _coverage},
-                        {"Item": "Pending", "Value": _pending},
+                        {"Item": "Coverage % (capped)", "Value": _coverage},
+                        {"Item": "Coverage % (raw screened/target)", "Value": _coverage_raw},
+                        {"Item": "Pending (per team/location sum)", "Value": _pending},
+                        {"Item": "Excess beyond roster", "Value": _excess_total},
                         {"Item": "Screening entries in period", "Value": _quality["entries_period"]},
                         {"Item": "Unassigned unique", "Value": _unassigned_unique},
                         {"Item": "Children with >=1 condition", "Value": _children_with_condition},
-                    ]), col_widths=[330, 193])
-                    _pdf_section("2. TEAM-WISE COVERAGE (AW + SCHOOL)")
-                    _pdf_table(_matrix_display.fillna("-"), font_size=7)
-                    _pdf_section("3. SAM / MAM & CMTC ADMISSIONS")
-                    _pdf_table(_df_sam, font_size=7)
-                    _pdf_section("4. 4D CATEGORY SUMMARY")
-                    _pdf_table(_df_cat)
-                    _pdf_section("5. CONDITION-WISE x TEAM (NORMALIZED)")
-                    _pdf_table(_pivot, font_size=7)
-                    _pdf_section("6. MAJOR BIRTH DEFECTS LINE LIST")
-                    _pdf_table(_df_birth if not _df_birth.empty else
-                               pd.DataFrame([{"Result": "No major birth defects in period"}]),
-                               font_size=7)
+                    ]), col_widths=[520, 266])
+                    _pdf_section("2. TEAM-WISE COVERAGE (AW + SCHOOL) - % CAPPED AT 100")
+                    _pdf_table(_matrix_display.fillna("-"), font_size=7.5,
+                               col_widths=[150] + [42] * 15)
                     _pdf.set_font("Helvetica", "I", 9)
                     _pdf.multi_cell(0, 13, _pdf_text(
-                        "Notes: Coverage = team-assigned unique children / target. "
-                        "Unassigned = institution name in daily logs not matching master "
-                        "roster. SAM/MAM detected from referral register; admitted from "
-                        "CMTC admissions register (separate registers, no common ID)."))
+                        "Excess = unique screened above current roster target "
+                        "(roster incomplete/outdated or non-roster children "
+                        "screened). Excess does not cancel pending children "
+                        "in another team/location."))
+                    _pdf.ln(6)
+                    _pdf_section("3. SAM / MAM & CMTC ADMISSIONS")
+                    _pdf_table(_df_sam, font_size=8,
+                               col_widths=[90, 120, 85, 115, 115, 105, 125, 95, 95])
+                    _pdf_section("4. 4D CATEGORY SUMMARY")
+                    _pdf_table(_df_cat, col_widths=[260, 260, 266])
+                    _pdf_section("5. TOP 30 CONDITIONS x TEAM (NORMALIZED)")
+                    _pdf_table(_pivot_mapped.head(30), font_size=8.5,
+                               col_widths=[340, 110, 105, 105, 105, 80])
+                    if not _unmapped.empty:
+                        _pdf.set_font("Helvetica", "I", 9)
+                        _pdf.multi_cell(0, 13, _pdf_text(
+                            f"Unmapped old names: {len(_unmapped)} variants, "
+                            f"{int(_unmapped['Total'].sum()):,} child-condition "
+                            "counts. Full unmapped list is in the Excel "
+                            "download (Unmapped sheet) and dashboard expander; "
+                            "not printed here to keep this report readable."))
+                        _pdf.ln(6)
+                    _pdf_section("6. MAJOR BIRTH DEFECTS LINE LIST (contact numbers not printed)")
+                    _birth_pdf = (_df_birth.drop(columns=["Contact"], errors="ignore")
+                                  if not _df_birth.empty else
+                                  pd.DataFrame([{"Result": "No major birth defects in period"}]))
+                    _pdf_table(_birth_pdf, font_size=8,
+                               col_widths=[185, 82, 55, 185, 95, 150, 80])
+                    _pdf.set_font("Helvetica", "I", 9)
+                    _pdf.multi_cell(0, 13, _pdf_text(
+                        "Notes: Coverage (capped) = min(screened, target) per "
+                        "team/location / target; raw coverage also shown in "
+                        "KPI. Unassigned = institution name in daily logs not "
+                        "matching master roster. SAM/MAM detected from "
+                        "referral register; admitted from CMTC admissions "
+                        "register (separate registers, no common ID). "
+                        "Contact numbers are in Excel/dashboard only."))
                     _pdf_bytes = bytes(_pdf.output())
                     _b64 = base64.b64encode(_pdf_bytes).decode()
                     st.markdown(
