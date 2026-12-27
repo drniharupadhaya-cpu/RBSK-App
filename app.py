@@ -3158,6 +3158,194 @@ def _m2_allowed_views(user):
         return []
     return ["🩺 Child Screening", "🏫 Institution Coverage"]
 
+
+# ==========================================
+# SHARED CLINICAL CLASSIFIER (SAM/MAM + Anemia)
+# Guideline default: India programme Anemia Mukt Bharat / NHM Hb bands
+# and WHO/NHM SAM-MAM definition 6-59 months. WHO 2024 changed Hb
+# cutoffs only for 6-23 months (anaemia <10.5); NOT switched here
+# without Nihar decision - see README-module2-clinical.md.
+# Pure functions, no Streamlit/Sheet access, unit-tested synthetic.
+# ==========================================
+_WHO_WHZ_CUTOFFS = {
+    "M": {45.0: (1.9, 2.1), 50.0: (2.4, 2.7), 55.0: (3.4, 3.8),
+          60.0: (4.4, 4.9), 65.0: (5.5, 6.0), 70.0: (6.6, 7.1),
+          75.0: (7.6, 8.2), 80.0: (8.5, 9.2), 85.0: (9.4, 10.1),
+          90.0: (10.3, 11.1), 95.0: (11.3, 12.1), 100.0: (12.2, 13.2),
+          105.0: (13.3, 14.4), 110.0: (14.4, 15.7), 115.0: (15.6, 17.0),
+          120.0: (16.8, 18.3)},
+    "F": {45.0: (1.9, 2.1), 50.0: (2.5, 2.7), 55.0: (3.3, 3.6),
+          60.0: (4.2, 4.6), 65.0: (5.2, 5.6), 70.0: (6.3, 6.8),
+          75.0: (7.3, 7.9), 80.0: (8.2, 8.9), 85.0: (9.1, 9.8),
+          90.0: (10.0, 10.8), 95.0: (10.9, 11.8), 100.0: (11.9, 12.9),
+          105.0: (13.1, 14.2), 110.0: (14.3, 15.5), 115.0: (15.5, 16.9),
+          120.0: (16.8, 18.3)},
+}
+
+def _clinical_float(value):
+    """Float or None; blank/0/non-numeric = None (never Normal)."""
+    try:
+        text = str(value).strip().replace(",", ".")
+        if text.lower() in ("", "nan", "none", "null", "n/a", "na", "-"):
+            return None
+        number = float(text)
+        return number if number > 0 else None
+    except Exception:
+        return None
+
+def _clinical_sex(value):
+    text = str(value or "").strip().upper()
+    if text.startswith("M"):
+        return "M"
+    if text.startswith("F"):
+        return "F"
+    return ""
+
+def _age_months(dob_value, on_date=None):
+    """Completed months from DOB to on_date, or None if unknown."""
+    dob = dob_value if isinstance(dob_value, datetime.date) else _m2_parse_date(dob_value)
+    if not dob:
+        return None
+    on_date = on_date or datetime.date.today()
+    if isinstance(on_date, str):
+        on_date = _m2_parse_date(on_date)
+    if not on_date or dob > on_date:
+        return None
+    months = (on_date.year - dob.year) * 12 + (on_date.month - dob.month)
+    if on_date.day < dob.day:
+        months -= 1
+    return months
+
+def _whz_band(sex, height_cm, weight_kg):
+    """SAM/MAM/Normal by WHO WHZ cutoff table, or None if unassessable.
+    5 cm table + linear interpolation (exact LMS table not in code;
+    boundary error ~0.1-0.2 kg documented). Exactly -3SD = MAM,
+    exactly -2SD = Normal."""
+    if sex not in _WHO_WHZ_CUTOFFS or not height_cm or not weight_kg:
+        return None
+    if height_cm < 45 or height_cm > 120:
+        return None
+    table = _WHO_WHZ_CUTOFFS[sex]
+    if height_cm in table:
+        sam_cut, mam_cut = table[height_cm]
+    else:
+        heights = sorted(table)
+        lower = max(h for h in heights if h <= height_cm)
+        upper = min(h for h in heights if h >= height_cm)
+        ratio = (height_cm - lower) / (upper - lower)
+        sam_cut = table[lower][0] + ratio * (table[upper][0] - table[lower][0])
+        mam_cut = table[lower][1] + ratio * (table[upper][1] - table[lower][1])
+    if weight_kg < sam_cut:
+        return "SAM"
+    if weight_kg < mam_cut:
+        return "MAM"
+    return "Normal"
+
+def classify_nutrition(age_months, sex, height_cm, weight_kg,
+                       muac_cm=None, oedema=None):
+    """Return dict(status, reason, bmi). Status SAM/MAM/Normal/
+    Not assessed. 6-59m: SAM if WHZ<-3SD OR MUAC<11.5 OR oedema;
+    MAM if WHZ -3 to <-2 OR MUAC 11.5-<12.5. Blank/invalid inputs
+    never become Normal."""
+    sex = _clinical_sex(sex)
+    height = _clinical_float(height_cm)
+    weight = _clinical_float(weight_kg)
+    muac = _clinical_float(muac_cm)
+    bmi = round(weight / ((height / 100.0) ** 2), 1) if height and weight else None
+    if oedema is True:
+        return {"status": "SAM", "bmi": bmi,
+                "reason": "SAM because bilateral pitting oedema present"}
+    if age_months is None:
+        return {"status": "Not assessed", "bmi": bmi,
+                "reason": "Not assessed: age/DOB unknown"}
+    if age_months < 6:
+        return {"status": "Not assessed", "bmi": bmi,
+                "reason": "Not assessed: under 6 months, MO review"}
+    if age_months >= 60:
+        bmi_text = "BMI {} - ".format(bmi) if bmi else ""
+        return {"status": "Not assessed", "bmi": bmi,
+                "reason": "Not assessed: {}over 59 months, BMI-for-age review".format(bmi_text)}
+    reasons = []
+    bands = []
+    whz = _whz_band(sex, height, weight)
+    if whz:
+        bands.append(whz)
+        if whz in ("SAM", "MAM"):
+            reasons.append("{} by weight-for-height".format(whz))
+    muac_band = None
+    if muac is not None:
+        if muac < 11.5:
+            muac_band = "SAM"
+        elif muac < 12.5:
+            muac_band = "MAM"
+        else:
+            muac_band = "Normal"
+        bands.append(muac_band)
+        if muac_band in ("SAM", "MAM"):
+            reasons.append("{} because MUAC {} cm".format(muac_band, muac))
+    if "SAM" in bands:
+        return {"status": "SAM", "bmi": bmi, "reason": "; ".join(reasons)}
+    if "MAM" in bands:
+        return {"status": "MAM", "bmi": bmi, "reason": "; ".join(reasons)}
+    missing = []
+    if not sex:
+        missing.append("sex")
+    if not height or not weight:
+        missing.append("height/weight")
+    elif whz is None:
+        missing.append("height outside 45-120 cm WHZ table")
+    if muac is None:
+        missing.append("MUAC")
+    if missing:
+        return {"status": "Not assessed", "bmi": bmi,
+                "reason": "Not assessed: missing/invalid " + ", ".join(missing)}
+    note = "" if oedema is False else " (oedema not recorded)"
+    return {"status": "Normal", "bmi": bmi,
+            "reason": "Normal by WHZ and MUAC{}".format(note)}
+
+def classify_anemia(age_months, sex, hb_value):
+    """AMB/NHM Hb bands by exact age. Return dict(label, display,
+    reason). Blank Hb = Not done, never Normal. Hb outside 3-20
+    g/dL = Invalid, check value."""
+    hb = _clinical_float(hb_value)
+    if hb is None:
+        return {"label": "Not done", "display": "Hb Not Done",
+                "reason": "Hb not done"}
+    if hb < 3 or hb > 20:
+        return {"label": "Invalid", "display": "Hb Invalid - Check Value",
+                "reason": "Hb {} g/dL outside plausible 3-20 range, check value".format(hb)}
+    if age_months is None:
+        return {"label": "Not assessed", "display": "Anemia Not Assessed",
+                "reason": "Anemia not assessed: age/DOB unknown"}
+    sex = _clinical_sex(sex)
+    if age_months < 6:
+        return {"label": "Not assessed", "display": "Anemia Not Assessed",
+                "reason": "No AMB Hb band under 6 months, MO review"}
+    if age_months < 60:
+        band, severe, moderate, mild = "6-59 months", 7.0, 10.0, 11.0
+    elif age_months < 144:
+        band, severe, moderate, mild = "5-11 years", 8.0, 11.0, 11.5
+    elif age_months < 180:
+        band, severe, moderate, mild = "12-14 years", 8.0, 11.0, 12.0
+    elif sex == "F":
+        band, severe, moderate, mild = "15+ years female", 8.0, 11.0, 12.0
+    elif sex == "M":
+        band, severe, moderate, mild = "15+ years male", 8.0, 11.0, 13.0
+    else:
+        return {"label": "Not assessed", "display": "Anemia Not Assessed",
+                "reason": "Anemia not assessed: sex needed for 15+ Hb band"}
+    if hb < severe:
+        label, icon = "Severe Anemia", "🔴"
+    elif hb < moderate:
+        label, icon = "Moderate Anemia", "🟡"
+    elif hb < mild:
+        label, icon = "Mild Anemia", "🔵"
+    else:
+        return {"label": "Normal", "display": "Normal",
+                "reason": "Hb {} g/dL normal for {}".format(hb, band)}
+    return {"label": label, "display": "{} {}".format(icon, label),
+            "reason": "{}: Hb {} g/dL, {} band".format(label, hb, band)}
+
 def clear_module_caches(menu_choice):
     """Targeted Sync: refetch only the current module's data.
 
@@ -4158,74 +4346,35 @@ elif menu == "2. Child Screening":
         "[Delay] Locomotor Impairment"
     ]
 
-    # 🚀 THE OFFICIAL WHO GOLD STANDARD ENGINE (Interpolation Method)
-    def get_whz_status(gender, height_cm, weight_kg):
-        if not height_cm or not weight_kg or height_cm < 45 or height_cm > 120:
-            return "Out of bounds"
+    # Shared clinical classifier: classify_nutrition / classify_anemia
+    # (top-level). Preview helper shows reason before save.
+    def _clinical_preview(age_m, sex, h, w, m, hb, oedema):
+        nut = classify_nutrition(age_m, sex, h, w, m, oedema)
+        ane = classify_anemia(age_m, sex, hb)
+        st.info("**Preview:** {} | {}".format(nut["reason"], ane["reason"]))
+        if ane["label"] == "Invalid":
+            st.error("⚠️ " + ane["reason"] + " - correct Hb before saving.")
+        return nut, ane
 
-        # WHO Official Cutoffs [Height in cm: [SAM (-3SD), MAM (-2SD)]]
-        who_boys = {
-            45.0: [1.9, 2.1], 50.0: [2.4, 2.7], 55.0: [3.4, 3.8], 60.0: [4.4, 4.9],
-            65.0: [5.5, 6.0], 70.0: [6.6, 7.1], 75.0: [7.6, 8.2], 80.0: [8.5, 9.2],
-            85.0: [9.4, 10.1], 90.0: [10.3, 11.1], 95.0: [11.3, 12.1], 100.0: [12.2, 13.2],
-            105.0: [13.3, 14.4], 110.0: [14.4, 15.7], 115.0: [15.6, 17.0], 120.0: [16.8, 18.3]
-        }
-        
-        who_girls = {
-            45.0: [1.9, 2.1], 50.0: [2.5, 2.7], 55.0: [3.3, 3.6], 60.0: [4.2, 4.6],
-            65.0: [5.2, 5.6], 70.0: [6.3, 6.8], 75.0: [7.3, 7.9], 80.0: [8.2, 8.9],
-            85.0: [9.1, 9.8], 90.0: [10.0, 10.8], 95.0: [10.9, 11.8], 100.0: [11.9, 12.9],
-            105.0: [13.1, 14.2], 110.0: [14.3, 15.5], 115.0: [15.5, 16.9], 120.0: [16.8, 18.3]
-        }
+    def _disease_with_anemia(disease, ane):
+        final = str(disease).strip()
+        if ane["label"] in ("Severe Anemia", "Moderate Anemia", "Mild Anemia"):
+            if final.lower() in ["none", "", "nan"]:
+                return ane["display"]
+            if ane["display"] not in final:
+                return "{} + {}".format(final, ane["display"])
+        return final
 
-        # Select the correct gender table
-        table = who_boys if str(gender).strip().upper().startswith('M') else who_girls
-
-        # Exact Match
-        if height_cm in table:
-            sam_cutoff, mam_cutoff = table[height_cm]
-        else:
-            # 🧠 MEDICAL INTERPOLATION MATH: Calculates exact cutoffs for numbers in between
-            heights = sorted(table.keys())
-            lower_h = max([h for h in heights if h <= height_cm])
-            upper_h = min([h for h in heights if h >= height_cm])
-            
-            lower_sam, lower_mam = table[lower_h]
-            upper_sam, upper_mam = table[upper_h]
-            
-            # Calculate the proportional difference
-            ratio = (height_cm - lower_h) / (upper_h - lower_h)
-            sam_cutoff = lower_sam + (ratio * (upper_sam - lower_sam))
-            mam_cutoff = lower_mam + (ratio * (upper_mam - lower_mam))
-
-        # 🚦 Final Diagnosis
-        if weight_kg < sam_cutoff:
-            return "SAM"
-        elif weight_kg < mam_cutoff:
-            return "MAM"
-        else:
-            return "Normal"
-
-    # ==========================================
-    # 🩸 NEW: AUTOMATIC ANEMIA BIFURCATION ENGINE
-    # ==========================================
-    def get_anemia_status(hb_val, location_category):
-        if not hb_val or hb_val <= 0:
-            return "Normal"
-            
-        # Anganwadi Guidelines (Infant/Toddler)
-        if location_category == "👶 Anganwadi":
-            if hb_val < 7.0: return "🔴 Severe Anemia"
-            elif hb_val < 10.0: return "🟡 Moderate Anemia"
-            elif hb_val < 11.0: return "🔵 Mild Anemia"
-            else: return "Normal"
-            
-        # School Guidelines (Child/Adolescent)
-        else:
-            if hb_val < 8.0: return "🔴 Severe Anemia"
-            elif hb_val < 11.0: return "🟡 Moderate Anemia"
-            elif hb_val < 11.5: return "🔵 Mild Anemia"
-            else: return "Normal"
+    def _cmtc_referral_guard(date_str, inst, name, dob, contact, h, w, m, status):
+        """Append CMTC referral, or update same date+child+institution."""
+        ws = spreadsheet.worksheet("cmtc_referral")
+        data = [date_str, inst, name, str(dob), contact, h, w, m, status, "Pending"]
+        for i, r in enumerate(ws.get_all_values()):
+            if len(r) > 2 and r[0] == date_str and str(r[1]).strip() == str(inst).strip() and str(r[2]).strip() == str(name).strip():
+                sheet_write_with_retry(lambda: ws.update(range_name="A{}".format(i + 1), values=[data]), "CMTC referral update")
+                return "updated"
+        ws.append_row(data)
+        return "appended"
 
     # 🚀 Fixed-Cycle Background Checker
     @st.cache_data(max_entries=20)
@@ -4445,7 +4594,7 @@ elif menu == "2. Child Screening":
                     st.subheader("🆕 Register & Screen New Child")
                     st.info("Fill out the details below to add a new walk-in or enrolled child and record their first screening.")
                     
-                    with st.form("new_child_form", clear_on_submit=True):
+                    if True:  # live preview: inputs outside form so classification updates as typed
                         c1, c2 = st.columns(2)
                         with c1: new_name = st.text_input("Child Full Name *")
                         with c2: 
@@ -4472,7 +4621,8 @@ elif menu == "2. Child Screening":
                         with v1: h_str = st.text_input("Height (cm) *")
                         with v2: w_str = st.text_input("Weight (kg) *")
                         with v3: m_str = st.text_input("MUAC (cm)") if category == "👶 Anganwadi" else "0"
-                        with v4: hb_str = st.text_input("Hb %")
+                        with v4: hb_str = st.text_input("Hb (g/dL)")
+                        oedema_str = st.selectbox("Bilateral pitting oedema?", ["No", "Yes"]) if category == "👶 Anganwadi" else "No"
                         
                         # 🚀 MULTI-SELECT UPGRADE
                         disease_selections = st.multiselect("🦠 Disease Identified (4D)", options=MASTER_4D_DICT, default=["None"])
@@ -4480,7 +4630,9 @@ elif menu == "2. Child Screening":
                             disease_selections.remove("None")
                         disease = " + ".join(disease_selections) if disease_selections else "None"
                         
-                        save_new = st.form_submit_button("💾 Save New Child & Screening")
+                        _new_age_m = _age_months(new_dob, datetime.date.today())
+                        _new_nut, _new_ane = _clinical_preview(_new_age_m, new_gender, safe_float(h_str) or None, safe_float(w_str) or None, safe_float(m_str) or None, safe_float(hb_str) or None, oedema_str == "Yes")
+                        save_new = st.button("💾 Save New Child & Screening")
                         
                     if save_new:
                         if not new_name or not h_str or not w_str:
@@ -4492,16 +4644,12 @@ elif menu == "2. Child Screening":
                             muac_val = safe_float(m_str)
                             hb_val = safe_float(hb_str)
                             
-                            final_status = get_whz_status(new_gender, height_val, weight_val) if category == "👶 Anganwadi" else "Normal"
-                            
-                            # 🩸 ANEMIA OVERRIDE LOGIC
-                            anemia_diagnosis = get_anemia_status(hb_val, category)
-                            final_disease = str(disease).strip()
-                            if anemia_diagnosis != "Normal":
-                                if final_disease.lower() in ["none", "", "nan"]:
-                                    final_disease = anemia_diagnosis
-                                elif anemia_diagnosis not in final_disease:
-                                    final_disease = f"{final_disease} + {anemia_diagnosis}"
+                            _nut = classify_nutrition(_age_months(new_dob, datetime.date.today()), new_gender, height_val, weight_val, muac_val, oedema_str == "Yes")
+                            final_status = _nut["status"]
+                            _ane = classify_anemia(_age_months(new_dob, datetime.date.today()), new_gender, hb_val)
+                            if _ane["label"] == "Invalid":
+                                st.error("⚠️ " + _ane["reason"]); st.stop()
+                            final_disease = _disease_with_anemia(disease, _ane)
                             
                             ws = spreadsheet.worksheet(target_sheet)
                             
@@ -4513,8 +4661,9 @@ elif menu == "2. Child Screening":
                             ws.append_row(new_row)
                             
                             if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
-                                # 🛠️ FIX 1: SWAPPED HEIGHT AND WEIGHT HERE!
-                                spreadsheet.worksheet("cmtc_referral").append_row([screening_date, selected_inst, new_name, str(new_dob), new_contact, height_val, weight_val, muac_val, final_status, "Pending"])
+                                _cmtc_referral_guard(screening_date, selected_inst, new_name, new_dob, new_contact, height_val, weight_val, muac_val, final_status)
+                            _auth_audit("screening_saved", module="2. Child Screening", details="new_child {} | {}".format(_nut["reason"], _ane["reason"]))
+                            _auth_flush_audit()
                             
                             st.toast(f"✅ Successfully registered and screened {new_name}!", icon="🎉")
                             get_recent_screenings.clear() 
@@ -4585,7 +4734,7 @@ elif menu == "2. Child Screening":
                             st.subheader("🩺 Enter New Screening Vitals")
                             
                             safe_key = str(selected_child).replace(" ", "_")
-                            with st.form(f"vitals_form_{safe_key}", clear_on_submit=True):
+                            if True:  # live preview inputs
                                 screening_date = st.date_input("Date of Screening")
                                 
                                 sc1, sc2, sc3 = st.columns(3)
@@ -4597,7 +4746,8 @@ elif menu == "2. Child Screening":
                                 with v1: h_str = st.text_input("Height (cm)")
                                 with v2: w_str = st.text_input("Weight (kg)")
                                 with v3: m_str = st.text_input("MUAC (cm)") if category == "👶 Anganwadi" else "0"
-                                with v4: hb_str = st.text_input("Hb %")
+                                with v4: hb_str = st.text_input("Hb (g/dL)")
+                                oedema_str = st.selectbox("Bilateral pitting oedema?", ["No", "Yes"], key=f"oedema_{safe_key}") if category == "👶 Anganwadi" else "No"
                                 
                                 # 🚀 MULTI-SELECT UPGRADE
                                 disease_selections = st.multiselect("🦠 Disease Identified (4D)", options=MASTER_4D_DICT, default=["None"])
@@ -4605,7 +4755,9 @@ elif menu == "2. Child Screening":
                                     disease_selections.remove("None")
                                 disease = " + ".join(disease_selections) if disease_selections else "None"
                                 
-                                save_btn = st.form_submit_button("💾 Save Screening Data")
+                                _age_m = _age_months(dob, screening_date)
+                                _nut_preview, _ane_preview = _clinical_preview(_age_m, gender, safe_float(h_str) or None, safe_float(w_str) or None, safe_float(m_str) or None, safe_float(hb_str) or None, oedema_str == "Yes")
+                                save_btn = st.button("💾 Save Screening Data")
 
                             if save_btn:
                                 ws = spreadsheet.worksheet(target_sheet)
@@ -4637,33 +4789,27 @@ elif menu == "2. Child Screening":
                                         merged_contact = updated_contact if str(updated_contact).strip() != "" else existing_row[10]
                                         merged_techo = techo_id if str(techo_id).strip() not in ["", "N/A"] else existing_row[11]
                                         
-                                        merged_status = get_whz_status(gender, merged_h, merged_w)
+                                        _nut = classify_nutrition(_age_months(dob, screening_date), gender, merged_h, merged_w, merged_m, oedema_str == "Yes")
+                                        merged_status = _nut["status"]
                                         merged_class = updated_class if str(updated_class).strip() != "" else existing_row[14]
                                         
-                                        # 🩸 ANEMIA OVERRIDE LOGIC
-                                        anemia_diagnosis = get_anemia_status(merged_hb, category)
-                                        merged_disease = str(raw_disease).strip()
-                                        if anemia_diagnosis != "Normal":
-                                            if merged_disease.lower() in ["none", "", "nan"]:
-                                                merged_disease = anemia_diagnosis
-                                            elif anemia_diagnosis not in merged_disease:
-                                                merged_disease = f"{merged_disease} + {anemia_diagnosis}"
+                                        _ane = classify_anemia(_age_months(dob, screening_date), gender, merged_hb)
+                                        if _ane["label"] == "Invalid":
+                                            st.error("⚠️ " + _ane["reason"]); st.stop()
+                                        merged_disease = _disease_with_anemia(raw_disease, _ane)
                                         
                                         new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_m, merged_hb, merged_disease, merged_contact, merged_techo, merged_status, "Pending", merged_class]
                                     else:
                                         merged_hb = safe_float(hb_str) if has_new_hb else safe_float(existing_row[7])
                                         raw_disease = disease if has_new_disease else (existing_row[8] if str(existing_row[8]).strip() != "" else "None")
                                         merged_contact = updated_contact if str(updated_contact).strip() != "" else existing_row[9]
+                                        _nut = classify_nutrition(_age_months(dob, screening_date), gender, merged_h, merged_w, None, False)
                                         merged_class = updated_class if str(updated_class).strip() != "" else existing_row[12]
                                         
-                                        # 🩸 ANEMIA OVERRIDE LOGIC
-                                        anemia_diagnosis = get_anemia_status(merged_hb, category)
-                                        merged_disease = str(raw_disease).strip()
-                                        if anemia_diagnosis != "Normal":
-                                            if merged_disease.lower() in ["none", "", "nan"]:
-                                                merged_disease = anemia_diagnosis
-                                            elif anemia_diagnosis not in merged_disease:
-                                                merged_disease = f"{merged_disease} + {anemia_diagnosis}"
+                                        _ane = classify_anemia(_age_months(dob, screening_date), gender, merged_hb)
+                                        if _ane["label"] == "Invalid":
+                                            st.error("⚠️ " + _ane["reason"]); st.stop()
+                                        merged_disease = _disease_with_anemia(raw_disease, _ane)
                                         
                                         new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_hb, merged_disease, merged_contact, "Online Entry", "Pending", merged_class]
                                         
@@ -4671,36 +4817,21 @@ elif menu == "2. Child Screening":
                                     st.toast(f"✅ Safely merged records for {final_child_name}!", icon="🤝")
                                     
                                     if category == "👶 Anganwadi" and merged_status in ["SAM", "MAM"]:
-                                        cmtc_ws = spreadsheet.worksheet("cmtc_referral")
-                                        cmtc_recs = cmtc_ws.get_all_values()
-                                        cmtc_row = None
-                                        for i, r in enumerate(cmtc_recs):
-                                            if len(r) > 2 and r[0] == str(screening_date) and str(r[2]).strip() == final_child_name.strip():
-                                                cmtc_row = i + 1; break
-                                                
-                                        # 🛠️ FIX 2: SWAPPED HEIGHT AND WEIGHT HERE!
-                                        cmtc_data = [str(screening_date), selected_inst, final_child_name, str(dob), merged_contact, merged_h, merged_w, merged_m, merged_status, "Pending"]
-                                        
-                                        if cmtc_row:
-                                            sheet_write_with_retry(lambda: cmtc_ws.update(range_name=f"A{cmtc_row}", values=[cmtc_data]), "CMTC referral update") 
-                                        else:
-                                            cmtc_ws.append_row(cmtc_data) 
+                                        _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, merged_contact, merged_h, merged_w, merged_m, merged_status)
+                                    _auth_audit("screening_saved", module="2. Child Screening", details="merged {} | {}".format(_nut["reason"], _ane["reason"]))
+                                    _auth_flush_audit()
                                         
                                 else:
                                     height_val = safe_float(h_str)
                                     weight_val = safe_float(w_str)
                                     muac_val = safe_float(m_str)
                                     hb_val = safe_float(hb_str)
-                                    final_status = get_whz_status(gender, height_val, weight_val) if category == "👶 Anganwadi" else "Normal"
-                                    
-                                    # 🩸 ANEMIA OVERRIDE LOGIC
-                                    anemia_diagnosis = get_anemia_status(hb_val, category)
-                                    final_disease = str(disease).strip()
-                                    if anemia_diagnosis != "Normal":
-                                        if final_disease.lower() in ["none", "", "nan"]:
-                                            final_disease = anemia_diagnosis
-                                        elif anemia_diagnosis not in final_disease:
-                                            final_disease = f"{final_disease} + {anemia_diagnosis}"
+                                    _nut = classify_nutrition(_age_months(dob, screening_date), gender, height_val, weight_val, muac_val, oedema_str == "Yes")
+                                    final_status = _nut["status"]
+                                    _ane = classify_anemia(_age_months(dob, screening_date), gender, hb_val)
+                                    if _ane["label"] == "Invalid":
+                                        st.error("⚠️ " + _ane["reason"]); st.stop()
+                                    final_disease = _disease_with_anemia(disease, _ane)
                                     
                                     if category == "👶 Anganwadi":
                                         new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), height_val, weight_val, muac_val, hb_val, final_disease, updated_contact, techo_id, final_status, "Pending", updated_class]
@@ -4711,8 +4842,9 @@ elif menu == "2. Child Screening":
                                     st.toast(f"✅ New screening saved for {final_child_name}!", icon="🎉")
                                     
                                     if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
-                                        # 🛠️️ FIX 3: SWAPPED HEIGHT AND WEIGHT HERE!
-                                        spreadsheet.worksheet("cmtc_referral").append_row([str(screening_date), selected_inst, final_child_name, str(dob), updated_contact, height_val, weight_val, muac_val, final_status, "Pending"])
+                                        _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, updated_contact, height_val, weight_val, muac_val, final_status)
+                                    _auth_audit("screening_saved", module="2. Child Screening", details="screening {} | {}".format(_nut["reason"], _ane["reason"]))
+                                    _auth_flush_audit()
                             
                                 get_recent_screenings.clear() 
                                 import time
@@ -4977,16 +5109,9 @@ elif menu == "3. 4D Defect Registry":
         if sch_loc_key and sch_team_key:
             team_lookup.update(dict(zip(df_directory[sch_loc_key].astype(str).str.strip(), df_directory[sch_team_key].astype(str).str.strip())))
 
-    def get_anemia_status(hb_val):
-        try:
-            clean_hb = ''.join(c for c in str(hb_val) if c.isdigit() or c == '.')
-            hb = float(clean_hb)
-            if hb <= 0: return "" 
-            if hb < 7.0: return "🔴 Severe Anemia"
-            elif 7.0 <= hb <= 9.9: return "🟡 Moderate Anemia"
-            elif 10.0 <= hb <= 10.9: return "🔵 Mild Anemia"
-            else: return "Normal"
-        except: return ""
+    def get_anemia_status(hb_val, dob_val="", sex_val="", on_date=None):
+        _ane = classify_anemia(_age_months(dob_val, on_date), sex_val, hb_val)
+        return _ane["display"] if _ane["label"] in ("Severe Anemia", "Moderate Anemia", "Mild Anemia", "Normal") else ""
 
     def get_val_from_row(row, cols, search_terms, default="N/A"):
         for c in cols:
@@ -5012,7 +5137,7 @@ elif menu == "3. 4D Defect Registry":
             
             for _, row in df.iterrows():
                 hb_val = row[hb_col] if hb_col else 0
-                anemia_status = get_anemia_status(hb_val)
+                anemia_status = get_anemia_status(hb_val, row.get('DOB', row.get('DoB', '')), row.get('Gender', ''), row.get('Screening Date', row.get('Date', None)))
                 has_disease = is_significant(row[d_col]) if d_col else False
                 has_status = is_significant(row[s_col]) if s_col else False
                 has_anemia = anemia_status != "" and "Normal" not in anemia_status
@@ -6282,11 +6407,9 @@ elif menu == "7. Anemia Tracker":
                     return s[0]
 
                 # Strict School Severity Logic
-                def calc_severity(hb):
-                    if hb < 8.0: return "Severe"
-                    elif hb < 11.0: return "Moderate"
-                    elif hb < 11.5: return "Mild"
-                    else: return "Normal"
+                def calc_severity_row(_row):
+                    _ane = classify_anemia(_age_months(_row.get(dob_col, "") if dob_col else "", _row.get(date_col, None) if date_col else None), _row.get(gender_col, "") if gender_col else "", _row.get(hb_col, ""))
+                    return {"Severe Anemia": "Severe", "Moderate Anemia": "Moderate", "Mild Anemia": "Mild", "Normal": "Normal"}.get(_ane["label"], _ane["label"])
                     
                 if not live_cases.empty:
                     master_anemia = pd.DataFrame({
@@ -6300,7 +6423,7 @@ elif menu == "7. Anemia Tracker":
                         'Height (cm)': live_cases[ht_col].astype(str) if ht_col else "",
                         'Weight (kg)': live_cases[wt_col].astype(str) if wt_col else "",
                         'Hb Level': live_cases[hb_col],
-                        'Severity': live_cases[hb_col].apply(calc_severity)
+                        'Severity': live_cases.apply(calc_severity_row, axis=1)
                     })
 
     # --- 2. UI TABS ---
@@ -7535,67 +7658,12 @@ elif menu == "13. Offline Batch Sync":
                     with st.spinner("Processing calculations and syncing in batches... Please wait."):
                         
                         # 🚀 PORTED & FIXED: WHO Gold Standard Interpolation Engine NOW INCLUDES MUAC!
-                        def get_nutrition_status_offline(gender, height_cm, weight_kg, muac_cm):
-                            sam_flag = False
-                            mam_flag = False
-                            
-                            # 1. Strict MUAC Cutoffs (Takes precedence if detected)
-                            if muac_cm and muac_cm > 0:
-                                if muac_cm < 11.5:
-                                    sam_flag = True
-                                elif 11.5 <= muac_cm < 12.5:
-                                    mam_flag = True
+                        def get_nutrition_status_offline(gender, height_cm, weight_kg, muac_cm, dob_val="", on_date=None, oedema_val=None):
+                            return classify_nutrition(_age_months(dob_val, on_date), gender, height_cm, weight_kg, muac_cm, oedema_val)["status"]
 
-                            # 2. WHO Height/Weight Z-Score Interpolation
-                            if height_cm and weight_kg and 45 <= height_cm <= 120:
-                                who_boys = {
-                                    45.0: [1.9, 2.1], 50.0: [2.4, 2.7], 55.0: [3.4, 3.8], 60.0: [4.4, 4.9],
-                                    65.0: [5.5, 6.0], 70.0: [6.6, 7.1], 75.0: [7.6, 8.2], 80.0: [8.5, 9.2],
-                                    85.0: [9.4, 10.1], 90.0: [10.3, 11.1], 95.0: [11.3, 12.1], 100.0: [12.2, 13.2],
-                                    105.0: [13.3, 14.4], 110.0: [14.4, 15.7], 115.0: [15.6, 17.0], 120.0: [16.8, 18.3]
-                                }
-                                who_girls = {
-                                    45.0: [1.9, 2.1], 50.0: [2.5, 2.7], 55.0: [3.3, 3.6], 60.0: [4.2, 4.6],
-                                    65.0: [5.2, 5.6], 70.0: [6.3, 6.8], 75.0: [7.3, 7.9], 80.0: [8.2, 8.9],
-                                    85.0: [9.1, 9.8], 90.0: [10.0, 10.8], 95.0: [10.9, 11.8], 100.0: [11.9, 12.9],
-                                    105.0: [13.1, 14.2], 110.0: [14.3, 15.5], 115.0: [15.5, 16.9], 120.0: [16.8, 18.3]
-                                }
-                                table = who_boys if str(gender).strip().upper().startswith('M') else who_girls
-
-                                if height_cm in table:
-                                    sam_cutoff, mam_cutoff = table[height_cm]
-                                else:
-                                    heights = sorted(table.keys())
-                                    lower_h = max([h for h in heights if h <= height_cm])
-                                    upper_h = min([h for h in heights if h >= height_cm])
-                                    lower_sam, lower_mam = table[lower_h]
-                                    upper_sam, upper_mam = table[upper_h]
-                                    ratio = (height_cm - lower_h) / (upper_h - lower_h)
-                                    sam_cutoff = lower_sam + (ratio * (upper_sam - lower_sam))
-                                    mam_cutoff = lower_mam + (ratio * (upper_mam - lower_mam))
-
-                                if weight_kg < sam_cutoff: 
-                                    sam_flag = True
-                                elif weight_kg < mam_cutoff: 
-                                    mam_flag = True
-                                    
-                            if sam_flag: return "SAM"
-                            elif mam_flag: return "MAM"
-                            else: return "Normal"
-                            
-                        # 🩸 PORTED: Anemia Bifurcation Engine
-                        def get_anemia_status_offline(hb_val, location_category):
-                            if not hb_val or hb_val <= 0: return "Normal"
-                            if location_category == "👶 Anganwadi":
-                                if hb_val < 7.0: return "🔴 Severe Anemia"
-                                elif hb_val < 10.0: return "🟡 Moderate Anemia"
-                                elif hb_val < 11.0: return "🔵 Mild Anemia"
-                                else: return "Normal"
-                            else:
-                                if hb_val < 8.0: return "🔴 Severe Anemia"
-                                elif hb_val < 11.0: return "🟡 Moderate Anemia"
-                                elif hb_val < 11.5: return "🔵 Mild Anemia"
-                                else: return "Normal"
+                        def get_anemia_status_offline(hb_val, dob_val="", sex_val="", on_date=None):
+                            _ane = classify_anemia(_age_months(dob_val, on_date), sex_val, hb_val)
+                            return _ane["display"] if _ane["label"] in ("Severe Anemia", "Moderate Anemia", "Mild Anemia") else "Normal"
 
                         aw_rows_to_add = []
                         sch_rows_to_add = []
@@ -7655,7 +7723,7 @@ elif menu == "13. Offline Batch Sync":
                             loc_category = "👶 Anganwadi" if is_awc else "🏫 Schools"
                             
                             # 🩸 APPLY ANEMIA OVERRIDE
-                            anemia_diagnosis = get_anemia_status_offline(hb, loc_category)
+                            anemia_diagnosis = get_anemia_status_offline(hb, dob, gender, s_date)
                             final_disease = str(disease).strip()
                             if anemia_diagnosis != "Normal":
                                 if final_disease.lower() in ["none", "", "nan"]:
@@ -7665,7 +7733,7 @@ elif menu == "13. Offline Batch Sync":
                             
                             if is_awc:
                                 # 🚀 APPLY WHO GOLD STANDARD (NOW CLINICALLY SOUND WITH MUAC)
-                                final_status = get_nutrition_status_offline(gender, height, weight, muac)
+                                final_status = get_nutrition_status_offline(gender, height, weight, muac, dob, s_date, str(row.get("Oedema", "")).strip().lower() in ("yes", "y", "true") if str(row.get("Oedema", "")).strip() else None)
 
                                 # 🟢 ALIGNED 15 COLUMNS: Matches Module 2 perfectly for green ticks to trigger
                                 # [Date, Inst, Name, DOB, Gender, Height, Weight, MUAC, Hb, Disease, Contact, TechoID, Status, TECHO_Status, Class]
