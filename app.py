@@ -3436,6 +3436,362 @@ def _m2_age_group(dob_value, on_date=None):
     return "6+ years"
 
 
+# ==========================================
+# COVERAGE ENGINE v2 (Module 2)
+# One pass over roster + daily log. AW Cycle 1 Apr-Sep and
+# Cycle 2 Oct-Mar shown together (once vs twice); School FY.
+# Identity = normalised name + DOB + institution where DOB is
+# available. Absent is internal follow-up only: never covered,
+# never in official cards/export/THO aggregate.
+# ==========================================
+def _cov_norm(value):
+    return _sr_norm_text(value)
+
+
+def _cov_dob_key(value):
+    parsed = value if isinstance(value, datetime.date) else _m2_parse_date(value)
+    if parsed:
+        return parsed.isoformat()
+    # Roster DOBs arrive in mixed formats; reuse State Review parser.
+    try:
+        parsed_sr = _sr_parse_dates(pd.Series([str(value or "")])).iloc[0]
+        if pd.notna(parsed_sr):
+            return parsed_sr.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return _cov_norm(value)
+
+
+def _cov_child_key(name, dob, institution):
+    return "|".join([_cov_norm(name), _cov_dob_key(dob),
+                     _cov_norm(institution)])
+
+
+def _cov_windows(category, on_date=None):
+    """Return (cycle1_or_None, current_window, fy_window)."""
+    on_date = on_date or datetime.date.today()
+    current = _m2_cycle_window(category, on_date)
+    fy_start = (datetime.date(on_date.year, 4, 1) if on_date.month >= 4
+                else datetime.date(on_date.year - 1, 4, 1))
+    fy = {"label": current["fy_label"], "start": fy_start,
+          "end": datetime.date(fy_start.year + 1, 3, 31),
+          "fy_label": current["fy_label"]}
+    if "Anganwadi" not in str(category):
+        return None, current, fy
+    cycle1 = {"label": "AW Cycle 1 " + current["fy_label"],
+              "start": fy_start,
+              "end": datetime.date(fy_start.year, 9, 30),
+              "fy_label": current["fy_label"]}
+    return cycle1, current, fy
+
+
+def _cov_status(target, covered, absent_count):
+    if target > 0 and covered >= target:
+        return "Complete"
+    if covered > 0:
+        return "Partial"
+    if absent_count > 0:
+        return "Visited, pending"
+    return "Not visited"
+
+
+def _cov_build(roster, logs, category, on_date=None, allowed_teams=None):
+    """Build institution rows + follow-up + invalid-date count.
+
+    roster: dicts village/institution/team/name/dob.
+    logs: dicts date/institution/name/dob/source.
+    allowed_teams: set of team ids, or None for both teams.
+    Daily logs have no team column: a log for an institution name
+    present in both allowed teams is shown on both team rows and
+    flagged ambiguous (documented limitation, rename to resolve).
+    """
+    on_date = on_date or datetime.date.today()
+    cycle1, current, fy = _cov_windows(category, on_date)
+    is_aw = "Anganwadi" in str(category)
+    institutions = {}
+    for rec in roster or []:
+        team = _m2_team_id(rec.get("team", ""))
+        if allowed_teams is not None and team not in allowed_teams:
+            continue
+        inst = str(rec.get("institution", "") or "").strip()
+        if not inst or inst.lower() in ("nan", "none"):
+            continue
+        key = (_cov_norm(inst), team)
+        row = institutions.setdefault(key, {
+            "Village": str(rec.get("village", "") or "").strip(),
+            "Institution": inst, "Team": "TEAM-" + team if team else "",
+            "_team_id": team, "_roster_keys": set(), "Target": 0,
+            "_c1_sources": {}, "_cur_sources": {}, "_absent": {},
+            "_last_visit": None, "_c1_covered_keys": set(),
+            "_cur_covered_keys": set()})
+        if not row["Village"]:
+            row["Village"] = str(rec.get("village", "") or "").strip()
+        row["Target"] += 1
+        row["_roster_keys"].add(_cov_child_key(
+            rec.get("name", ""), rec.get("dob", ""), inst))
+    by_inst_name = {}
+    for key in institutions:
+        by_inst_name.setdefault(key[0], []).append(key)
+    invalid_dates = 0
+    ambiguous_logs = 0
+    for rec in logs or []:
+        parsed = rec.get("date")
+        parsed = parsed if isinstance(parsed, datetime.date) \
+            else _m2_parse_date(parsed)
+        if parsed is None:
+            invalid_dates += 1
+            continue
+        if not (fy["start"] <= parsed <= fy["end"]):
+            continue
+        inst = str(rec.get("institution", "") or "").strip()
+        keys = by_inst_name.get(_cov_norm(inst), [])
+        if not keys:
+            continue
+        if len(keys) > 1:
+            ambiguous_logs += 1
+        source = rec.get("source") or M2_SOURCE_UNKNOWN
+        if source in M2_RECORD_SOURCES:
+            source = _m2_record_source(category)
+        child_key = _cov_child_key(rec.get("name", ""),
+                                   rec.get("dob", ""), inst)
+        for key in keys:
+            row = institutions[key]
+            if row["_last_visit"] is None or parsed > row["_last_visit"]:
+                row["_last_visit"] = parsed
+            if cycle1 and cycle1["start"] <= parsed <= cycle1["end"]:
+                row["_c1_sources"].setdefault(child_key, set()).add(source)
+            if current["start"] <= parsed <= current["end"]:
+                row["_cur_sources"].setdefault(child_key, set()).add(source)
+                if source == M2_SOURCE_ABSENT:
+                    prev = row["_absent"].get(child_key)
+                    if prev is None or parsed > prev[0]:
+                        row["_absent"][child_key] = (parsed, rec.get("dob", ""))
+    rows, followup = [], []
+    record_label = _m2_source_display(_m2_record_source(category), category)
+    for row in institutions.values():
+        roster_keys = row["_roster_keys"]
+        def _covered(sources):
+            best = {k: _m2_best_source(v) for k, v in sources.items()}
+            covered = {k for k, v in best.items() if _m2_source_covered(v)}
+            return best, covered
+        c1_best, c1_covered = _covered(row["_c1_sources"])
+        cur_best, cur_covered = _covered(row["_cur_sources"])
+        c1_roster = roster_keys & c1_covered
+        cur_roster = roster_keys & cur_covered
+        target = row["Target"]
+        covered_n = min(len(cur_roster), target)
+        pending = max(0, target - covered_n)
+        absent_keys = {k for k, v in cur_best.items()
+                       if v == M2_SOURCE_ABSENT} - cur_covered
+        absent_roster = roster_keys & absent_keys
+        present = sum(1 for k in cur_roster
+                      if cur_best.get(k) == M2_SOURCE_PRESENT)
+        record = sum(1 for k in cur_roster
+                     if cur_best.get(k) in M2_RECORD_SOURCES)
+        unknown = sum(1 for k in cur_roster
+                      if cur_best.get(k) == M2_SOURCE_UNKNOWN)
+        out = {
+            "Village": row["Village"] or "—",
+            "Institution": row["Institution"],
+            "Team": row["Team"],
+            "Target": target,
+            "Cycle 1 Covered": len(c1_roster) if is_aw else None,
+            "Cycle 2 Covered" if is_aw else "FY Covered": covered_n,
+            "Screened - Present": present,
+            record_label: record,
+            M2_SOURCE_UNKNOWN: unknown,
+            "Total Covered": covered_n,
+            "Pending": pending,
+            "Coverage %": round(covered_n / target * 100, 1) if target else 0.0,
+            "Status": _cov_status(target, covered_n, len(absent_roster)),
+            "Last Visit": (row["_last_visit"].isoformat()
+                           if row["_last_visit"] else "Not visited"),
+            "+New/Excess": len(cur_covered - roster_keys),
+            "_team_id": row["_team_id"],
+            "_c1_covered": len(c1_roster),
+            "_both_cycles": bool(c1_roster and cur_roster) if is_aw else False,
+            "_children_both": len(c1_roster & cur_roster) if is_aw else 0,
+            "_absent_followup": len(absent_roster),
+        }
+        rows.append(out)
+        if absent_roster:
+            age_counts, last_absent = {}, ""
+            for child_key in absent_roster:
+                absent_date, dob = row["_absent"].get(child_key, (None, ""))
+                group = _m2_age_group(dob, absent_date or on_date)
+                age_counts[group] = age_counts.get(group, 0) + 1
+                if absent_date and absent_date.isoformat() > last_absent:
+                    last_absent = absent_date.isoformat()
+            followup.append({
+                "Village": out["Village"], "Institution": out["Institution"],
+                "Team": out["Team"],
+                "Absent follow-up": len(absent_roster),
+                "0-3 years": age_counts.get("0-3 years", 0),
+                "3-6 years": age_counts.get("3-6 years", 0),
+                "6+ years": age_counts.get("6+ years", 0),
+                "Age unknown": age_counts.get("Age unknown", 0),
+                "Last absent date": last_absent,
+                "Revisit": ("Plan revisit / call via AWW" if is_aw
+                            else "Plan revisit / call via school")})
+    rows = _cov_sort(rows)
+    followup.sort(key=lambda r: (-r["Absent follow-up"], r["Institution"]))
+    return {"rows": rows, "followup": followup,
+            "invalid_dates": invalid_dates,
+            "ambiguous_logs": ambiguous_logs,
+            "current_label": current["label"],
+            "cycle1_label": cycle1["label"] if cycle1 else "",
+            "fy_label": fy["label"]}
+
+
+def _cov_sort(rows):
+    # Not visited first, then pending descending, Complete last.
+    order = {"Not visited": 0, "Visited, pending": 1,
+             "Partial": 1, "Complete": 2}
+    return sorted(rows or [], key=lambda r: (
+        order.get(r.get("Status"), 9), -int(r.get("Pending", 0)),
+        str(r.get("Village", "")).lower(),
+        str(r.get("Institution", "")).lower()))
+
+
+def _cov_filter(rows, village="All villages", statuses=None,
+                pending_only=False, min_pending=0):
+    out = []
+    for row in rows or []:
+        if village and village != "All villages" and \
+                _cov_norm(row.get("Village")) != _cov_norm(village):
+            continue
+        if statuses and row.get("Status") not in statuses:
+            continue
+        if pending_only and int(row.get("Pending", 0)) <= 0:
+            continue
+        if int(row.get("Pending", 0)) < int(min_pending or 0):
+            continue
+        out.append(row)
+    return _cov_sort(out)
+
+
+def _cov_summary(rows, category=""):
+    rows = list(rows or [])
+    target = sum(int(r["Target"]) for r in rows)
+    covered = sum(int(r["Total Covered"]) for r in rows)
+    c1 = sum(int(r.get("_c1_covered", 0)) for r in rows)
+    record_key = next((k for k in (rows[0] if rows else {})
+                       if k.startswith("Screened - ")
+                       and "Present" not in k), None)
+    return {
+        "institutions": len(rows),
+        "complete": sum(1 for r in rows if r["Status"] == "Complete"),
+        "partial": sum(1 for r in rows
+                       if r["Status"] in ("Partial", "Visited, pending")),
+        "not_visited": sum(1 for r in rows
+                           if r["Status"] == "Not visited"),
+        "target": target, "covered": covered,
+        "pending": sum(int(r["Pending"]) for r in rows),
+        "coverage_pct": round(covered / target * 100, 1) if target else 0.0,
+        "present": sum(int(r["Screened - Present"]) for r in rows),
+        "record": sum(int(r.get(record_key, 0)) for r in rows) if record_key else 0,
+        "record_label": record_key or "",
+        "unknown": sum(int(r[M2_SOURCE_UNKNOWN]) for r in rows),
+        "excess": sum(int(r["+New/Excess"]) for r in rows),
+        "cycle1_covered": c1,
+        "cycle1_pct": round(c1 / target * 100, 1) if target else 0.0,
+        "institutions_both_cycles": sum(
+            1 for r in rows if r.get("_both_cycles")),
+        "institutions_cycle1_only": sum(
+            1 for r in rows if r.get("_c1_covered", 0) > 0
+            and int(r["Total Covered"]) == 0),
+        "institutions_neither": sum(
+            1 for r in rows if r.get("_c1_covered", 0) == 0
+            and int(r["Total Covered"]) == 0),
+        "children_both_cycles": sum(
+            int(r.get("_children_both", 0)) for r in rows),
+    }
+
+
+def _cov_official_rows(rows):
+    """Officer-safe rows: no absent, no internal keys. Visited-but-
+    none-covered reads Partial officially (absent stays internal)."""
+    out = []
+    for row in rows or []:
+        clean = {k: v for k, v in row.items() if not k.startswith("_")}
+        if clean.get("Status") == "Visited, pending":
+            clean["Status"] = "Partial"
+        out.append(clean)
+    return out
+
+
+def _cov_find_col(frame, candidates):
+    if frame is None or getattr(frame, "empty", True):
+        return None
+    lowered = {str(c).strip().lower(): c for c in frame.columns}
+    for candidate in candidates:
+        if candidate in lowered:
+            return lowered[candidate]
+    return next((c for c in frame.columns
+                 if any(k in str(c).strip().lower() for k in candidates)),
+                None)
+
+
+def _cov_roster_from_frame(frame, category):
+    is_aw = "Anganwadi" in str(category)
+    inst_col = _cov_find_col(frame, ["awc name"] if is_aw else ["school"])
+    village_col = _cov_find_col(frame, ["village"])
+    team_col = _cov_find_col(frame, ["team"])
+    name_col = _cov_find_col(
+        frame, ["beneficiary name"] if is_aw else ["studentname"])
+    dob_col = _cov_find_col(frame, ["dob"])
+    if not inst_col:
+        return []
+    records = []
+    for _, rec in frame.iterrows():
+        records.append({
+            "village": rec.get(village_col, "") if village_col else "",
+            "institution": rec.get(inst_col, ""),
+            "team": rec.get(team_col, "") if team_col else "",
+            "name": rec.get(name_col, "") if name_col else "",
+            "dob": rec.get(dob_col, "") if dob_col else ""})
+    return records
+
+
+def _cov_logs_from_values(values, category):
+    records = []
+    for row in list(values or [])[1:]:
+        if len(row) <= 2:
+            continue
+        records.append({
+            "date": row[0], "institution": row[1], "name": row[2],
+            "dob": row[3] if len(row) > 3 else "",
+            "source": _m2_row_source(row, category)})
+    return records
+
+
+def _cov_logs_from_frame(frame, category):
+    if frame is None or getattr(frame, "empty", True):
+        return []
+    date_col = _cov_find_col(frame, ["screening date", "date"])
+    inst_col = _cov_find_col(frame, ["institute", "institution"])
+    name_col = _cov_find_col(frame, ["child name", "student name"])
+    dob_col = _cov_find_col(frame, ["dob"])
+    source_col = _cov_find_col(frame, ["entry_source"])
+    status_col = _cov_find_col(frame, ["status"])
+    if not date_col or not inst_col or not name_col:
+        return []
+    records = []
+    for _, rec in frame.iterrows():
+        source = _m2_source_label(
+            rec.get(source_col, "") if source_col else "",
+            rec.get(status_col, "") if status_col else "")
+        if source in M2_RECORD_SOURCES:
+            source = _m2_record_source(category)
+        records.append({
+            "date": rec.get(date_col, ""),
+            "institution": rec.get(inst_col, ""),
+            "name": rec.get(name_col, ""),
+            "dob": rec.get(dob_col, "") if dob_col else "",
+            "source": source})
+    return records
+
+
 def _m2_audit_details(category="", institution="", date_value="",
                       status="", anemia_label="", count=None,
                       outcome="", source=""):
@@ -4113,20 +4469,22 @@ elif menu == "1. Daily Tour Plan":
                         "children were screened. Shown, not hidden.")
         _k6.metric("🧾 Screening entries (period)", f"{_quality['entries_period']:,}",
                    help="All entries incl. repeat screenings of same child.")
-        st.caption(
+        _source_caption = (
             "Source split (unique children): Screened - Present "
             "{:,} | Screened - AWW Record {:,} | Screened - "
             "School Record {:,} | Screened (source not recorded) "
             "{:,} - rows from before entry source was recorded, "
-            "counted covered. Pending is the official "
-            "remainder; absent follow-up ({:,} unique, internal "
-            "revisit planning) is not counted as screened and is "
-            "not a performance headline.".format(
-                _source_split.get(M2_SOURCE_PRESENT, 0),
-                _source_split.get(M2_SOURCE_AWW, 0),
-                _source_split.get(M2_SOURCE_SCHOOL, 0),
-                _source_split.get(M2_SOURCE_UNKNOWN, 0),
-                _absent_followup_unique))
+            "counted covered. Pending is the official remainder."
+            .format(_source_split.get(M2_SOURCE_PRESENT, 0),
+                    _source_split.get(M2_SOURCE_AWW, 0),
+                    _source_split.get(M2_SOURCE_SCHOOL, 0),
+                    _source_split.get(M2_SOURCE_UNKNOWN, 0)))
+        if _m2_preset(current_user) not in ("THO", "Viewer"):
+            _source_caption += (
+                " Absent follow-up ({:,} unique, internal revisit "
+                "planning) is not counted as screened and is not a "
+                "performance headline.".format(_absent_followup_unique))
+        st.caption(_source_caption)
         if _excess_total:
             st.info(
                 f"ℹ️ {_excess_total:,} unique children were screened above the "
@@ -4172,6 +4530,44 @@ elif menu == "1. Daily Tour Plan":
                 "Total Screened (unique)": _unassigned_unique,
             }])], ignore_index=True)
         st.dataframe(_matrix_display.fillna("—"), hide_index=True, use_container_width=True)
+
+        # Official institution coverage aggregate (THO/Admin):
+        # current-cycle cards by category, no absent, no entry.
+        try:
+            st.markdown("#### 🏫 Institution Coverage (official, current cycle)")
+            _tho_rows = []
+            for _cat_label, _master_f, _logs_f in (
+                    ("👶 Anganwadi", df_aw_master, _aw_logs),
+                    ("🏫 Schools", df_all_students, _sch_logs)):
+                _built = _cov_build(
+                    _cov_roster_from_frame(_master_f, _cat_label),
+                    _cov_logs_from_frame(_logs_f, _cat_label),
+                    _cat_label, allowed_teams=None)
+                _s = _cov_summary(_built["rows"], _cat_label)
+                _tho_rows.append({
+                    "Category": _cat_label,
+                    "Cycle": _built["current_label"],
+                    "Institutions": _s["institutions"],
+                    "Complete": _s["complete"],
+                    "Partial": _s["partial"],
+                    "Not visited": _s["not_visited"],
+                    "Target": _s["target"],
+                    "Covered": _s["covered"],
+                    "Pending": _s["pending"],
+                    "Coverage %": _s["coverage_pct"],
+                    "Cycle 1 % (AW)": (_s["cycle1_pct"]
+                                        if "Anganwadi" in _cat_label
+                                        else "—"),
+                    "Both cycles (AW)": (
+                        _s["institutions_both_cycles"]
+                        if "Anganwadi" in _cat_label else "—"),
+                    "+New/Excess": _s["excess"]})
+            st.dataframe(pd.DataFrame(_tho_rows), hide_index=True,
+                         use_container_width=True)
+            st.caption("Official aggregate only: absent follow-up "
+                       "stays internal to the teams.")
+        except Exception as _tho_err:
+            st.caption(f"Institution coverage aggregate unavailable: {_tho_err}")
 
         # Small executive charts
         try:
@@ -5444,269 +5840,165 @@ elif menu == "2. Child Screening":
     # 🏫 VIEW 2: INSTITUTION COVERAGE ENGINE
     # ==========================================
     elif _m2_view == "🏫 Institution Coverage":
-        st.subheader("🏫 Real-Time Coverage Tracker")
-        st.write("Track real-time screening progress team-wise across your assigned institutions.")
-        
+        st.subheader("🏫 Institution Coverage Engine v2")
+        st.write("Which institutions are complete, partial, or not "
+                 "yet visited this cycle — and where pending work is.")
+        _coverage_locked = _auth_locked_team(current_user)
         c_col1, c_col2 = st.columns(2)
         with c_col1:
-            _coverage_locked = _auth_locked_team(current_user)
             if _coverage_locked:
-                selected_team = _coverage_locked
+                _cov_team_choice = _coverage_locked
                 st.info(f"👥 Your team: {_coverage_locked} (locked)")
             else:
-                selected_team = st.selectbox("👥 Select Assigned Team:", ["TEAM-1240315", "TEAM-1240309"])
+                _cov_team_choice = st.selectbox(
+                    "👥 Team:", ["Both teams", "TEAM-1240315",
+                                 "TEAM-1240309"],
+                    key="m2_cov_team")
         with c_col2:
-            view_category = st.radio("Select View Category:", ["👶 Anganwadis", "🏫 Schools"], horizontal=True)
-            
-        @st.cache_data(max_entries=4)
-        def fetch_master_and_build_coverage(team_id, v_category, _sync_generation=0, _cycle_start=""):
-            # 1. Configuration Check
-            if v_category == "👶 Anganwadis":
-                master_sheet_name = "aw new data"
-                inst_cols = ["INSTITUTE", "AWC", "AWC NAME"]
-                daily_sheet = "daily_screenings_aw"
-                status_idx = 12
-            else:
-                master_sheet_name = "1240315 ALL STUDENTS NAMES"
-                inst_cols = ["INSTITUTION", "SCHOOL"]
-                daily_sheet = "daily_screenings_schools"
-                status_idx = 10
-                
-            # Reuse the master frames the lazy loader already fetched
-            # (same sheets: "aw new data" / "1240315 ALL STUDENTS NAMES")
-            # instead of downloading a second full copy.
-            master_raw = df_aw_master if v_category == "👶 Anganwadis" else df_all_students
-            if master_raw.empty:
-                return pd.DataFrame(), 0, pd.DataFrame()
-                
-            # Find the exact columns
-            def find_col(df, keys):
-                return next((c for c in df.columns if any(k in str(c).upper() for k in keys)), None)
-                
-            loc_col = find_col(master_raw, inst_cols)
-            team_col = find_col(master_raw, ["TEAM"])
-            
-            # 2. Extract Total Kids (Denominator) filter exactly by the chosen Team!
-            if team_col:
-                master_raw = master_raw[master_raw[team_col].astype(str).str.strip().str.upper() == team_id.upper()]
-                
-            master_counts = {}
-            master_names = {}
-            _mname_col = find_col(master_raw, ["BENEFICIARY NAME",
-                                               "STUDENTNAME"])
-            if loc_col and not master_raw.empty:
-                for _, row in master_raw.iterrows():
-                    inst = str(row[loc_col]).strip()
-                    if inst and inst not in ['nan', 'None', '']:
-                        master_counts[inst] = master_counts.get(inst, 0) + 1
-                        if _mname_col:
-                            master_names.setdefault(inst, []).append(
-                                str(row[_mname_col]).strip())
-                        
-            # 3. Fetch the Daily Logs to see actual Screenings (Numerator)
-            # Cycle cutoff fix: previously `cutoff_date` was undefined,
-            # the bare except counted ALL-TIME records as recent, and
-            # coverage overstated the current cycle. Now only records
-            # inside the active cycle window count; invalid dates are
-            # counted separately, never silently treated as recent.
-            _cov_window = _m2_cycle_window(
-                "👶 Anganwadi" if v_category == "👶 Anganwadis"
-                else "🏫 Schools")
-            cutoff_date = _cov_window["start"]
-            cycle_end = _cov_window["end"]
-            invalid_date_count = 0
-            daily_stats = {}
-            try:
-                raw_daily = spreadsheet.worksheet(daily_sheet).get_all_values()
-                for r in raw_daily[1:]: 
-                    if len(r) > 2:
-                        d_date = str(r[0]).strip()
-                        
-                        # 🚀 FIX: Alphabetical string comparison was failing for DD/MM/YYYY dates.
-                        # Using pandas robust date parser instead to ensure coverage metrics don't break.
-                        parsed_d_date = _m2_parse_date(d_date)
-                        if parsed_d_date is None:
-                            invalid_date_count += 1
-                            is_recent = False
-                        else:
-                            is_recent = cutoff_date <= parsed_d_date <= cycle_end
-                        
-                        if is_recent:
-                            d_inst = str(r[1]).strip()
-                            d_child = str(r[2]).strip()
-                            _cat = ("👶 Anganwadi" if v_category ==
-                                    "👶 Anganwadis" else "🏫 Schools")
-                            d_source = _m2_row_source(r, _cat)
-                            if d_inst not in daily_stats:
-                                daily_stats[d_inst] = {
-                                    'sources': {}, 'absent': {},
-                                    'last_date': ''}
-                            daily_stats[d_inst]['sources'].setdefault(
-                                d_child, set()).add(d_source)
-                            if d_source == M2_SOURCE_ABSENT:
-                                _dob_v = r[3] if len(r) > 3 else ""
-                                _prev = daily_stats[d_inst][
-                                    'absent'].get(d_child)
-                                if _prev is None or parsed_d_date > _prev[0]:
-                                    daily_stats[d_inst]['absent'][
-                                        d_child] = (parsed_d_date,
-                                                    _dob_v)
-                            if parsed_d_date.isoformat() > daily_stats[d_inst]['last_date']:
-                                daily_stats[d_inst]['last_date'] = parsed_d_date.isoformat()
-            except Exception:
-                pass
-                
-            # 4. Merge & Compute Progress Math
-            coverage_list = []
-            followup_list = []
-            for inst, total_reg in master_counts.items():
-                stats = daily_stats.get(inst, {'sources': {},
-                                               'absent': {},
-                                               'last_date': 'Not Visited'})
-                _best = {n: _m2_best_source(v) for n, v in
-                         stats['sources'].items()}
-                _c = _m2_coverage_counts(
-                    master_names.get(inst, []), _best)
-                # Target is roster count even if names repeat.
-                _c["target"] = total_reg
-                _c["pending"] = max(0, total_reg -
-                                    _c["total_covered"])
-                screened_count = _c["total_covered"]
-                last_visit = stats['last_date']
-                if screened_count == 0:
-                    status_flag = "🔴 Pending"
-                elif screened_count >= total_reg:
-                    status_flag = "🟢 Completed"
-                else:
-                    pct = int((screened_count / total_reg) * 100) if total_reg > 0 else 0
-                    status_flag = f"🟡 In Progress ({pct}%)"
-                _record_col = _m2_source_display(
-                    _m2_record_source(v_category), v_category)
-                coverage_list.append({
-                    "Institution Name": inst,
-                    "Target": total_reg,
-                    "Screened - Present": _c["present"],
-                    _record_col: _c["record"],
-                    M2_SOURCE_UNKNOWN: _c["legacy_unknown"],
-                    "Total Covered": screened_count,
-                    "Pending": _c["pending"],
-                    "Last Visit": last_visit,
-                    "Status": status_flag
-                })
-                _covered_names = {n for n, v in _best.items()
-                                  if _m2_source_covered(v)}
-                _age_counts = {}
-                _last_absent = ""
-                for _n, (_d, _dob_v) in stats['absent'].items():
-                    if _n in _covered_names:
-                        continue
-                    _g = _m2_age_group(_dob_v, _d)
-                    _age_counts[_g] = _age_counts.get(_g, 0) + 1
-                    if _d.isoformat() > _last_absent:
-                        _last_absent = _d.isoformat()
-                if _age_counts:
-                    followup_list.append({
-                        "Institution Name": inst,
-                        "Absent follow-up": sum(_age_counts.values()),
-                        "0-3 years": _age_counts.get("0-3 years", 0),
-                        "3-6 years": _age_counts.get("3-6 years", 0),
-                        "6+ years": _age_counts.get("6+ years", 0),
-                        "Age unknown": _age_counts.get(
-                            "Age unknown", 0),
-                        "Last absent date": _last_absent,
-                        "Revisit": ("Plan revisit / call via AWW"
-                                    if "Anganwadi" in str(v_category)
-                                    else "Plan revisit / call via school"),
-                    })
-            return (pd.DataFrame(coverage_list), invalid_date_count,
-                    pd.DataFrame(followup_list))
-            
-        _cov_window_label = _m2_cycle_window(
-            "👶 Anganwadi" if view_category == "👶 Anganwadis"
-            else "🏫 Schools")
+            view_category = st.radio(
+                "Category:", ["👶 Anganwadis", "🏫 Schools"],
+                horizontal=True, key="m2_cov_category")
+        _cov_category = ("👶 Anganwadi"
+                         if view_category == "👶 Anganwadis"
+                         else "🏫 Schools")
+        _cov_allowed = _m2_allowed_teams(current_user, _cov_team_choice)
+        _cov_window = _m2_cycle_window(_cov_category)
         st.caption(
-            "📅 Coverage counts ONLY {} ({} to {}). Earlier cycles "
-            "stay in history. Headline may be lower than before: "
-            "all-time records no longer inflate current coverage.".format(
-                _cov_window_label["label"],
-                _cov_window_label["start"].strftime("%d-%m-%Y"),
-                _cov_window_label["end"].strftime("%d-%m-%Y")))
-        with st.spinner(f"Crunching latest data for {selected_team}..."):
-            cov_df, _invalid_dates, _followup_df = fetch_master_and_build_coverage(
-                selected_team, view_category,
+            "📅 Current cycle: {} ({} to {}). Anganwadi Cycle 1 "
+            "and Cycle 2 are shown together for once-vs-twice; "
+            "school is FY once a year.".format(
+                _cov_window["label"],
+                _cov_window["start"].strftime("%d-%m-%Y"),
+                _cov_window["end"].strftime("%d-%m-%Y")))
+
+        @st.cache_data(max_entries=4)
+        def _fetch_coverage_v2(team_key, v_category,
+                               _sync_generation=0, _cycle_start=""):
+            master_raw = (df_aw_master
+                          if v_category == "👶 Anganwadis"
+                          else df_all_students)
+            daily_sheet = ("daily_screenings_aw"
+                           if v_category == "👶 Anganwadis"
+                           else "daily_screenings_schools")
+            category = ("👶 Anganwadi"
+                        if v_category == "👶 Anganwadis"
+                        else "🏫 Schools")
+            allowed = (None if team_key == "BOTH"
+                       else {team_key} if team_key else set())
+            try:
+                raw_daily = spreadsheet.worksheet(
+                    daily_sheet).get_all_values()
+            except Exception:
+                raw_daily = []
+            return _cov_build(
+                _cov_roster_from_frame(master_raw, category),
+                _cov_logs_from_values(raw_daily, category),
+                category, allowed_teams=allowed)
+
+        _cov_team_key = ("BOTH" if _cov_team_choice == "Both teams"
+                         else _m2_team_id(_cov_team_choice))
+        with st.spinner("Building coverage…"):
+            _cov_result = _fetch_coverage_v2(
+                _cov_team_key, view_category,
                 _module_sync_generation(menu),
-                _cov_window_label["start"].isoformat())
-        if _invalid_dates:
+                _cov_window["start"].isoformat())
+        _cov_rows = _cov_result["rows"]
+        if _cov_result["invalid_dates"]:
+            st.caption("⚠️ {} daily-log rows have unreadable dates "
+                       "and are not counted.".format(
+                           _cov_result["invalid_dates"]))
+        if _cov_result["ambiguous_logs"]:
+            st.caption("ℹ️ Some institution names exist in both "
+                       "teams; daily logs have no team column, so "
+                       "those counts appear on both team rows.")
+        if not _cov_rows:
+            st.warning("No institutions found for this team/category.")
+        else:
+            _sum = _cov_summary(_cov_rows, _cov_category)
+            st.markdown("### 📊 Summary")
+            _s1, _s2, _s3, _s4 = st.columns(4)
+            _s1.metric("Institutions", _sum["institutions"])
+            _s2.metric("🟢 Complete", _sum["complete"])
+            _s3.metric("🟡 Partial", _sum["partial"])
+            _s4.metric("🔴 Not visited", _sum["not_visited"])
+            _s5, _s6, _s7, _s8 = st.columns(4)
+            _s5.metric("Target", f"{_sum['target']:,}")
+            _s6.metric("Covered", f"{_sum['covered']:,}")
+            _s7.metric("Pending", f"{_sum['pending']:,}")
+            _s8.metric("Coverage %", f"{_sum['coverage_pct']}%")
             st.caption(
-                "⚠️ {} daily-log rows have unreadable dates and are "
-                "not counted in coverage.".format(_invalid_dates))
-            
-        if not cov_df.empty:
-            total_inst = len(cov_df)
-            completed_inst = len(cov_df[cov_df['Status'] == '🟢 Completed'])
-            pending_inst = len(cov_df[cov_df['Status'] == '🔴 Pending'])
-            in_prog_inst = len(cov_df[cov_df['Status'].str.startswith('🟡')])
-            
-            st.markdown("### 📊 Overall Coverage KPIs")
-            kpi1, kpi2, kpi3, kpi4 = st.columns(4)
-            kpi1.metric("Total Assigned", total_inst)
-            kpi2.metric("🟢 100% Completed", completed_inst)
-            kpi3.metric("🟡 In Progress", in_prog_inst)
-            kpi4.metric("🔴 Unvisited", pending_inst)
-            
-            st.divider()
-            st.markdown("### 📋 The Pending Hit-List")
-            
-            f_col1, f_col2 = st.columns(2)
-            status_filter = f_col1.multiselect("Filter by Status", ["🟢 Completed", "🟡 In Progress", "🔴 Pending"], default=["🟡 In Progress", "🔴 Pending"])
-            
-            display_df = cov_df.copy()
-            if status_filter:
-                # Custom filter matching based on emoji tags
-                mask = display_df['Status'].apply(lambda x: any(f.split()[0] in x for f in status_filter))
-                display_df = display_df[mask]
-                
-            st.dataframe(display_df, use_container_width=True, hide_index=True)
-            _export_team = _m2_team_id(selected_team)
-            if _m2_can(current_user, "export", _export_team):
+                "Source split: Present {:,} | {} {:,} | Screened "
+                "(source not recorded) {:,} | +New/Excess {:,}. "
+                "Absent is internal follow-up below, not an "
+                "official headline.".format(
+                    _sum["present"], _sum["record_label"],
+                    _sum["record"], _sum["unknown"], _sum["excess"]))
+            if _cov_category == "👶 Anganwadi":
+                st.caption(
+                    "🔁 Anganwadi year: Cycle 1 covered {:,} "
+                    "({}%) | Cycle 2 covered {:,} ({}%) | "
+                    "institutions screened in both cycles {} | "
+                    "only Cycle 1 {} | neither {} | children "
+                    "covered in both cycles {:,}.".format(
+                        _sum["cycle1_covered"], _sum["cycle1_pct"],
+                        _sum["covered"], _sum["coverage_pct"],
+                        _sum["institutions_both_cycles"],
+                        _sum["institutions_cycle1_only"],
+                        _sum["institutions_neither"],
+                        _sum["children_both_cycles"]))
+            st.markdown("### 📋 Institution hit-list")
+            _villages = ["All villages"] + sorted(
+                {r["Village"] for r in _cov_rows
+                 if r["Village"] and r["Village"] != "—"})
+            f1, f2, f3 = st.columns(3)
+            _village_filter = f1.selectbox(
+                "Village", _villages, key="m2_cov_village")
+            _status_filter = f2.multiselect(
+                "Status", ["Not visited", "Visited, pending",
+                           "Partial", "Complete"],
+                default=["Not visited", "Visited, pending",
+                         "Partial"],
+                key="m2_cov_status")
+            _pending_only = f3.checkbox(
+                "Pending work only", value=True,
+                key="m2_cov_pending_only")
+            _display_rows = _cov_filter(
+                _cov_rows, village=_village_filter,
+                statuses=_status_filter or None,
+                pending_only=_pending_only)
+            _official_rows = _cov_official_rows(_display_rows)
+            st.dataframe(pd.DataFrame(_official_rows),
+                         use_container_width=True, hide_index=True)
+            st.caption("Default order: not visited first, then "
+                       "pending descending — tomorrow's work on top.")
+            _export_team = _m2_team_id(_cov_team_choice)
+            _can_export = (
+                _m2_preset(current_user) == "Super Admin"
+                or _m2_can(current_user, "export", _export_team))
+            if _can_export:
                 st.download_button(
-                    "⬇️ Export coverage CSV",
-                    data=display_df.to_csv(index=False).encode("utf-8"),
+                    "⬇️ Export official coverage CSV",
+                    data=pd.DataFrame(_official_rows).to_csv(
+                        index=False).encode("utf-8"),
                     file_name="coverage_{}_{}.csv".format(
-                        _export_team, view_category),
+                        _cov_team_key.lower(), view_category),
                     mime="text/csv", key="m2_coverage_export",
                     on_click=lambda: _m2_audit(
                         "coverage_exported", view_category, "",
-                        datetime.date.today(), count=len(display_df),
+                        datetime.date.today(),
+                        count=len(_official_rows),
                         outcome="exported"))
             else:
                 st.caption("Export: Admin / Medical Officer only.")
-            _record_col = _m2_source_display(
-                _m2_record_source(view_category), view_category)
-            st.caption(
-                "Official coverage: Target {} | Present {} | "
-                "{} {} | Screened (source not recorded) {} | "
-                "Total Covered {} | Pending {}. Absent is "
-                "internal follow-up below, not a performance "
-                "headline."
-                .format(int(cov_df["Target"].sum()),
-                        int(cov_df["Screened - Present"].sum()),
-                        _record_col,
-                        int(cov_df[_record_col].sum()),
-                        int(cov_df[M2_SOURCE_UNKNOWN].sum()),
-                        int(cov_df["Total Covered"].sum()),
-                        int(cov_df["Pending"].sum())))
             with st.expander("🔁 Internal absent follow-up "
                              "(revisit planning - team view)"):
-                if _followup_df is not None and not _followup_df.empty:
-                    st.dataframe(_followup_df,
-                                 use_container_width=True,
-                                 hide_index=True)
+                if _cov_result["followup"]:
+                    st.dataframe(
+                        pd.DataFrame(_cov_result["followup"]),
+                        use_container_width=True, hide_index=True)
                 else:
                     st.caption("No absent follow-up this cycle.")
-        else:
-            st.warning(f"No {view_category} found assigned to {selected_team}. Make sure the master database contains the exact team name.")
-   
+
 # ==========================================
 # MODULE 3: 4D DEFECT REGISTRY & CASE MANAGEMENT
 # ==========================================
