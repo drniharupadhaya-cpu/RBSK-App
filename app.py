@@ -3160,6 +3160,202 @@ def _m2_allowed_views(user):
 
 
 # ==========================================
+# MODULE 2 PERMISSIONS + AUDIT (Phase 2)
+# Enforced in code BEFORE every write, not only by hiding UI.
+# Super Admin: both teams, all actions incl. delete/export.
+# MO/ANM/Pharmacist: full screening save/edit/register/absent/
+# referral in OWN team only (Pharmacist explicitly allowed by
+# Nihar 27 Dec 2026). Export: Admin + MO own team only.
+# Delete screening/roster: Super Admin only, with confirmation.
+# Edit: own-team entries from the last 31 days; Admin any date.
+# THO/Viewer/CMTC: no Module 2 entry. Legacy Admin = full,
+# legacy CMTC = none (disable legacy login after rollout).
+# Audit details carry institution/date/classification label/count
+# only: never child name, contact, or health values.
+# ==========================================
+M2_EDIT_RECENT_DAYS = 31
+_M2_STAFF_PRESETS = ("MO", "ANM", "Pharmacist")
+_M2_WRITE_ACTIONS = ("save", "edit", "register", "absent",
+                     "absent_bulk", "referral")
+_M2_CLASS_LABELS = ("SAM", "MAM", "Normal", "Not assessed",
+                    "Severe Anemia", "Moderate Anemia", "Mild Anemia",
+                    "Not done", "Invalid", "ABSENT", "SCREENED")
+
+
+def _m2_preset(user):
+    return str((user or {}).get("preset", "")).strip()
+
+
+def _m2_team_id(value):
+    """Normalise TEAM-1240315 / 1240315 / ALL to an id or ''."""
+    text = str(value or "").strip().upper().replace("TEAM-", "")
+    return text if text in ("1240315", "1240309") else ""
+
+
+def _m2_user_team(user):
+    return _m2_team_id((user or {}).get("team", ""))
+
+
+def _m2_allowed_teams(user, selected_team=""):
+    """Teams this user may act in. Admin: selected team or both.
+    Staff: own team only, whatever the selector says. Others: none."""
+    preset = _m2_preset(user)
+    if preset == "Super Admin":
+        chosen = _m2_team_id(selected_team)
+        return {chosen} if chosen else {"1240315", "1240309"}
+    if preset in _M2_STAFF_PRESETS:
+        own = _m2_user_team(user)
+        return {own} if own else set()
+    return set()
+
+
+def _m2_can(user, action, team="", row_date=None, today=None):
+    """Single permission gate for Module 2. Pure + unit-tested."""
+    preset = _m2_preset(user)
+    action = str(action or "").strip().lower()
+    team_id = _m2_team_id(team)
+    if preset == "Super Admin":
+        return action in ("view", "export", "delete") + _M2_WRITE_ACTIONS
+    if preset not in _M2_STAFF_PRESETS:
+        return False
+    own = _m2_user_team(user)
+    if not own:
+        return False
+    # A named team must be the staff member's own team. An unnamed
+    # team is resolved by the caller from the roster before writing;
+    # _m2_guard_write refuses writes whose team cannot be proven.
+    if team_id and team_id != own:
+        return False
+    if action == "view":
+        return True
+    if action == "export":
+        return preset == "MO"
+    if action == "delete":
+        return False
+    if action not in _M2_WRITE_ACTIONS:
+        return False
+    if action == "edit":
+        parsed = row_date if isinstance(row_date, datetime.date) \
+            else _m2_parse_date(row_date)
+        if parsed is None:
+            return False
+        today = today or datetime.date.today()
+        return parsed >= today - datetime.timedelta(
+            days=M2_EDIT_RECENT_DAYS)
+    return True
+
+
+def _m2_institution_teams(category, institution, aw_master=None,
+                          student_master=None):
+    """Teams owning this institution in the unfiltered masters.
+    Normalised name match; returns a set of team ids (may be empty
+    for a brand-new institution, or both teams if the same name
+    exists in both - daily logs carry no team column, so that
+    ambiguity must be resolved by team selection before writing)."""
+    frame = aw_master if "Anganwadi" in str(category) \
+        else student_master
+    inst_col = "AWC Name" if "Anganwadi" in str(category) else "School"
+    teams = set()
+    if frame is None or getattr(frame, "empty", True):
+        return teams
+    if inst_col not in frame.columns:
+        return teams
+    team_col = next((c for c in frame.columns
+                     if "team" in str(c).strip().lower()), None)
+    if not team_col:
+        return teams
+    target = " ".join(str(institution or "").strip().lower().split())
+    names = (frame[inst_col].astype(str).str.strip().str.lower()
+             .str.replace(r"\s+", " ", regex=True))
+    for value in frame.loc[names == target, team_col].unique():
+        team_id = _m2_team_id(value)
+        if team_id:
+            teams.add(team_id)
+    return teams
+
+
+def _m2_context_team(user, selected_team, category, institution,
+                     aw_master=None, student_master=None):
+    """Resolve the one team a write belongs to, or '' if unproven.
+    Staff: own team, and the institution must belong to it (or be
+    new/unknown in the master). Admin: selected team, else the
+    institution's unique master team; ambiguous both-team names
+    require selecting a team first."""
+    preset = _m2_preset(user)
+    owners = _m2_institution_teams(category, institution,
+                                   aw_master, student_master)
+    if preset in _M2_STAFF_PRESETS:
+        own = _m2_user_team(user)
+        if owners and own not in owners:
+            return ""
+        return own
+    if preset == "Super Admin":
+        chosen = _m2_team_id(selected_team)
+        if chosen:
+            return chosen if not owners or chosen in owners else ""
+        return owners.pop() if len(owners) == 1 else ""
+    return ""
+
+
+def _m2_audit_details(category="", institution="", date_value="",
+                      status="", anemia_label="", count=None,
+                      outcome=""):
+    """Sanitised audit details: institution/date/labels/count only.
+    Classification labels are allowlisted; any other status text
+    (which could carry a health value) is dropped."""
+    parts = []
+    kind = "AW" if "Anganwadi" in str(category) else \
+        "School" if category else ""
+    if kind:
+        parts.append("category=" + kind)
+    if institution:
+        parts.append("institution=" + str(institution).strip()[:80])
+    if date_value:
+        parts.append("date=" + str(date_value).strip()[:10])
+    if str(status).strip() in _M2_CLASS_LABELS:
+        parts.append("status=" + str(status).strip())
+    if str(anemia_label).strip() in _M2_CLASS_LABELS:
+        parts.append("anemia=" + str(anemia_label).strip())
+    if count is not None:
+        try:
+            parts.append("count={}".format(int(count)))
+        except Exception:
+            pass
+    if outcome in ("appended", "updated", "deleted", "exported"):
+        parts.append("outcome=" + outcome)
+    return "; ".join(parts)[:300]
+
+
+def _m2_audit(event, category="", institution="", date_value="",
+              status="", anemia_label="", count=None, outcome=""):
+    """Queue + flush one Module 2 audit event. Never raises and
+    never blocks the save it describes."""
+    try:
+        _auth_audit(event, module="2. Child Screening",
+                    details=_m2_audit_details(
+                        category, institution, date_value, status,
+                        anemia_label, count, outcome))
+        _auth_flush_audit()
+    except Exception:
+        pass
+
+
+def _m2_row_verified(actual_row, expected_date, expected_institution,
+                     expected_name):
+    """Verify a Sheet row is still the row we mean to edit/delete
+    (date + institution + child) immediately before writing."""
+    row = list(actual_row or [])
+    if len(row) < 3:
+        return False
+    return (str(row[0]).strip() == str(expected_date).strip()
+            and " ".join(str(row[1]).strip().lower().split())
+            == " ".join(str(expected_institution).strip().lower().split())
+            and str(row[2]).strip() == str(expected_name).strip())
+
+
+
+
+# ==========================================
 # SHARED CLINICAL CLASSIFIER (SAM/MAM + Anemia)
 # Guideline default: India programme Anemia Mukt Bharat / NHM Hb bands
 # and WHO/NHM SAM-MAM definition 6-59 months. WHO 2024 changed Hb
@@ -4365,16 +4561,46 @@ elif menu == "2. Child Screening":
                 return "{} + {}".format(final, ane["display"])
         return final
 
-    def _cmtc_referral_guard(date_str, inst, name, dob, contact, h, w, m, status):
-        """Append CMTC referral, or update same date+child+institution."""
+    def _cmtc_referral_guard(date_str, inst, name, dob, contact, h, w, m, status, team_id="", category=""):
+        """Append CMTC referral, or update same date+child+institution.
+        Permission is checked here, before any referral write."""
+        if not team_id or not _m2_can(current_user, "referral", team_id):
+            raise PermissionError(
+                "CMTC referral is not allowed for your role/team.")
         ws = spreadsheet.worksheet("cmtc_referral")
         data = [date_str, inst, name, str(dob), contact, h, w, m, status, "Pending"]
         for i, r in enumerate(ws.get_all_values()):
             if len(r) > 2 and r[0] == date_str and str(r[1]).strip() == str(inst).strip() and str(r[2]).strip() == str(name).strip():
                 sheet_write_with_retry(lambda: ws.update(range_name="A{}".format(i + 1), values=[data]), "CMTC referral update")
+                _m2_audit("cmtc_referral", category, inst, date_str,
+                          status=status, outcome="updated")
                 return "updated"
-        ws.append_row(data)
+        sheet_write_with_retry(lambda: ws.append_row(data),
+                               "CMTC referral append")
+        _m2_audit("cmtc_referral", category, inst, date_str,
+                  status=status, outcome="appended")
         return "appended"
+
+    def _m2_guard(action, team_id, row_date=None):
+        """UI wrapper over _m2_can: proven team + permission, or
+        a clear error and no write. Enforced before every write."""
+        if team_id and _m2_can(current_user, action, team_id, row_date):
+            return True
+        if not team_id:
+            st.error("🚫 Team for this institution could not be "
+                     "proven. Select your team / inform Dr Nihar. "
+                     "Nothing was saved.")
+        elif action == "edit":
+            st.error("🚫 Editing is allowed only for your own team "
+                     "entries from the last 31 days. Nothing was saved.")
+        elif action == "delete":
+            st.error("🚫 Delete is Super Admin only. Nothing was deleted.")
+        elif action == "export":
+            st.error("🚫 Export is Admin / Medical Officer only.")
+        else:
+            st.error("🚫 This action is not allowed for your role/team. "
+                     "Nothing was saved.")
+        return False
 
     # 🚀 Fixed-Cycle Background Checker
     @st.cache_data(max_entries=20)
@@ -4449,6 +4675,16 @@ elif menu == "2. Child Screening":
                 st.error("No School Student data found.")
 
         if selected_inst != "-- Select --":
+            # Proven team for every write below (own team for staff;
+            # selected/unique master team for Admin). Unproven team
+            # blocks writes in _m2_guard, never silently writes.
+            _m2_team = _m2_context_team(
+                current_user, selected_team, category, selected_inst,
+                df_aw_master, df_all_students)
+            if not _m2_team:
+                st.warning("⚠️ Team for this institution is ambiguous "
+                           "or belongs to the other team. Viewing "
+                           "only; saving is blocked.")
             # Visit Briefing summary (shared Module 1 engine). Button-
             # gated and fully guarded: it can never break screening.
             try:
@@ -4539,7 +4775,8 @@ elif menu == "2. Child Screening":
                 
                 bulk_date = st.date_input("Date of Absence", key="bulk_abs_date")
                 if st.button("📤 Mark All Selected as Absent"):
-                    if absent_selection:
+                    if absent_selection and _m2_guard(
+                            "absent_bulk", _m2_team):
                         ws_bulk = spreadsheet.worksheet(target_sheet)
                         rows_to_push = []
                         for name in absent_selection:
@@ -4556,6 +4793,9 @@ elif menu == "2. Child Screening":
                             else:
                                 rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DOB','')), str(match.get('Gender','')), 0, 0, 0, "None", str(match.get('CONTACT NUMBER','')), "ABSENT", "Pending", bulk_class])
                         sheet_write_with_retry(lambda: ws_bulk.append_rows(rows_to_push), "bulk screening upload")
+                        _m2_audit("absent_bulk", category, selected_inst,
+                                  bulk_date, status="ABSENT",
+                                  count=len(rows_to_push))
                         st.toast("Bulk absences recorded!", icon="✅")
                         get_recent_screenings.clear() 
                         import time
@@ -4635,7 +4875,9 @@ elif menu == "2. Child Screening":
                         save_new = st.button("💾 Save New Child & Screening")
                         
                     if save_new:
-                        if not new_name or not h_str or not w_str:
+                        if not _m2_guard("register", _m2_team):
+                            pass
+                        elif not new_name or not h_str or not w_str:
                             st.error("⚠️ Name, Height, and Weight are mandatory fields!")
                         else:
                             screening_date = today_string
@@ -4658,12 +4900,14 @@ elif menu == "2. Child Screening":
                             else:
                                 new_row = [screening_date, selected_inst, new_name, str(new_dob), new_gender, height_val, weight_val, hb_val, final_disease, new_contact, "Online Entry", "Pending", new_class]
                                 
-                            ws.append_row(new_row)
-                            
+                            sheet_write_with_retry(lambda: ws.append_row(new_row), "new child screening append")
+                            _m2_audit("child_registered", category,
+                                      selected_inst, screening_date,
+                                      status=final_status,
+                                      anemia_label=_ane["label"],
+                                      count=1)
                             if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
-                                _cmtc_referral_guard(screening_date, selected_inst, new_name, new_dob, new_contact, height_val, weight_val, muac_val, final_status)
-                            _auth_audit("screening_saved", module="2. Child Screening", details="new_child {} | {}".format(_nut["reason"], _ane["reason"]))
-                            _auth_flush_audit()
+                                _cmtc_referral_guard(screening_date, selected_inst, new_name, new_dob, new_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
                             
                             st.toast(f"✅ Successfully registered and screened {new_name}!", icon="🎉")
                             get_recent_screenings.clear() 
@@ -4714,20 +4958,74 @@ elif menu == "2. Child Screening":
                         is_absent = st.checkbox(f"🚨 Mark {selected_child} as ABSENT today", key=f"emr_single_abs_{str(selected_child).replace(' ', '_')}")
                         
                         if is_absent:
-                            if st.button("🚩 Confirm Single Absence"):
+                            if st.button("🚩 Confirm Single Absence") and _m2_guard("absent", _m2_team):
                                 try:
                                     ws = spreadsheet.worksheet(target_sheet)
                                     if category == "👶 Anganwadi":
                                         row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, 0, "None", existing_contact, str(match.get('TechoID','')), "ABSENT", "Pending", existing_class]
                                     else:
                                         row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, "None", existing_contact, "ABSENT", "Pending", existing_class]
-                                    ws.append_row(row)
+                                    sheet_write_with_retry(lambda: ws.append_row(row), "single absence append")
+                                    _m2_audit("absent_marked", category,
+                                              selected_inst, today_string,
+                                              status="ABSENT", count=1)
                                     st.toast("Recorded absence!", icon="✅")
                                     get_recent_screenings.clear() 
                                     import time
                                     time.sleep(0.5) 
                                     st.rerun()
                                 except Exception as e: st.error(f"Error: {e}")
+
+                        # Delete: Super Admin only, explicit confirmation,
+                        # row re-verified immediately before deletion.
+                        if _m2_can(current_user, "delete", _m2_team):
+                            with st.expander("🗑️ Admin: delete screening / roster entry"):
+                                st.warning("Delete cannot be undone from the app. Nightly backup is the recovery path.")
+                                _del_date = st.date_input("Screening date to delete", key="m2_delete_date")
+                                _del_confirm = st.checkbox("I confirm deleting this screening entry", key="m2_delete_confirm")
+                                if st.button("🗑️ Delete screening entry", key="m2_delete_screening"):
+                                    if not _del_confirm:
+                                        st.error("Tick confirmation first. Nothing deleted.")
+                                    elif _m2_guard("delete", _m2_team):
+                                        _ws_del = spreadsheet.worksheet(target_sheet)
+                                        _vals = _ws_del.get_all_values()
+                                        _hits = [i + 1 for i, r in enumerate(_vals)
+                                                 if _m2_row_verified(r, _del_date, selected_inst, final_child_name)]
+                                        if len(_hits) != 1:
+                                            st.error("Found {} matching entries; delete stopped for safety.".format(len(_hits)))
+                                        else:
+                                            _fresh = _ws_del.get_all_values()
+                                            if not _m2_row_verified(_fresh[_hits[0] - 1], _del_date, selected_inst, final_child_name):
+                                                st.error("Record changed just now. Nothing deleted.")
+                                            else:
+                                                sheet_write_with_retry(lambda: _ws_del.delete_rows(_hits[0]), "screening delete")
+                                                _m2_audit("screening_deleted", category, selected_inst, _del_date, count=1, outcome="deleted")
+                                                st.success("Screening entry deleted.")
+                                                get_recent_screenings.clear()
+                                                st.rerun()
+                                _roster_confirm = st.checkbox("I confirm removing this child from the roster", key="m2_roster_delete_confirm")
+                                if st.button("🗑️ Delete roster entry", key="m2_delete_roster"):
+                                    if not _roster_confirm:
+                                        st.error("Tick confirmation first. Nothing deleted.")
+                                    elif _m2_guard("delete", _m2_team):
+                                        _master_tab = "aw new data" if category == "👶 Anganwadi" else "1240315 ALL STUDENTS NAMES"
+                                        _ws_ros = spreadsheet.worksheet(_master_tab)
+                                        _vals = _ws_ros.get_all_values()
+                                        _header = [str(c).strip() for c in _vals[0]] if _vals else []
+                                        _name_i = _header.index(name_col) if name_col in _header else -1
+                                        _inst_name = "AWC Name" if category == "👶 Anganwadi" else "School"
+                                        _inst_i = _header.index(_inst_name) if _inst_name in _header else -1
+                                        _hits = [i + 1 for i, r in enumerate(_vals[1:], start=1)
+                                                 if _name_i >= 0 and _inst_i >= 0 and len(r) > max(_name_i, _inst_i)
+                                                 and str(r[_name_i]).strip() == final_child_name.strip()
+                                                 and str(r[_inst_i]).strip() == selected_inst.strip()]
+                                        if len(_hits) != 1:
+                                            st.error("Found {} matching roster entries; delete stopped for safety.".format(len(_hits)))
+                                        else:
+                                            sheet_write_with_retry(lambda: _ws_ros.delete_rows(_hits[0]), "roster delete")
+                                            _m2_audit("roster_deleted", category, selected_inst, today_string, count=1, outcome="deleted")
+                                            st.success("Roster entry deleted. Press Sync.")
+                                            st.rerun()
 
                         if not is_absent:
                             st.divider()
@@ -4767,7 +5065,7 @@ elif menu == "2. Child Screening":
                                 existing_row = []
                                 
                                 for idx, r in enumerate(all_recs):
-                                    if len(r) > 2 and r[0] == str(screening_date) and str(r[2]).strip() == final_child_name.strip():
+                                    if _m2_row_verified(r, screening_date, selected_inst, final_child_name):
                                         row_to_update = idx + 1
                                         existing_row = r + [""] * 15  
                                         break
@@ -4813,13 +5111,22 @@ elif menu == "2. Child Screening":
                                         
                                         new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_hb, merged_disease, merged_contact, "Online Entry", "Pending", merged_class]
                                         
+                                    if not _m2_guard("edit", _m2_team, screening_date):
+                                        st.stop()
+                                    _fresh = ws.get_all_values()
+                                    _fresh_row = _fresh[row_to_update - 1] if 0 < row_to_update <= len(_fresh) else []
+                                    if not _m2_row_verified(_fresh_row, screening_date, selected_inst, final_child_name):
+                                        st.error("⚠️ This record changed in the Sheet just now. Press Sync and check before editing. Nothing was saved.")
+                                        st.stop()
                                     sheet_write_with_retry(lambda: ws.update(range_name=f"A{row_to_update}", values=[new_row]), "screening record update")
+                                    _m2_audit("screening_edited", category,
+                                              selected_inst, screening_date,
+                                              status=merged_status if category == "👶 Anganwadi" else _nut["status"],
+                                              anemia_label=_ane["label"],
+                                              count=1)
                                     st.toast(f"✅ Safely merged records for {final_child_name}!", icon="🤝")
-                                    
                                     if category == "👶 Anganwadi" and merged_status in ["SAM", "MAM"]:
-                                        _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, merged_contact, merged_h, merged_w, merged_m, merged_status)
-                                    _auth_audit("screening_saved", module="2. Child Screening", details="merged {} | {}".format(_nut["reason"], _ane["reason"]))
-                                    _auth_flush_audit()
+                                        _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, merged_contact, merged_h, merged_w, merged_m, merged_status, _m2_team, category)
                                         
                                 else:
                                     height_val = safe_float(h_str)
@@ -4838,13 +5145,17 @@ elif menu == "2. Child Screening":
                                     else:
                                         new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), height_val, weight_val, hb_val, final_disease, updated_contact, "Online Entry", "Pending", updated_class]
 
-                                    ws.append_row(new_row) 
+                                    if not _m2_guard("save", _m2_team):
+                                        st.stop()
+                                    sheet_write_with_retry(lambda: ws.append_row(new_row), "screening append")
+                                    _m2_audit("screening_saved", category,
+                                              selected_inst, screening_date,
+                                              status=final_status,
+                                              anemia_label=_ane["label"],
+                                              count=1)
                                     st.toast(f"✅ New screening saved for {final_child_name}!", icon="🎉")
-                                    
                                     if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
-                                        _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, updated_contact, height_val, weight_val, muac_val, final_status)
-                                    _auth_audit("screening_saved", module="2. Child Screening", details="screening {} | {}".format(_nut["reason"], _ane["reason"]))
-                                    _auth_flush_audit()
+                                        _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, updated_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
                             
                                 get_recent_screenings.clear() 
                                 import time
@@ -5026,6 +5337,20 @@ elif menu == "2. Child Screening":
                 display_df = display_df[mask]
                 
             st.dataframe(display_df, use_container_width=True, hide_index=True)
+            _export_team = _m2_team_id(selected_team)
+            if _m2_can(current_user, "export", _export_team):
+                st.download_button(
+                    "⬇️ Export coverage CSV",
+                    data=display_df.to_csv(index=False).encode("utf-8"),
+                    file_name="coverage_{}_{}.csv".format(
+                        _export_team, view_category),
+                    mime="text/csv", key="m2_coverage_export",
+                    on_click=lambda: _m2_audit(
+                        "coverage_exported", view_category, "",
+                        datetime.date.today(), count=len(display_df),
+                        outcome="exported"))
+            else:
+                st.caption("Export: Admin / Medical Officer only.")
         else:
             st.warning(f"No {view_category} found assigned to {selected_team}. Make sure the master database contains the exact team name.")
    
