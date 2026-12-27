@@ -1320,6 +1320,1605 @@ def render_user_activity():
     st.dataframe(df.tail(100).iloc[::-1], use_container_width=True)
 
 
+
+# ==========================================
+# MODULE 1 TOUR PLAN ENGINE (smart entry, Visit Briefing, diary PDF)
+# Existing tour_plans columns are kept exactly (name, Date, Village,
+# School, Anganwadi, tour_activity): no Sheet structure change.
+# Staff identity comes from the login; legacy free-text rows are
+# normalised for display/analysis only, never rewritten in the Sheet.
+# No TTL anywhere; tour rows refresh via manual Sync / after a save.
+# ==========================================
+
+TOUR_TAB = "tour_plans"
+TOUR_FIELDS = ["name", "Date", "Village", "School", "Anganwadi",
+               "tour_activity"]
+TOUR_ACTIVITIES = [
+    "School Screening", "AW Screening", "HBNC", "Meeting", "Training",
+    "Office Work", "Leave", "Holiday", "CMTC Visit", "Other",
+]
+# username -> tour identity. "legacy_name" is the exact name already
+# used in tour_plans rows, so old entries stay attached to the person.
+TOUR_STAFF = {
+    "nihar": {"legacy_name": "Dr. Nihar", "full_name": "Dr. Nihar",
+              "designation": "R.B.S.K. Medical Officer", "team": "ALL",
+              "preset": "Super Admin"},
+    "sushmita315": {"legacy_name": "Dr. Sushmita",
+                    "full_name": "Dr. Sushmita",
+                    "designation": "R.B.S.K. Medical Officer",
+                    "team": "1240315", "preset": "MO"},
+    "shobha315": {"legacy_name": "Shobhaben", "full_name": "Shobha",
+                  "designation": "ANM", "team": "1240315",
+                  "preset": "ANM"},
+    "shruti309": {"legacy_name": "Dr.Shruti", "full_name": "Dr. Shruti",
+                  "designation": "R.B.S.K. Medical Officer",
+                  "team": "1240309", "preset": "MO"},
+    "rinkal309": {"legacy_name": "Rinkalben", "full_name": "Rinkal",
+                  "designation": "Pharmacist", "team": "1240309",
+                  "preset": "Pharmacist"},
+    "vaishali309": {"legacy_name": "Vaishaliben",
+                    "full_name": "Vaishali", "designation": "ANM",
+                    "team": "1240309", "preset": "ANM"},
+    "priyanka": {"legacy_name": "Priyanka", "full_name": "Priyanka",
+                 "designation": "CMTC Staff", "team": "CMTC",
+                 "preset": "CMTC"},
+    "drbhesaniya": {"legacy_name": "Dr. Bhesaniya",
+                    "full_name": "Dr. Bhesaniya",
+                    "designation": "Taluka Health Officer",
+                    "team": "ALL", "preset": "THO"},
+}
+# Normalised legacy name variants -> username (old rows, spelling drift).
+_TOUR_NAME_ALIASES = {
+    "dr nihar": "nihar", "nihar": "nihar",
+    "dr sushmita": "sushmita315", "sushmita": "sushmita315",
+    "shobhaben": "shobha315", "shobha": "shobha315",
+    "dr shruti": "shruti309", "shruti": "shruti309",
+    "rinkalben": "rinkal309", "rinkal": "rinkal309",
+    "vaishaliben": "vaishali309", "vaishali": "vaishali309",
+    "priyanka": "priyanka",
+    "dr bhesaniya": "drbhesaniya", "bhesaniya": "drbhesaniya",
+}
+# Diary PDF: only these two usernames. Nihar may generate for any
+# staff (on request); Dr Sushmita only her own diary.
+TOUR_DIARY_USERNAMES = {"nihar", "sushmita315"}
+TOUR_EDIT_RECENT_DAYS = 31
+
+
+def _tour_username_for_name(name):
+    return _TOUR_NAME_ALIASES.get(_sr_norm_text(name), "")
+
+
+def _tour_staff_info(username):
+    return TOUR_STAFF.get(str(username or "").strip().lower(), {})
+
+
+def _tour_team_of_username(username):
+    return _tour_staff_info(username).get("team", "")
+
+
+def _tour_can_generate_diary(user, target_username=None):
+    """Diary PDF allowlist: nihar (any staff), sushmita315 (own only)."""
+    username = str((user or {}).get("username", "")).strip().lower()
+    if username not in TOUR_DIARY_USERNAMES:
+        return False
+    if username == "nihar":
+        return True
+    return target_username in (None, "", "sushmita315")
+
+
+def _tour_visible_teams(user, selected_team=""):
+    """Teams whose tour rows this user may see. None means both teams."""
+    locked = _auth_locked_team(user)
+    if locked:
+        return {locked.replace("TEAM-", "")}
+    if selected_team in ("TEAM-1240315", "TEAM-1240309"):
+        return {selected_team.replace("TEAM-", "")}
+    return None
+
+
+def _tour_row_visible(user, row_username, selected_team=""):
+    teams = _tour_visible_teams(user, selected_team)
+    if teams is None:
+        return True
+    return _tour_team_of_username(row_username) in teams
+
+
+def _tour_parse_date(value):
+    """Parse one tour date (DD-MM-YYYY legacy / ISO) -> date or None."""
+    parsed = _sr_parse_dates(pd.Series([str(value or "").strip()])).iloc[0]
+    return parsed.date() if pd.notna(parsed) else None
+
+
+def _tour_can_edit(user, row_username, row_date, today=None):
+    """Super Admin edits any entry; staff edit only their own recent
+    entries (last 31 days or future-dated). THO/Viewer never edit."""
+    preset = str((user or {}).get("preset", ""))
+    if preset in ("THO", "Viewer", "CMTC"):
+        return False
+    if preset == "Super Admin":
+        return True
+    username = str((user or {}).get("username", "")).strip().lower()
+    if not username or username != row_username:
+        return False
+    if row_date is None:
+        return False
+    today = today or datetime.date.today()
+    return row_date >= today - datetime.timedelta(
+        days=TOUR_EDIT_RECENT_DAYS)
+
+
+def _tour_can_delete(user):
+    return str((user or {}).get("preset", "")) == "Super Admin"
+
+
+def _tour_classify_activity(raw):
+    """Legacy free-text activity -> one canonical category.
+
+    Canonical dropdown values classify to themselves. Blank legacy
+    activity is 'Unrecorded' (578 of 733 live rows), never guessed.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "Unrecorded"
+    head = text.split(":")[0].strip()
+    for activity in TOUR_ACTIVITIES:
+        if head.lower() == activity.lower():
+            return activity
+    key = _sr_norm_text(text)
+    if any(k in key for k in ("casual leave", "sick leave",
+                              "maternity", "contract break",
+                              "special leave")) or key in (
+            "leave", "cl", "on leave"):
+        return "Leave"
+    if "holiday" in key or key in ("public holiday", "sunday"):
+        return "Holiday"
+    if "cmtc" in key:
+        return "CMTC Visit"
+    if "hbnc" in key or "newborn" in key:
+        return "HBNC"
+    if any(k in key for k in ("training", "workshop")):
+        return "Training"
+    if any(k in key for k in ("meeting", "meetnig", "review",
+                              "sangam")):
+        return "Meeting"
+    if any(k in key for k in ("school screening", "school checkup",
+                              "school visit", "school")):
+        return "School Screening"
+    if any(k in key for k in ("aw screening", "anganwadi", "awc",
+                              "aw visit", "poshan")):
+        return "AW Screening"
+    if any(k in key for k in ("office", "opd", "data entry",
+                              "report work", "vehicle repairing",
+                              "vehicle repair")):
+        return "Office Work"
+    if "screening" in key or "checkup" in key:
+        return "Other"
+    return "Other"
+
+
+_TOUR_FIELD_CATEGORIES = {"School Screening", "AW Screening", "HBNC",
+                          "CMTC Visit"}
+# One category per calendar day for diary/summary counts. Leave and
+# Holiday win over a same-day field entry (the person was not on
+# tour); a field visit wins over office/training paperwork.
+_TOUR_DAY_PRIORITY = ["Leave", "Holiday", "School Screening",
+                      "AW Screening", "HBNC", "CMTC Visit", "Training",
+                      "Meeting", "Office Work", "Other", "Unrecorded"]
+
+
+def _tour_day_counts(categories_by_date):
+    """{date: [categories]} -> diary day counts (distinct dates)."""
+    counts = {"tour_days": 0, "office_days": 0, "leave_days": 0,
+              "holiday_days": 0, "training_meeting_days": 0,
+              "other_days": 0, "recorded_days": 0}
+    for _day, categories in (categories_by_date or {}).items():
+        if not categories:
+            continue
+        counts["recorded_days"] += 1
+        winner = next((c for c in _TOUR_DAY_PRIORITY
+                       if c in categories), "Other")
+        if winner in _TOUR_FIELD_CATEGORIES:
+            counts["tour_days"] += 1
+        elif winner == "Office Work":
+            counts["office_days"] += 1
+        elif winner == "Leave":
+            counts["leave_days"] += 1
+        elif winner == "Holiday":
+            counts["holiday_days"] += 1
+        elif winner in ("Training", "Meeting"):
+            counts["training_meeting_days"] += 1
+        else:
+            counts["other_days"] += 1
+    return counts
+
+
+def _tour_find_duplicates(rows, candidate):
+    """Existing rows that look like the candidate entry.
+
+    rows/candidate are dicts with name, Date, Village, School,
+    Anganwadi, tour_activity. Duplicate = same staff + same date +
+    same village + (same activity category or same institution).
+    """
+    cand_user = _tour_username_for_name(candidate.get("name", ""))
+    cand_date = _tour_parse_date(candidate.get("Date", ""))
+    cand_village = _sr_norm_text(candidate.get("Village", ""))
+    cand_school = _sr_norm_text(candidate.get("School", ""))
+    cand_awc = _sr_norm_text(candidate.get("Anganwadi", ""))
+    cand_category = _tour_classify_activity(
+        candidate.get("tour_activity", ""))
+    matches = []
+    for row in rows or []:
+        if _tour_username_for_name(row.get("name", "")) != cand_user:
+            continue
+        if _tour_parse_date(row.get("Date", "")) != cand_date:
+            continue
+        if _sr_norm_text(row.get("Village", "")) != cand_village:
+            continue
+        same_institution = (
+            (cand_school and _sr_norm_text(
+                row.get("School", "")) == cand_school)
+            or (cand_awc and _sr_norm_text(
+                row.get("Anganwadi", "")) == cand_awc))
+        same_category = _tour_classify_activity(
+            row.get("tour_activity", "")) == cand_category
+        if same_institution or same_category:
+            matches.append(row)
+    return matches
+
+
+def _tour_rows_frame(header, values):
+    """Sheet values -> DataFrame with parsed date, username, team,
+    category and the real Sheet row number (header is row 1)."""
+    records = []
+    for offset, values_row in enumerate(values or []):
+        padded = (list(values_row) + [""] * len(TOUR_FIELDS))[
+            :len(TOUR_FIELDS)]
+        record = {field: str(padded[i] or "").strip()
+                  for i, field in enumerate(TOUR_FIELDS)}
+        record["_sheet_row"] = offset + 2
+        record["_username"] = _tour_username_for_name(record["name"])
+        record["_team"] = _tour_team_of_username(record["_username"])
+        record["_date"] = _tour_parse_date(record["Date"])
+        record["_category"] = _tour_classify_activity(
+            record["tour_activity"])
+        records.append(record)
+    return pd.DataFrame(records)
+
+
+def _brief_col(df, candidates):
+    """First column whose normalised name matches a candidate."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    wanted = {_sr_norm_text(c) for c in candidates}
+    for col in df.columns:
+        if _sr_norm_text(col) in wanted:
+            return col
+    return None
+
+
+def _brief_norm_series(df, col):
+    if col is None:
+        return pd.Series([""] * len(df), index=df.index)
+    return df[col].astype(str).map(_sr_norm_text)
+
+
+def _brief_fy_start(today=None):
+    today = today or datetime.date.today()
+    year = today.year if today.month >= 4 else today.year - 1
+    return datetime.date(year, 4, 1)
+
+
+def _briefing_aggregate(frames, village="", school="", awc="",
+                        team_filter=None, today=None, cap=20):
+    """Visit Briefing bird-view aggregation. Pure: frames in, dict out.
+
+    Matching is normalised exact village/institution. Daily logs carry
+    institution but no village, so a village-only selection first maps
+    the village to its institutions from the master rosters.
+    Unique child = name + DOB + institution (State Review key).
+    No contact numbers are ever included.
+    """
+    today = today or datetime.date.today()
+    fy_start = _brief_fy_start(today)
+    frames = frames or {}
+    aw_master = frames.get("aw_master")
+    students = frames.get("students")
+    daily_aw = frames.get("daily_aw")
+    daily_sch = frames.get("daily_sch")
+    referral = frames.get("cmtc_referral")
+    hbnc = frames.get("hbnc")
+    four_d = frames.get("four_d")
+    tour = frames.get("tour")
+    village_key = _sr_norm_text(village)
+    school_key = _sr_norm_text(school)
+    awc_key = _sr_norm_text(awc)
+
+    def _team_filtered(df):
+        if df is None or getattr(df, "empty", True) or not team_filter:
+            return df
+        team_col = _brief_col(df, ["TEAM"])
+        if team_col is None:
+            return df
+        teams = df[team_col].astype(str).map(
+            lambda v: _sr_normalize_team(v).replace("TEAM-", ""))
+        return df[teams.isin(team_filter)]
+
+    aw_master = _team_filtered(aw_master)
+    students = _team_filtered(students)
+    four_d = _team_filtered(four_d)
+
+    # --- Roster (target) ---
+    def _roster(df, village_cands, inst_cands, name_cands, dob_cands,
+                inst_key):
+        if df is None or getattr(df, "empty", True):
+            return pd.DataFrame(), set(), set()
+        village_col = _brief_col(df, village_cands)
+        inst_col = _brief_col(df, inst_cands)
+        name_col = _brief_col(df, name_cands)
+        dob_col = _brief_col(df, dob_cands)
+        mask = pd.Series([True] * len(df), index=df.index)
+        if inst_key and inst_col is not None:
+            mask &= _brief_norm_series(df, inst_col) == inst_key
+        elif village_key and village_col is not None:
+            mask &= _brief_norm_series(df, village_col) == village_key
+        elif village_key or inst_key:
+            mask &= False
+        matched = df[mask]
+        institutions = set()
+        if inst_col is not None and not matched.empty:
+            institutions = {v for v in _brief_norm_series(
+                matched, inst_col) if v}
+        keys = set()
+        if name_col is not None and not matched.empty:
+            for _, row in matched.iterrows():
+                keys.add(_sr_child_key(
+                    row.get(name_col, ""),
+                    row.get(dob_col, "") if dob_col else "",
+                    row.get(inst_col, "") if inst_col else ""))
+        return matched, institutions, keys
+
+    aw_roster, aw_institutions, aw_keys = _roster(
+        aw_master, ["VILLAGE"], ["AWC Name"], ["Beneficiary Name"],
+        ["DoB", "DOB"], awc_key)
+    sch_roster, sch_institutions, sch_keys = _roster(
+        students, ["Village"], ["School"], ["StudentName"],
+        ["DOB", "DoB"], school_key)
+    if school_key:
+        aw_roster, aw_institutions, aw_keys = (
+            pd.DataFrame(), set(), set())
+    if awc_key:
+        sch_roster, sch_institutions, sch_keys = (
+            pd.DataFrame(), set(), set())
+    target_aw = len(aw_keys) if aw_keys else len(aw_roster)
+    target_sch = len(sch_keys) if sch_keys else len(sch_roster)
+    roster_keys = aw_keys | sch_keys
+
+    # --- Daily screening logs ---
+    def _log_rows(df, inst_cands, name_cands, allowed_institutions,
+                  inst_key):
+        if df is None or getattr(df, "empty", True):
+            return []
+        inst_col = _brief_col(df, inst_cands)
+        name_col = _brief_col(df, name_cands)
+        dob_col = _brief_col(df, ["DOB", "DoB"])
+        date_col = _brief_col(df, ["Screening Date", "Date"])
+        disease_col = _brief_col(df, ["Diseases", "Disease"])
+        status_col = _brief_col(df, ["Status"])
+        if inst_col is None or name_col is None:
+            return []
+        inst_norm = _brief_norm_series(df, inst_col)
+        if inst_key:
+            mask = inst_norm == inst_key
+        elif allowed_institutions:
+            mask = inst_norm.isin(allowed_institutions)
+        elif village_key:
+            # No roster institution mapped this village; logs have no
+            # village column, so nothing can be matched safely.
+            return []
+        else:
+            mask = pd.Series([True] * len(df), index=df.index)
+        rows = []
+        for _, row in df[mask].iterrows():
+            parsed = _tour_parse_date(
+                row.get(date_col, "") if date_col else "")
+            rows.append({
+                "name": str(row.get(name_col, "")).strip(),
+                "dob": str(row.get(dob_col, "")).strip() if dob_col
+                       else "",
+                "institution": str(row.get(inst_col, "")).strip(),
+                "date": parsed,
+                "diseases": str(row.get(disease_col, "")).strip()
+                            if disease_col else "",
+                "status": str(row.get(status_col, "")).strip()
+                          if status_col else "",
+                "key": _sr_child_key(
+                    row.get(name_col, ""),
+                    row.get(dob_col, "") if dob_col else "",
+                    row.get(inst_col, "")),
+            })
+        return rows
+
+    log_rows = []
+    if not school_key:
+        log_rows += _log_rows(
+            daily_aw, ["Institute", "Institution", "Anganwadi"],
+            ["Child Name"], aw_institutions, awc_key)
+    if not awc_key:
+        log_rows += _log_rows(
+            daily_sch, ["Institution", "Institute", "School"],
+            ["Student Name", "Child Name"], sch_institutions,
+            school_key)
+
+    fy_rows = [r for r in log_rows
+               if r["date"] and fy_start <= r["date"] <= today]
+    screened_keys = {r["key"] for r in fy_rows}
+    screened = len(screened_keys)
+    target = target_aw + target_sch
+    pending = max(target - screened, 0)
+    excess = max(screened - target, 0) if target else 0
+    last_screening = max((r["date"] for r in log_rows if r["date"]),
+                         default=None)
+
+    # Latest record per child drives current condition lists.
+    latest = {}
+    for row in sorted(log_rows,
+                      key=lambda r: r["date"] or datetime.date.min):
+        latest[row["key"]] = row
+    condition_children = {}
+    major = []
+    anemia = []
+    sam_mam = []
+    for row in latest.values():
+        conditions = _sr_split_diseases(row["diseases"])
+        status = row["status"].strip().upper()
+        if status in ("SAM", "MAM") and not any(
+                status in c for c in conditions):
+            conditions.append(
+                "[Deficiency] Severe Acute Malnutrition (SAM)"
+                if status == "SAM" else
+                "[Deficiency] Moderate Acute Malnutrition (MAM)")
+        for condition in conditions:
+            condition_children.setdefault(condition, set()).add(
+                row["key"])
+            entry = {"name": row["name"], "condition": condition,
+                     "institution": row["institution"],
+                     "date": row["date"]}
+            if _sr_is_major_defect(condition):
+                major.append(entry)
+            if "Moderate Anemia" in condition or (
+                    "Severe Anemia" in condition):
+                anemia.append(entry)
+            if "Acute Malnutrition" in condition:
+                sam_mam.append(entry)
+    top_conditions = sorted(
+        ((cond, len(keys)) for cond, keys in condition_children.items()
+         if not cond.startswith("[Other] Unmapped:")),
+        key=lambda item: (-item[1], item[0]))[:10]
+
+    # --- CMTC referral register (SAM/MAM pending follow-up) ---
+    referral_pending = []
+    if referral is not None and not getattr(referral, "empty", True):
+        inst_col = _brief_col(referral, ["Anganwadi", "Institute"])
+        name_col = _brief_col(referral, ["Child Name"])
+        status_col = _brief_col(referral, ["Status"])
+        current_col = _brief_col(referral, ["Current Status"])
+        date_col = _brief_col(referral, ["Date"])
+        if inst_col is not None and name_col is not None:
+            inst_norm = _brief_norm_series(referral, inst_col)
+            if awc_key:
+                mask = inst_norm == awc_key
+            elif aw_institutions:
+                mask = inst_norm.isin(aw_institutions)
+            elif village_key:
+                mask = pd.Series([False] * len(referral),
+                                 index=referral.index)
+            else:
+                mask = pd.Series([True] * len(referral),
+                                 index=referral.index)
+            for _, row in referral[mask].iterrows():
+                status = str(row.get(status_col, "")).strip().upper() \
+                    if status_col else ""
+                current = str(row.get(current_col, "")).strip() \
+                    if current_col else ""
+                if status not in ("SAM", "MAM"):
+                    continue
+                if _sr_norm_text(current) in (
+                        "recovered", "discharged", "admitted",
+                        "normal", "reclassified normal"):
+                    continue
+                referral_pending.append({
+                    "name": str(row.get(name_col, "")).strip(),
+                    "status": status,
+                    "institution": str(row.get(inst_col, "")).strip(),
+                    "current_status": current or "Pending",
+                    "date": _tour_parse_date(
+                        row.get(date_col, "") if date_col else ""),
+                })
+
+    # --- HBNC previous visits (village based) ---
+    hbnc_recent = []
+    hbnc_followup = []
+    if hbnc is not None and not getattr(hbnc, "empty", True):
+        village_col = _brief_col(hbnc, ["Village Name", "Village"])
+        name_col = _brief_col(hbnc, ["Child Name"])
+        visit_col = _brief_col(hbnc, ["Visit Date", "Date"])
+        dob_col = _brief_col(hbnc, ["DOB", "DoB"])
+        disease_col = _brief_col(hbnc, ["Disease/Defect", "Disease"])
+        if village_col is not None and name_col is not None:
+            if village_key:
+                mask = _brief_norm_series(
+                    hbnc, village_col) == village_key
+            else:
+                mask = pd.Series([True] * len(hbnc), index=hbnc.index)
+            for _, row in hbnc[mask].iterrows():
+                visit = _tour_parse_date(
+                    row.get(visit_col, "") if visit_col else "")
+                dob = _tour_parse_date(
+                    row.get(dob_col, "") if dob_col else "")
+                entry = {
+                    "name": str(row.get(name_col, "")).strip(),
+                    "visit_date": visit, "dob": dob,
+                    "disease": str(row.get(disease_col, "")).strip()
+                               if disease_col else "",
+                }
+                hbnc_recent.append(entry)
+                if dob and 0 <= (today - dob).days <= 42:
+                    hbnc_followup.append(entry)
+            hbnc_recent.sort(
+                key=lambda e: e["visit_date"] or datetime.date.min,
+                reverse=True)
+
+    # --- 4D registry major defects for this place ---
+    registry_major = []
+    if four_d is not None and not getattr(four_d, "empty", True):
+        village_col = _brief_col(four_d, ["VILLAGE", "Village"])
+        inst_col = _brief_col(four_d, ["AW/SCHOOL NAME", "School",
+                                       "Anganwadi"])
+        name_col = _brief_col(four_d, ["NAME", "Child Name"])
+        cond_col = _brief_col(four_d, ["4D", "Disease"])
+        if name_col is not None and cond_col is not None:
+            mask = pd.Series([True] * len(four_d), index=four_d.index)
+            inst_key = school_key or awc_key
+            if inst_key and inst_col is not None:
+                mask &= _brief_norm_series(four_d, inst_col) == inst_key
+            elif village_key and village_col is not None:
+                mask &= _brief_norm_series(
+                    four_d, village_col) == village_key
+            elif village_key or inst_key:
+                mask &= False
+            seen = set()
+            for _, row in four_d[mask].iterrows():
+                for condition in _sr_split_diseases(
+                        row.get(cond_col, "")):
+                    if not _sr_is_major_defect(condition):
+                        continue
+                    key = (_sr_norm_text(row.get(name_col, "")),
+                           condition)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    registry_major.append({
+                        "name": str(row.get(name_col, "")).strip(),
+                        "condition": condition,
+                        "institution": str(
+                            row.get(inst_col, "")).strip()
+                            if inst_col else "",
+                        "date": None,
+                    })
+
+    # --- Previous tour visits to this place ---
+    last_tour = None
+    tour_visits = 0
+    if tour is not None and not getattr(tour, "empty", True):
+        for _, row in tour.iterrows():
+            if village_key and _sr_norm_text(
+                    row.get("Village", "")) != village_key:
+                continue
+            if school_key and _sr_norm_text(
+                    row.get("School", "")) != school_key:
+                continue
+            if awc_key and _sr_norm_text(
+                    row.get("Anganwadi", "")) != awc_key:
+                continue
+            tour_visits += 1
+            day = row.get("_date")
+            if day and (last_tour is None or day > last_tour):
+                last_tour = day
+
+    unscreened_keys = roster_keys - screened_keys
+    unscreened_names = []
+    for frame, name_cands, dob_cands, inst_cands in (
+            (aw_roster, ["Beneficiary Name"], ["DoB", "DOB"],
+             ["AWC Name"]),
+            (sch_roster, ["StudentName"], ["DOB", "DoB"], ["School"])):
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        name_col = _brief_col(frame, name_cands)
+        dob_col = _brief_col(frame, dob_cands)
+        inst_col = _brief_col(frame, inst_cands)
+        if name_col is None:
+            continue
+        for _, row in frame.iterrows():
+            key = _sr_child_key(
+                row.get(name_col, ""),
+                row.get(dob_col, "") if dob_col else "",
+                row.get(inst_col, "") if inst_col else "")
+            if key in unscreened_keys:
+                unscreened_names.append(
+                    str(row.get(name_col, "")).strip())
+
+    def _capped(entries):
+        return entries[:cap], len(entries)
+
+    major_all = major + [e for e in registry_major
+                         if _sr_norm_text(e["name"]) not in {
+                             _sr_norm_text(m["name"]) for m in major}]
+    return {
+        "village": village, "school": school, "awc": awc,
+        "fy_start": fy_start,
+        "target": target, "target_aw": target_aw,
+        "target_school": target_sch,
+        "screened_fy": screened, "pending": pending,
+        "excess": excess,
+        "coverage_pct": round(min(screened, target) / target * 100, 1)
+                        if target else 0.0,
+        "last_screening_date": last_screening,
+        "last_tour_date": last_tour, "tour_visits": tour_visits,
+        "top_conditions": top_conditions,
+        "major_defects": _capped(major_all),
+        "anemia_mod_severe": _capped(anemia),
+        "sam_mam": _capped(sam_mam),
+        "referral_pending": _capped(referral_pending),
+        "hbnc_recent": _capped(hbnc_recent),
+        "hbnc_followup": _capped(hbnc_followup),
+        "unscreened_count": len(unscreened_keys),
+        "unscreened_names": unscreened_names[:cap],
+        "log_entries": len(log_rows),
+    }
+
+
+def _tour_monthly_summary(tour_frame, year, month):
+    """Per-staff monthly counts from a _tour_rows_frame DataFrame."""
+    summary = {}
+    if tour_frame is None or getattr(tour_frame, "empty", True):
+        return summary
+    for _, row in tour_frame.iterrows():
+        day = row.get("_date")
+        if not day or day.year != year or day.month != month:
+            continue
+        username = row.get("_username") or _tour_username_for_name(
+            row.get("name", ""))
+        key = username or _sr_norm_text(row.get("name", "")) or "unknown"
+        entry = summary.setdefault(key, {
+            "username": username,
+            "name": _tour_staff_info(username).get(
+                "full_name", str(row.get("name", "")).strip()),
+            "team": _tour_team_of_username(username),
+            "entries": 0, "villages": set(), "institutions": set(),
+            "categories_by_date": {},
+        })
+        entry["entries"] += 1
+        if str(row.get("Village", "")).strip():
+            entry["villages"].add(_sr_norm_text(row.get("Village", "")))
+        for field in ("School", "Anganwadi"):
+            if str(row.get(field, "")).strip():
+                entry["institutions"].add(
+                    _sr_norm_text(row.get(field, "")))
+        entry["categories_by_date"].setdefault(day, []).append(
+            row.get("_category") or _tour_classify_activity(
+                row.get("tour_activity", "")))
+    for entry in summary.values():
+        entry.update(_tour_day_counts(entry.pop("categories_by_date")))
+        entry["villages"] = len(entry["villages"])
+        entry["institutions"] = len(entry["institutions"])
+    return summary
+
+
+def _tour_diary_rows(tour_frame, target_username, start_date, end_date):
+    """Sorted diary rows for one staff member in a date range."""
+    rows = []
+    if tour_frame is None or getattr(tour_frame, "empty", True):
+        return rows
+    for _, row in tour_frame.iterrows():
+        username = row.get("_username") or _tour_username_for_name(
+            row.get("name", ""))
+        if username != target_username:
+            continue
+        day = row.get("_date")
+        if not day or not (start_date <= day <= end_date):
+            continue
+        rows.append({
+            "date": day,
+            "village": str(row.get("Village", "")).strip(),
+            "school": str(row.get("School", "")).strip(),
+            "awc": str(row.get("Anganwadi", "")).strip(),
+            "activity_raw": str(row.get("tour_activity", "")).strip(),
+            "category": row.get("_category") or
+                        _tour_classify_activity(
+                            row.get("tour_activity", "")),
+        })
+    rows.sort(key=lambda r: r["date"])
+    return rows
+
+
+def _tour_build_diary_pdf(rows, staff_username, month_title,
+                          start_date, end_date, font_path=None,
+                          seal_path=None, sign_path=None):
+    """Official Gujarati tour diary PDF bytes. Pure: rows in, bytes out.
+
+    Vehicle/km have no source column in tour_plans, so they are shown
+    as an em dash for the officer to fill by hand; nothing is
+    fabricated (old PDF printed RBSK VEHICLE / 0 for every row,
+    including leave days).
+    """
+    from fpdf import FPDF
+    info = _tour_staff_info(staff_username)
+    full_name = info.get("full_name", staff_username)
+    designation = info.get("designation", "R.B.S.K. Staff")
+    team = info.get("team", "")
+    team_label = ("Team " + team) if team in ("1240315", "1240309") \
+        else "Visavadar Block"
+
+    pdf = FPDF(unit="pt", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=36)
+    # Gujarati conjuncts/matras (e.g. પ્રમાણપત્ર, ક્રમ, પ્રવાસ) need
+    # HarfBuzz shaping, otherwise glyphs render broken/reordered.
+    # uharfbuzz is already in requirements.txt; if it is ever missing
+    # the diary must still generate (unshaped) instead of crashing.
+    try:
+        pdf.set_text_shaping(True)
+    except Exception:
+        pass
+    pdf.add_page()
+    font = "Helvetica"
+    if font_path and os.path.exists(font_path):
+        pdf.add_font("Gujarati", "", font_path)
+        font = "Gujarati"
+
+    def _text(size, value, align="L", height=15, bold=False):
+        pdf.set_font(font, "B" if bold and font == "Helvetica" else "",
+                     size)
+        pdf.set_x(pdf.l_margin)
+        pdf.multi_cell(0, height, str(value), align=align)
+        pdf.set_x(pdf.l_margin)
+
+    _text(14, "ટૂર ડાયરી / માસિક કામગીરી (એન.એચ.એમ.)", align="C",
+          height=20)
+    _text(11, "માહે : " + str(month_title), align="R")
+    pdf.ln(6)
+    for label, value in (
+            ("કર્મચારી/અધિકારીશ્રીનું નામ :-", full_name.upper()),
+            ("હોદ્દો :-", designation),
+            ("ટીમ :-", team_label),
+            ("હેડક્વાર્ટર :-", "VISAVADAR"),
+            ("કચેરી :-", "TALUKA HEALTH OFFICE")):
+        pdf.set_font(font, "", 11)
+        pdf.set_x(pdf.l_margin)
+        pdf.cell(200, 15, label)
+        pdf.set_font("Helvetica", "B", 11)
+        pdf.multi_cell(0, 15, str(value))
+        pdf.set_x(pdf.l_margin)
+    pdf.ln(10)
+
+    # Sr, Date, Day, Village, School/Anganwadi, Activity, Vehicle, Km
+    widths = [28, 62, 62, 105, 120, 105, 48, 32]
+    headers = ["ક્રમ", "તારીખ", "વાર", "મુલાકાત લીધેલ ગામનું નામ",
+               "શાળા / આંગણવાડી", "કરવામાં આવેલ કામગીરી",
+               "મુસાફરીનું વાહન", "કિ.મી."]
+
+    def _wrapped_height(text, width, size=9):
+        pdf.set_font(font, "", size)
+        lines = pdf.multi_cell(width, 11, str(text), dry_run=True,
+                               output="LINES")
+        return max(len(lines), 1) * 11 + 4
+
+    def _draw_row(values, size=9, fill=False, header=False):
+        height = max(_wrapped_height(v, w, size)
+                     for v, w in zip(values, widths))
+        if pdf.get_y() + height > pdf.h - 42:
+            pdf.add_page()
+            if not header:
+                _draw_row(headers, size=10, fill=True, header=True)
+        x0, y0 = pdf.l_margin, pdf.get_y()
+        pdf.set_font(font, "", size)
+        if fill:
+            pdf.set_fill_color(220, 220, 220)
+        x = x0
+        for value, width in zip(values, widths):
+            pdf.rect(x, y0, width, height,
+                     style="DF" if fill else "D")
+            pdf.set_xy(x, y0 + 2)
+            pdf.multi_cell(width, 11, str(value), align="C")
+            x += width
+        pdf.set_xy(x0, y0 + height)
+
+    _draw_row(headers, size=10, fill=True, header=True)
+    categories_by_date = {}
+    for index, row in enumerate(rows, start=1):
+        categories_by_date.setdefault(row["date"], []).append(
+            row["category"])
+        institution = " / ".join(
+            part for part in (row["school"], row["awc"]) if part) or "—"
+        activity = row["activity_raw"]
+        if not activity:
+            activity = ("AW/SCHOOL VISIT" if institution != "—"
+                        else "—")
+        _draw_row([
+            str(index),
+            row["date"].strftime("%d-%m-%Y"),
+            row["date"].strftime("%A").upper(),
+            row["village"] or "—",
+            institution,
+            activity,
+            "—", "—",
+        ])
+    pdf.ln(14)
+
+    counts = _tour_day_counts(categories_by_date)
+    total_days = (end_date - start_date).days + 1
+    summary_lines = [
+        ("માસના કુલ દિવસો", total_days),
+        ("પ્રવાસના દિવસો", counts["tour_days"]),
+        ("કચેરી કામગીરીના દિવસો", counts["office_days"]),
+        ("તાલીમ / મીટિંગના દિવસો",
+         counts["training_meeting_days"]),
+        ("જાહેર રજાના દિવસો", counts["holiday_days"]),
+        ("રજાના દિવસો (CL / માંદગી / અન્ય)", counts["leave_days"]),
+        ("નોંધાયેલા કુલ દિવસો", counts["recorded_days"]),
+    ]
+    for label, value in summary_lines:
+        pdf.set_font(font, "", 10)
+        pdf.cell(260, 16, label)
+        pdf.set_font("Helvetica", "B", 10)
+        pdf.cell(80, 16, str(value), ln=True)
+    pdf.ln(8)
+    _text(12, "પ્રમાણપત્ર", align="C", height=18)
+    pdf.set_font(font, "", 10)
+    pdf.set_x(pdf.l_margin)
+    pdf.multi_cell(0, 15,
+                   "આથી પ્રમાણપત્ર આપવામાં આવે છે કે ઉક્ત ડાયરીમાં "
+                   "દર્શાવેલ કામગીરીના દિવસો, CL, માંદગીની રજા, ખાસ "
+                   "રજા, પગાર વિનાની રજા તેમજ કરવાની થતી કામગીરી "
+                   "તેમના દ્વારા સંતોષકારક રીતે કરવામાં આવેલ છે અને "
+                   "તેમની કામગીરી તથા તમામ રજાની નોંધ આ કચેરીના "
+                   "રેકોર્ડ / HRMS સાથે સુસંગત છે, જેની ખાતરી બદલ આ "
+                   "પ્રમાણપત્ર આપવામાં આવે છે.", align="J")
+    pdf.ln(24)
+    y = pdf.get_y()
+    if seal_path and os.path.exists(seal_path):
+        pdf.image(seal_path, x=80, y=y, w=50)
+    if sign_path and os.path.exists(sign_path):
+        pdf.image(sign_path, x=420, y=y, w=70)
+    pdf.set_font(font, "", 10)
+    pdf.text(80, y + 60, "કચેરીનો સિક્કો")
+    pdf.text(420, y + 60, "કર્મચારી/અધિકારીની સહી")
+    return bytes(pdf.output())
+
+
+@st.cache_data(max_entries=1)
+def _tour_load_cached(_sync_generation=0):
+    """tour_plans values once per Sync generation. (header, rows, error)
+    A failed load returns an error, never a fake empty table."""
+    try:
+        values = get_spreadsheet().worksheet(TOUR_TAB).get_all_values()
+    except Exception as e:
+        return [], [], str(e)
+    if not values:
+        return [], [], None
+    header = [str(h).strip() for h in values[0]]
+    return header, values[1:], None
+
+
+def _tour_load_frame():
+    header, values, error = _tour_load_cached(
+        _module_sync_generation("1. Daily Tour Plan"))
+    if error:
+        _report_load_error("tour_plans", "tour plan table", error)
+        return pd.DataFrame(), error
+    return _tour_rows_frame(header, values), None
+
+
+def _tour_place_options(df_aw, df_students):
+    """Village -> schools / Anganwadis from the (team-filtered)
+    master rosters already loaded for Module 1."""
+    villages = {}
+    if df_aw is not None and not df_aw.empty:
+        village_col = _brief_col(df_aw, ["VILLAGE"])
+        awc_col = _brief_col(df_aw, ["AWC Name"])
+        if village_col and awc_col:
+            for _, row in df_aw.iterrows():
+                village = str(row.get(village_col, "")).strip()
+                awc = str(row.get(awc_col, "")).strip()
+                if village:
+                    villages.setdefault(village, {"schools": set(),
+                                                  "awcs": set()})
+                    if awc:
+                        villages[village]["awcs"].add(awc)
+    if df_students is not None and not df_students.empty:
+        village_col = _brief_col(df_students, ["Village"])
+        school_col = _brief_col(df_students, ["School"])
+        if village_col and school_col:
+            for _, row in df_students.iterrows():
+                village = str(row.get(village_col, "")).strip()
+                school = str(row.get(school_col, "")).strip()
+                if village:
+                    villages.setdefault(village, {"schools": set(),
+                                                  "awcs": set()})
+                    if school:
+                        villages[village]["schools"].add(school)
+    return villages
+
+
+def _briefing_load_frames(user, selected_team=""):
+    """Lazy briefing sources; only called on the briefing button.
+    Returns (frames, errors) so load failure is never shown as empty."""
+    errors = []
+    daily_aw, daily_sch, _combined = get_daily_logs()
+    if daily_aw.empty and daily_sch.empty:
+        errors.append("daily screening logs loaded empty or failed "
+                      "(see warning above if shown)")
+    hbnc, hbnc_error = load_tab(
+        "hbnc_screenings",
+        _sync_generation=_tab_sync_generation("hbnc_screenings"))
+    if hbnc_error:
+        errors.append("hbnc_screenings could not load: " + hbnc_error)
+    four_d, four_d_error = load_tab(
+        "4d_list", _sync_generation=_tab_sync_generation("4d_list"))
+    if four_d_error:
+        errors.append("4d_list could not load: " + four_d_error)
+    tour_frame, tour_error = _tour_load_frame()
+    if tour_error:
+        errors.append("tour_plans could not load: " + tour_error)
+    frames = {
+        "aw_master": globals().get("df_aw_master", pd.DataFrame()),
+        "students": globals().get("df_all_students", pd.DataFrame()),
+        "daily_aw": daily_aw, "daily_sch": daily_sch,
+        "cmtc_referral": get_cmtc_referral_df(),
+        "hbnc": hbnc, "four_d": four_d, "tour": tour_frame,
+    }
+    return frames, errors
+
+
+def _briefing_for_selection(user, selected_team, village, school, awc):
+    frames, errors = _briefing_load_frames(user, selected_team)
+    teams = _tour_visible_teams(user, selected_team)
+    result = _briefing_aggregate(
+        frames, village=village, school=school, awc=awc,
+        team_filter=teams)
+    result["load_errors"] = errors
+    return result
+
+
+def _render_briefing(result, compact=False):
+    """Bird-view cards + capped follow-up lists. No contact numbers."""
+    for error in result.get("load_errors", []):
+        st.warning("⚠️ Briefing source issue: " + str(error))
+    place = " / ".join(part for part in (
+        result.get("village"), result.get("school"),
+        result.get("awc")) if part) or "Selected place"
+    st.markdown(f"#### 🔭 Visit Briefing — {place}")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Target children", result["target"])
+    c2.metric("Screened this FY", result["screened_fy"])
+    c3.metric("Pending", result["pending"])
+    c4.metric("Coverage", f"{result['coverage_pct']}%")
+    if result["excess"]:
+        st.caption(f"Screened exceeds roster target by "
+                   f"{result['excess']} (roster may be outdated).")
+    st.caption(
+        f"FY from {result['fy_start'].strftime('%d-%m-%Y')} · "
+        f"AW target {result['target_aw']} · School target "
+        f"{result['target_school']} · Last screening "
+        f"{result['last_screening_date'] or '—'} · Last tour "
+        f"{result['last_tour_date'] or '—'} "
+        f"({result['tour_visits']} tour entries)")
+    if result["top_conditions"]:
+        st.markdown("**Top conditions (unique children, latest record)**")
+        st.dataframe(pd.DataFrame(
+            result["top_conditions"],
+            columns=["Condition", "Children"]),
+            use_container_width=True, hide_index=True)
+    sections = [
+        ("🚨 Major birth defects / major conditions",
+         result["major_defects"]),
+        ("🩸 Moderate / severe anemia", result["anemia_mod_severe"]),
+        ("⚖️ SAM / MAM (latest screening)", result["sam_mam"]),
+        ("🏥 CMTC referral pending", result["referral_pending"]),
+        ("👶 HBNC follow-up watch (age ≤ 42 days)",
+         result["hbnc_followup"]),
+    ]
+    if compact:
+        sections = sections[:4]
+    for title, (entries, total) in sections:
+        with st.expander(f"{title}: {total}"):
+            if not entries:
+                st.info("None recorded for this selection.")
+                continue
+            display = []
+            for entry in entries:
+                display.append({
+                    "Child": entry.get("name", ""),
+                    "Detail": entry.get("condition")
+                              or entry.get("status", ""),
+                    "Institution": entry.get("institution", ""),
+                    "Date": entry.get("date")
+                            or entry.get("visit_date") or "",
+                    "Current status": entry.get("current_status", ""),
+                })
+            st.dataframe(pd.DataFrame(display),
+                         use_container_width=True, hide_index=True)
+            if total > len(entries):
+                st.caption(f"Showing {len(entries)} of {total}.")
+    if not compact:
+        entries, total = result["hbnc_recent"]
+        with st.expander(f"👶 Previous HBNC visits: {total}"):
+            if entries:
+                st.dataframe(pd.DataFrame([{
+                    "Child": e["name"], "Visit date": e["visit_date"],
+                    "DOB": e["dob"], "Disease/Defect": e["disease"],
+                } for e in entries]), use_container_width=True,
+                    hide_index=True)
+            else:
+                st.info("No HBNC visits recorded for this village.")
+        with st.expander(
+                f"⏳ Not screened this FY: "
+                f"{result['unscreened_count']}"):
+            if result["unscreened_names"]:
+                st.write(", ".join(result["unscreened_names"]))
+                if result["unscreened_count"] > len(
+                        result["unscreened_names"]):
+                    st.caption("Showing first "
+                               f"{len(result['unscreened_names'])} names.")
+            else:
+                st.info("No unscreened roster children found.")
+
+
+def _tour_save_entry(candidate, user):
+    """Append one tour row + audit. Returns True on success."""
+    row = [candidate[field] for field in TOUR_FIELDS]
+    sheet_write_with_retry(
+        lambda: get_spreadsheet().worksheet(TOUR_TAB).append_row(
+            row, value_input_option="RAW"),
+        "tour plan save")
+    _tour_load_cached.clear()
+    _auth_audit("tour_saved", module="1. Daily Tour Plan",
+                details=f"{candidate['name']} | {candidate['Date']} | "
+                        f"{candidate['Village']} | "
+                        f"{candidate['tour_activity']}", user=user)
+    _auth_flush_audit()
+    return True
+
+
+def _tour_verify_sheet_row(sheet_row, original_values):
+    """Re-read the Sheet and confirm the row still holds the values
+    the user saw, so an edit/delete never hits a shifted row."""
+    values = get_spreadsheet().worksheet(TOUR_TAB).get_all_values()
+    index = int(sheet_row) - 1
+    if index < 1 or index >= len(values):
+        return False, "Row no longer exists. Press Sync and retry."
+    current = (list(values[index]) + [""] * len(TOUR_FIELDS))[
+        :len(TOUR_FIELDS)]
+    current = [str(v or "").strip() for v in current]
+    original = [str(original_values.get(field, "")).strip()
+                for field in TOUR_FIELDS]
+    if current != original:
+        return False, ("This entry changed in the Sheet since it was "
+                       "loaded. Press Sync and retry.")
+    return True, ""
+
+
+def render_tour_plan_tab(current_user, selected_team):
+    """Module 1 Daily Tour Plan tab (smart entry + briefing + diary)."""
+    username = str(current_user.get("username", "")).strip().lower()
+    preset = str(current_user.get("preset", ""))
+    can_entry = _auth_can_use_tour_plan(current_user)
+    tour_frame, _tour_error = _tour_load_frame()
+    df_aw = globals().get("df_aw", pd.DataFrame())
+    df_students = globals().get("df_students", pd.DataFrame())
+    places = _tour_place_options(df_aw, df_students)
+
+    # ---------- Entry ----------
+    selected_village = ""
+    selected_school = ""
+    selected_awc = ""
+    if can_entry:
+        st.markdown("#### 🗺️ Manage Daily Tour Plan")
+        if preset == "Super Admin":
+            staff_options = [u for u in TOUR_STAFF
+                             if TOUR_STAFF[u]["preset"] not in
+                             ("THO", "CMTC")]
+            entry_username = st.selectbox(
+                "Staff member", staff_options,
+                index=staff_options.index("nihar")
+                if "nihar" in staff_options else 0,
+                format_func=lambda u: (
+                    f"{TOUR_STAFF[u]['full_name']} "
+                    f"({TOUR_STAFF[u]['preset']}, "
+                    f"Team {TOUR_STAFF[u]['team']})"),
+                key="tour_entry_staff")
+        else:
+            entry_username = username
+            info = _tour_staff_info(username)
+            st.info(f"👤 {info.get('full_name', username)} · "
+                    f"{info.get('designation', preset)} · "
+                    f"Team {info.get('team', '')} (auto-filled from "
+                    f"your login)")
+        c1, c2 = st.columns(2)
+        with c1:
+            tour_date = st.date_input("Tour Date", key="tour_entry_date")
+            activity = st.selectbox("Activity", TOUR_ACTIVITIES,
+                                    key="tour_entry_activity")
+            activity_detail = st.text_input(
+                "Detail (optional, e.g. meeting name)",
+                key="tour_entry_detail")
+        with c2:
+            village_options = ["-- Select village --"] + sorted(
+                places) + ["Other (type manually)"]
+            village_choice = st.selectbox(
+                "Village", village_options, key="tour_entry_village")
+            if village_choice == "Other (type manually)":
+                selected_village = st.text_input(
+                    "Village name", key="tour_entry_village_manual")
+            elif village_choice != "-- Select village --":
+                selected_village = village_choice
+            place = places.get(selected_village,
+                               {"schools": set(), "awcs": set()})
+            school_options = ["-- No school --"] + sorted(
+                place["schools"]) + ["Other (type manually)"]
+            school_choice = st.selectbox(
+                "Target School (optional)", school_options,
+                key="tour_entry_school")
+            if school_choice == "Other (type manually)":
+                selected_school = st.text_input(
+                    "School name", key="tour_entry_school_manual")
+            elif school_choice != "-- No school --":
+                selected_school = school_choice
+            awc_options = ["-- No Anganwadi --"] + sorted(
+                place["awcs"]) + ["Other (type manually)"]
+            awc_choice = st.selectbox(
+                "Target Anganwadi (optional)", awc_options,
+                key="tour_entry_awc")
+            if awc_choice == "Other (type manually)":
+                selected_awc = st.text_input(
+                    "Anganwadi name", key="tour_entry_awc_manual")
+            elif awc_choice != "-- No Anganwadi --":
+                selected_awc = awc_choice
+
+        if selected_village or selected_school or selected_awc:
+            if st.button("🔭 Show Visit Briefing for this place",
+                         key="tour_briefing_button"):
+                with st.spinner("Building visit briefing..."):
+                    st.session_state["tour_briefing_result"] = \
+                        _briefing_for_selection(
+                            current_user, selected_team,
+                            selected_village, selected_school,
+                            selected_awc)
+                    st.session_state["tour_briefing_key"] = (
+                        selected_village, selected_school, selected_awc)
+            if st.session_state.get("tour_briefing_key") == (
+                    selected_village, selected_school, selected_awc) \
+                    and st.session_state.get("tour_briefing_result"):
+                _render_briefing(
+                    st.session_state["tour_briefing_result"])
+
+        activity_value = activity
+        if activity == "Other" and activity_detail.strip():
+            activity_value = activity_detail.strip()
+        elif activity_detail.strip():
+            activity_value = f"{activity}: {activity_detail.strip()}"
+        candidate = {
+            "name": _tour_staff_info(entry_username).get(
+                "legacy_name", entry_username),
+            "Date": tour_date.strftime("%d-%m-%Y"),
+            "Village": selected_village.strip(),
+            "School": selected_school.strip(),
+            "Anganwadi": selected_awc.strip(),
+            "tour_activity": activity_value,
+        }
+        pending = st.session_state.get("tour_pending_duplicate")
+        if st.button("💾 Save Tour Plan", type="primary",
+                     key="tour_save_button"):
+            if activity not in ("Leave", "Holiday", "Office Work") \
+                    and not candidate["Village"]:
+                st.error("⚠️ Please select a village for this activity.")
+            else:
+                existing = []
+                if not tour_frame.empty:
+                    existing = tour_frame.to_dict("records")
+                duplicates = _tour_find_duplicates(existing, candidate)
+                if duplicates:
+                    st.session_state["tour_pending_duplicate"] = candidate
+                    st.warning(
+                        f"⚠️ {len(duplicates)} similar entry already "
+                        f"exists for {candidate['name']} on "
+                        f"{candidate['Date']} at "
+                        f"{candidate['Village'] or '—'} "
+                        f"({duplicates[0].get('tour_activity', '')}). "
+                        f"Save again only if this is a second visit.")
+                else:
+                    try:
+                        _tour_save_entry(candidate, current_user)
+                        st.success(
+                            f"✅ Tour Plan for "
+                            f"{candidate['Village'] or activity} saved!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Could not save! Error: {e}")
+        if pending:
+            pc1, pc2 = st.columns(2)
+            with pc1:
+                if st.button("Save anyway (second visit)",
+                             key="tour_save_anyway"):
+                    try:
+                        _tour_save_entry(pending, current_user)
+                        st.session_state.pop(
+                            "tour_pending_duplicate", None)
+                        st.success("✅ Tour Plan saved!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"❌ Could not save! Error: {e}")
+            with pc2:
+                if st.button("Cancel", key="tour_save_cancel"):
+                    st.session_state.pop("tour_pending_duplicate", None)
+                    st.rerun()
+    else:
+        st.info("View-only access: tour entry is disabled for your "
+                "role. You can view tour plans and monthly summary "
+                "below, and use the State Review Dashboard tab.")
+        # THO/Viewer briefing by village selection.
+        village_options = ["-- Select village --"] + sorted(places)
+        village_choice = st.selectbox(
+            "Village for Visit Briefing", village_options,
+            key="tour_viewer_village")
+        if village_choice != "-- Select village --":
+            if st.button("🔭 Show Visit Briefing",
+                         key="tour_viewer_briefing_button"):
+                with st.spinner("Building visit briefing..."):
+                    st.session_state["tour_briefing_result"] = \
+                        _briefing_for_selection(
+                            current_user, selected_team, village_choice,
+                            "", "")
+                    st.session_state["tour_briefing_key"] = (
+                        village_choice, "", "")
+            if st.session_state.get("tour_briefing_key") == (
+                    village_choice, "", "") and st.session_state.get(
+                        "tour_briefing_result"):
+                _render_briefing(
+                    st.session_state["tour_briefing_result"])
+
+    # ---------- Today / week view ----------
+    st.divider()
+    st.subheader("📅 Tour Plans")
+    if tour_frame.empty:
+        st.info("No tour plans loaded yet. If entries exist in the "
+                "Sheet, press 🔄 Sync Latest Cloud Data.")
+    else:
+        visible = tour_frame[tour_frame["_username"].map(
+            lambda u: _tour_row_visible(current_user, u,
+                                        selected_team))].copy()
+        today = datetime.date.today()
+        week_start = today - datetime.timedelta(days=today.weekday())
+        week_end = week_start + datetime.timedelta(days=6)
+        view = st.radio(
+            "Show", ["Today", "This week", "This month", "All"],
+            index=1, horizontal=True, key="tour_view_range")
+        if view == "Today":
+            shown = visible[visible["_date"] == today]
+        elif view == "This week":
+            shown = visible[visible["_date"].map(
+                lambda d: bool(d) and week_start <= d <= week_end)]
+        elif view == "This month":
+            shown = visible[visible["_date"].map(
+                lambda d: bool(d) and d.year == today.year
+                and d.month == today.month)]
+        else:
+            shown = visible
+        fc1, fc2, fc3 = st.columns(3)
+        with fc1:
+            staff_filter = st.selectbox(
+                "Staff", ["All visible staff"] + sorted(
+                    {u for u in visible["_username"] if u}),
+                format_func=lambda u: u if u == "All visible staff"
+                else _tour_staff_info(u).get("full_name", u),
+                key="tour_filter_staff")
+        with fc2:
+            activity_filter = st.selectbox(
+                "Activity", ["All activities"] + TOUR_ACTIVITIES
+                + ["Unrecorded"], key="tour_filter_activity")
+        with fc3:
+            search_word = st.text_input(
+                "🔍 Search village / school / Anganwadi",
+                key="tour_filter_search")
+        if staff_filter != "All visible staff":
+            shown = shown[shown["_username"] == staff_filter]
+        if activity_filter != "All activities":
+            shown = shown[shown["_category"] == activity_filter]
+        if search_word.strip():
+            needle = _sr_norm_text(search_word)
+            shown = shown[shown.apply(
+                lambda r: needle in _sr_norm_text(
+                    f"{r['Village']} {r['School']} {r['Anganwadi']}"),
+                axis=1)]
+        shown = shown.sort_values(
+            by=["_date", "name"], ascending=[False, True],
+            na_position="last")
+        st.caption(f"{len(shown)} entries"
+                   + (" (showing first 200)" if len(shown) > 200
+                      else ""))
+        if shown.empty:
+            st.info("No tour entries for this selection.")
+        else:
+            st.dataframe(
+                shown.head(200)[["name", "Date", "Village", "School",
+                                 "Anganwadi", "tour_activity",
+                                 "_category"]].rename(columns={
+                                     "_category": "Category"}),
+                use_container_width=True, hide_index=True)
+
+        # ---------- Edit / delete ----------
+        editable = visible[visible.apply(
+            lambda r: _tour_can_edit(current_user, r["_username"],
+                                     r["_date"]), axis=1)]
+        if can_entry and not editable.empty:
+            with st.expander("✏️ Edit / delete an entry"):
+                editable = editable.sort_values(
+                    by="_date", ascending=False, na_position="last")
+                options = list(editable["_sheet_row"])
+                labels = {
+                    int(r["_sheet_row"]): (
+                        f"{r['Date']} · {r['name']} · "
+                        f"{r['Village'] or '—'} · "
+                        f"{r['tour_activity'] or '—'}")
+                    for _, r in editable.iterrows()}
+                chosen_row = st.selectbox(
+                    "Entry", options,
+                    format_func=lambda v: labels.get(int(v), str(v)),
+                    key="tour_edit_row")
+                original = editable[
+                    editable["_sheet_row"] == chosen_row].iloc[0]
+                original_values = {field: original[field]
+                                   for field in TOUR_FIELDS}
+                ec1, ec2 = st.columns(2)
+                with ec1:
+                    edit_date = st.date_input(
+                        "Date", value=original["_date"] or today,
+                        key="tour_edit_date")
+                    edit_village = st.text_input(
+                        "Village", value=original["Village"],
+                        key="tour_edit_village")
+                    edit_school = st.text_input(
+                        "School", value=original["School"],
+                        key="tour_edit_school")
+                with ec2:
+                    edit_awc = st.text_input(
+                        "Anganwadi", value=original["Anganwadi"],
+                        key="tour_edit_awc")
+                    current_category = original["_category"]
+                    edit_activity = st.selectbox(
+                        "Activity", TOUR_ACTIVITIES,
+                        index=TOUR_ACTIVITIES.index(current_category)
+                        if current_category in TOUR_ACTIVITIES else 9,
+                        key="tour_edit_activity")
+                    edit_detail = st.text_input(
+                        "Detail (optional)", key="tour_edit_detail")
+                if st.button("💾 Save edit", key="tour_edit_save"):
+                    ok, message = _tour_verify_sheet_row(
+                        chosen_row, original_values)
+                    if not ok:
+                        st.error("❌ " + message)
+                    else:
+                        activity_value = edit_activity
+                        if edit_activity == "Other" \
+                                and edit_detail.strip():
+                            activity_value = edit_detail.strip()
+                        elif edit_detail.strip():
+                            activity_value = (
+                                f"{edit_activity}: "
+                                f"{edit_detail.strip()}")
+                        new_values = [
+                            original["name"],
+                            edit_date.strftime("%d-%m-%Y"),
+                            edit_village.strip(), edit_school.strip(),
+                            edit_awc.strip(), activity_value]
+                        try:
+                            ws = get_spreadsheet().worksheet(TOUR_TAB)
+                            sheet_write_with_retry(
+                                lambda: ws.update(
+                                    range_name=(
+                                        f"A{int(chosen_row)}:"
+                                        f"F{int(chosen_row)}"),
+                                    values=[new_values],
+                                    value_input_option="RAW"),
+                                "tour plan edit")
+                            _tour_load_cached.clear()
+                            _auth_audit(
+                                "tour_edited",
+                                module="1. Daily Tour Plan",
+                                details=(
+                                    f"row {int(chosen_row)} | "
+                                    f"{original['name']} | "
+                                    f"{original['Date']} -> "
+                                    f"{new_values[1]} | "
+                                    f"{new_values[2]} | "
+                                    f"{activity_value}"),
+                                user=current_user)
+                            _auth_flush_audit()
+                            st.success("✅ Entry updated!")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"❌ Could not edit! Error: {e}")
+                if _tour_can_delete(current_user):
+                    st.divider()
+                    confirm_delete = st.checkbox(
+                        "I confirm delete of this entry (Admin only)",
+                        key="tour_delete_confirm")
+                    if st.button("🗑️ Delete entry",
+                                 key="tour_delete_button"):
+                        if not confirm_delete:
+                            st.warning("Tick the confirmation first.")
+                        else:
+                            ok, message = _tour_verify_sheet_row(
+                                chosen_row, original_values)
+                            if not ok:
+                                st.error("❌ " + message)
+                            else:
+                                try:
+                                    ws = get_spreadsheet().worksheet(
+                                        TOUR_TAB)
+                                    sheet_write_with_retry(
+                                        lambda: ws.delete_rows(
+                                            int(chosen_row)),
+                                        "tour plan delete")
+                                    _tour_load_cached.clear()
+                                    _auth_audit(
+                                        "tour_deleted",
+                                        module="1. Daily Tour Plan",
+                                        details=(
+                                            f"row {int(chosen_row)} | "
+                                            f"{original['name']} | "
+                                            f"{original['Date']} | "
+                                            f"{original['Village']} | "
+                                            f"{original['tour_activity']}"),
+                                        user=current_user)
+                                    _auth_flush_audit()
+                                    st.success("✅ Entry deleted!")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(
+                                        f"❌ Could not delete! "
+                                        f"Error: {e}")
+
+    # ---------- Monthly summary (Admin / THO) ----------
+    if preset in ("Super Admin", "THO"):
+        st.divider()
+        st.subheader("📊 Monthly Tour Summary")
+        today = datetime.date.today()
+        month_options = []
+        year, month = today.year, today.month
+        for _ in range(12):
+            month_options.append((year, month))
+            month -= 1
+            if month == 0:
+                month, year = 12, year - 1
+        chosen_month = st.selectbox(
+            "Month", month_options,
+            format_func=lambda ym: datetime.date(
+                ym[0], ym[1], 1).strftime("%B %Y"),
+            key="tour_summary_month")
+        summary = _tour_monthly_summary(
+            tour_frame, chosen_month[0], chosen_month[1])
+        if not summary:
+            st.info("No tour entries in this month.")
+        else:
+            st.dataframe(pd.DataFrame([{
+                "Staff": entry["name"], "Team": entry["team"],
+                "Entries": entry["entries"],
+                "Tour days": entry["tour_days"],
+                "Office days": entry["office_days"],
+                "Training/Meeting": entry["training_meeting_days"],
+                "Leave": entry["leave_days"],
+                "Holiday": entry["holiday_days"],
+                "Villages": entry["villages"],
+                "Institutions": entry["institutions"],
+            } for entry in summary.values()]),
+                use_container_width=True, hide_index=True)
+
+    # ---------- Diary PDF (nihar + sushmita315 only) ----------
+    if _tour_can_generate_diary(current_user):
+        st.divider()
+        st.markdown("#### 🖨️ Monthly Tour Diary (Gujarati PDF)")
+        st.caption("Restricted: only Dr Nihar and Dr Sushmita can "
+                   "generate diary PDFs.")
+        if username == "nihar":
+            diary_targets = [u for u in TOUR_STAFF
+                             if TOUR_STAFF[u]["preset"] not in
+                             ("THO", "CMTC")]
+        else:
+            diary_targets = ["sushmita315"]
+        dc1, dc2, dc3 = st.columns(3)
+        with dc1:
+            diary_target = st.selectbox(
+                "Staff member", diary_targets,
+                format_func=lambda u: (
+                    f"{TOUR_STAFF[u]['full_name']} "
+                    f"({TOUR_STAFF[u]['designation']})"),
+                key="tour_diary_staff")
+        with dc2:
+            diary_month_title = st.text_input(
+                "Report Month Title",
+                value=datetime.date.today().strftime(
+                    "%B %Y").upper(),
+                key="tour_diary_month_title")
+        with dc3:
+            today = datetime.date.today()
+            diary_range = st.date_input(
+                "Date Range (Start - End)",
+                [today.replace(day=1), today],
+                key="tour_diary_range")
+        if st.button("📄 Generate Gujarati Monthly Diary PDF",
+                     type="primary", key="tour_diary_generate"):
+            if not _tour_can_generate_diary(current_user,
+                                            diary_target):
+                st.error("🚫 You cannot generate a diary for this "
+                         "staff member.")
+            elif len(diary_range) != 2:
+                st.warning("⚠️ Please select BOTH start and end date!")
+            else:
+                start_date, end_date = diary_range
+                rows = _tour_diary_rows(tour_frame, diary_target,
+                                        start_date, end_date)
+                if not rows:
+                    st.warning(
+                        f"No tour data for "
+                        f"{TOUR_STAFF[diary_target]['full_name']} "
+                        f"between {start_date.strftime('%d-%m-%Y')} "
+                        f"and {end_date.strftime('%d-%m-%Y')}.")
+                else:
+                    try:
+                        pdf_bytes = _tour_build_diary_pdf(
+                            rows, diary_target, diary_month_title,
+                            start_date, end_date,
+                            font_path="NotoSansGujarati-Regular.ttf",
+                            seal_path="SEAL.jpeg",
+                            sign_path="sign.jpg")
+                        st.session_state["tour_diary_pdf"] = pdf_bytes
+                        st.session_state["tour_diary_filename"] = (
+                            f"Tour_Diary_{diary_target}_"
+                            f"{start_date.strftime('%Y-%m-%d')}_to_"
+                            f"{end_date.strftime('%Y-%m-%d')}.pdf")
+                        _auth_audit(
+                            "tour_diary_pdf",
+                            module="1. Daily Tour Plan",
+                            details=(
+                                f"for {diary_target} | "
+                                f"{start_date} to {end_date} | "
+                                f"{len(rows)} rows"),
+                            user=current_user)
+                        _auth_flush_audit()
+                        st.success(
+                            f"✅ Diary generated for "
+                            f"{TOUR_STAFF[diary_target]['full_name']} "
+                            f"({len(rows)} entries).")
+                    except Exception as e:
+                        st.error(f"🚨 Error generating PDF: {e}")
+        if st.session_state.get("tour_diary_pdf"):
+            st.download_button(
+                "⬇️ Download Official Tour Diary PDF",
+                data=st.session_state["tour_diary_pdf"],
+                file_name=st.session_state.get(
+                    "tour_diary_filename", "Tour_Diary.pdf"),
+                mime="application/pdf", key="tour_diary_download")
+
+    st.divider()
+    st.markdown("##### ✅ Daily Check-list for MHT-1")
+    st.checkbox("Check weighing scale and height tape calibration",
+                key="tour_check_scale")
+    st.checkbox("Ensure blank referral cards are printed (Backup)",
+                key="tour_check_cards")
+    st.checkbox("Charge tablet/mobile to 100%",
+                key="tour_check_charge")
+
+
 # Tabs whose code depends on a TEAM-like column (team filtering).
 _TEAM_COLUMN_TABS = {"df_aw_master", "df_all_students"}
 
@@ -1493,6 +3092,12 @@ def clear_module_caches(menu_choice):
         # on Module 1 refetches them. No TTL anywhere.
         get_cmtc_referral_df.clear()
         get_cmtc_admissions_df.clear()
+        # Visit Briefing lazy tabs + tour table refresh on manual Sync.
+        tab_gens = dict(st.session_state.get("_tab_sync_generations", {}))
+        for _brief_tab in ("hbnc_screenings", "4d_list"):
+            tab_gens[_brief_tab] = tab_gens.get(_brief_tab, 0) + 1
+        st.session_state["_tab_sync_generations"] = tab_gens
+        _tour_load_cached.clear()
 
 def load_module_data(menu_choice):
     """Load only the worksheets the selected module needs, then apply
@@ -1649,247 +3254,7 @@ elif menu == "1. Daily Tour Plan":
     tab_tour, tab_review = st.tabs(["📅 Daily Tour Plan", "🏆 State Review Dashboard"])
 
     with tab_tour:
-        if not _auth_can_use_tour_plan(current_user):
-            st.info("View-only access: Daily Tour Plan entry is disabled for your role. Open the State Review Dashboard tab.")
-        else:
-            st.markdown("#### 🗺️ Manage Daily Tour Plan")
-        
-            with st.form("add_tour_form"):
-                st.write("**📌 Enter Today's Target Locations**")
-                c1, c2 = st.columns(2)
-                with c1:
-                    staff_name = st.selectbox("Select Staff Name", ["Dr. Nihar", "Dr. Sushmita", "Dr.Shruti", "Shobhaben", "Rinkalben", "Vaishaliben"])
-                    tour_date = st.date_input("Tour Date")
-                    tour_village = st.text_input("Village/City Name")
-                with c2:
-                    tour_school = st.text_input("Target School (Optional)")
-                    tour_awc = st.text_input("Target Anganwadi (Optional)")
-                    tour_activity = st.text_input("Field Activity (Optional)")
-            
-                submit_tour = st.form_submit_button("💾 Save Tour Plan")
-            
-                if submit_tour:
-                    try:
-                        tour_sheet = spreadsheet.worksheet("tour_plans")
-                        date_str = tour_date.strftime("%d-%m-%Y")
-                        tour_sheet.append_row([staff_name, date_str, tour_village, tour_school, tour_awc, tour_activity])
-                        st.toast(f"✅ Tour Plan for {tour_village} saved!", icon="🎉")
-                    except Exception as e:
-                        st.error(f"❌ Could not save! Error: {e}")
-
-            st.write("---")
-            st.subheader("📅 Live Tour Plan Preview")
-
-            if st.button("🔄 Refresh Data & Load Table"):
-                try:
-                    tour_sheet = spreadsheet.worksheet("tour_plans")
-                    st.session_state.tour_data = tour_sheet.get_all_records()
-                except Exception as e:
-                    st.error(f"❌ Could not load the table. Error: {e}")
-
-            if "tour_data" in st.session_state and st.session_state.tour_data:
-                df_tour = pd.DataFrame(st.session_state.tour_data)
-            
-                search_word = st.text_input("🔍 Search for a Staff Name, Village, or Date:")
-                if search_word:
-                    df_tour_display = df_tour[df_tour.astype(str).apply(lambda col: col.str.contains(search_word, case=False)).any(axis=1)]
-                else:
-                    df_tour_display = df_tour
-                st.dataframe(df_tour_display, use_container_width=True)
-            
-                # ==========================================
-                # 🚀 GUJARATI MONTHLY DIARY GENERATOR
-                # ==========================================
-                st.divider()
-                st.markdown("#### 🖨️ Auto-Generate Monthly Tour Diary (Gujarati PDF)")
-                st.info("Select a staff member and a DATE RANGE to generate their official tour diary PDF.")
-            
-                # Adaptive column naming
-                name_col = 'name' if 'name' in df_tour.columns else df_tour.columns[0]
-                date_col = 'Date' if 'Date' in df_tour.columns else df_tour.columns[1]
-                village_col = 'Village' if 'Village' in df_tour.columns else df_tour.columns[2]
-                activity_col = 'tour_activity' if 'tour_activity' in df_tour.columns else (df_tour.columns[5] if len(df_tour.columns) > 5 else None)
-
-                pdf_c1, pdf_c2, pdf_c3 = st.columns(3)
-                with pdf_c1:
-                    unique_staff = sorted([str(x) for x in df_tour[name_col].dropna().unique()])
-                    selected_pdf_staff = st.selectbox("Select Team Member for PDF:", unique_staff)
-                with pdf_c2:
-                    import datetime
-                    current_month = datetime.datetime.now().strftime("%B %Y").upper()
-                    selected_month_str = st.text_input("Report Month Title:", value=current_month)
-                with pdf_c3:
-                    # 🚀 FIX 1: New Date Range Selector!
-                    today = datetime.date.today()
-                    first_day = today.replace(day=1)
-                    date_range = st.date_input("Select Date Range (Start - End):", [first_day, today])
-            
-                if st.button("📄 Generate Gujarati Monthly Diary PDF", type="primary"):
-                    if len(date_range) != 2:
-                        st.warning("⚠️ Please select BOTH a start date and an end date!")
-                    else:
-                        try:
-                            import os
-                            from fpdf import FPDF
-                            import base64
-                        
-                            if not os.path.exists("NotoSansGujarati-Regular.ttf"):
-                                st.error("🚨 CRITICAL: 'NotoSansGujarati-Regular.ttf' Font Missing from GitHub!")
-                            else:
-                                # 1. Filter Data for selected staff member
-                                df_pdf = df_tour[df_tour[name_col].astype(str) == selected_pdf_staff].copy()
-                            
-                                # 2. Parse dates for sorting and assigning Days of the Week
-                                df_pdf['Parsed_Date'] = pd.to_datetime(df_pdf[date_col], errors='coerce', dayfirst=True)
-                            
-                                # 🚀 APPLY DATE RANGE FILTER
-                                start_date, end_date = date_range
-                                mask = (df_pdf['Parsed_Date'].dt.date >= start_date) & (df_pdf['Parsed_Date'].dt.date <= end_date)
-                                df_pdf = df_pdf.loc[mask]
-                            
-                                if df_pdf.empty:
-                                    st.warning(f"No tour data found for {selected_pdf_staff} between {start_date.strftime('%d-%m-%Y')} and {end_date.strftime('%d-%m-%Y')}.")
-                                else:
-                                    df_pdf = df_pdf.sort_values(by='Parsed_Date')
-                                    df_pdf['Day_Name'] = df_pdf['Parsed_Date'].dt.strftime('%A').str.upper()
-                                    df_pdf['Day_Name'] = df_pdf['Day_Name'].fillna('')
-                                
-                                    # 3. Setup FPDF2
-                                    pdf = FPDF(unit='pt', format='A4')
-                                    pdf.add_page()
-                                    pdf.add_font('Gujarati', '', 'NotoSansGujarati-Regular.ttf')
-                                
-                                    # Header Title
-                                    pdf.set_font('Gujarati', '', 14)
-                                    pdf.cell(0, 20, "TOUR ડાયરી/મંથલી કામગીરી (એન.એચ.એમ)", align='C', ln=True)
-                                
-                                    pdf.set_font('Gujarati', '', 11)
-                                    pdf.cell(0, 15, f"માહે : {selected_month_str}", align='R', ln=True)
-                                    pdf.ln(10)
-
-                                    def header_row(label, value):
-                                        pdf.set_font('Gujarati', '', 11)
-                                        pdf.cell(200, 15, label, border=0)
-                                        pdf.set_font('Helvetica', 'B', 11) 
-                                        pdf.cell(200, 15, str(value).upper(), border=0, ln=True)
-
-                                    header_row("અઘિકારીશ્રી નું નામ :-", selected_pdf_staff)
-                                    header_row("અઘિકારીશ્રી નો હોદ્દો :-", "R.B.S.K. M.O")
-                                    header_row("અઘિકારીશ્રી નું હેડક્વાર્ટર:-", "VISAVADAR")
-                                    header_row("પ્રાHEADQUARTER :-", "TALUKA HEALTH OFFICE")
-                                    pdf.ln(15)
-
-                                    # Table Header
-                                    pdf.set_font('Gujarati', '', 10)
-                                    pdf.set_fill_color(220, 220, 220)
-                                
-                                    col_widths = [30, 70, 75, 120, 80, 40, 130]
-                                    headers = ["ક્રમ", "તારીખ", "વાર", "મુલાકાત લીધેલ ગામનું નામ", "મુસા. નું વાહન", "કી.મી.", "કરવામાં આવેલ કામગીરી"]
-                                
-                                    for i, head in enumerate(headers):
-                                        pdf.cell(col_widths[i], 25, head, border=1, fill=True, align='C')
-                                    pdf.ln()
-
-                                    # Table Rows
-                                    pdf.set_font('Gujarati', '', 9)
-                                    for index, row in enumerate(df_pdf.itertuples(), start=1):
-                                        d_val = str(getattr(row, date_col, ''))
-                                        day_val = str(getattr(row, 'Day_Name', ''))
-                                        v_val = str(getattr(row, village_col, ''))
-                                    
-                                        # 🚀 FIX 2: Smart Auto-Fill for Activity Column
-                                        a_val = str(getattr(row, activity_col, '')).strip() if activity_col else ''
-                                        if a_val.lower() in ['', 'nan', 'none', 'null']:
-                                            a_val = "AW/SCHOOL VISIT"
-                                    
-                                        pdf.cell(col_widths[0], 20, str(index), border=1, align='C')
-                                        pdf.cell(col_widths[1], 20, d_val, border=1, align='C')
-                                        pdf.cell(col_widths[2], 20, day_val, border=1, align='C')
-                                        pdf.cell(col_widths[3], 20, v_val[:18], border=1, align='C') # Truncate long names
-                                        pdf.cell(col_widths[4], 20, "RBSK VEHICLE", border=1, align='C') 
-                                        pdf.cell(col_widths[5], 20, "0", border=1, align='C')
-                                        pdf.cell(col_widths[6], 20, a_val[:22], border=1, align='C')
-                                        pdf.ln()
-                                    
-                                    pdf.ln(15)
-                                
-                                    # ==========================================
-                                    # 🚀 NEW: SUMMARY & CERTIFICATE BLOCK
-                                    # ==========================================
-                                    pdf.set_font('Gujarati', '', 10)
-                                
-                                    col1_labels = [
-                                        "માસના કુલ દિવસો",
-                                        "ઓફીસ કામગીરીના દિવસો",
-                                        "પ્રવાસના દિવસો",
-                                        "બિન પગારી રજા/ contract break",
-                                        "ચૂકવવા પાત્ર પગાર નાં દિવસો"
-                                    ]
-                                    col2_labels = [
-                                        "જાહેર રજા",
-                                        "CL",
-                                        "SICK LEAVE",
-                                        "SPECIAL LEAVE",
-                                        "MATERNITY LEAVE"
-                                    ]
-                                
-                                    # Draw the two-column layout dynamically
-                                    for i in range(5):
-                                        pdf.cell(180, 20, col1_labels[i], border=0)
-                                        pdf.cell(60, 20, "__________", border=0)
-                                        pdf.cell(150, 20, col2_labels[i], border=0)
-                                        pdf.cell(60, 20, "__________", border=0)
-                                        pdf.ln()
-
-                                    pdf.ln(10)
-                                    pdf.set_font('Gujarati', '', 12)
-                                    pdf.cell(0, 20, "પ્રમાણપત્ર", align='C', ln=True)
-                                
-                                    pdf.set_font('Gujarati', '', 10)
-                                    cert_text = "આથી પ્રમાણપત્ર આપવામાં આવે છે કે, ઉક્ત ડાયરીમાં દર્શાવેલ કામગીરીના દિવસો, CL, SICK LEAVE, SPECIAL LEAVE, LEAVE WITHOUT PAY, તેમજ કરવાની થતી કામગીરી તેમના દ્વારા સંતોષ કારક રીતે કરવામાં આવેલ છે અને તેમની કામગીરી તથા તમામ રાજા ની નોંધ અત્રેની કચેરીના રેકોર્ડ / HRMS સાથે સુસંગત છે જેની ખાતરી બદલ આથી પ્રમાણપત્ર આપવામાં આવે છે."
-                                
-                                    # multi_cell handles wrapping natively so it doesn't push off the screen edge
-                                    pdf.multi_cell(0, 15, cert_text, align='J')
-                                    pdf.ln(30)
-                                
-                                    # Signature & Seal Injection Block
-                                    y = pdf.get_y()
-                                
-                                    seal_path = "SEAL.jpeg"
-                                    if os.path.exists(seal_path):
-                                        pdf.image(seal_path, x=80, y=y, w=50)
-                                
-                                    sign_path = "sign.jpg"
-                                    if os.path.exists(sign_path):
-                                        pdf.image(sign_path, x=420, y=y, w=70)
-                                    
-                                    pdf.set_font('Gujarati', '', 10)
-                                    pdf.text(80, y + 60, "RBSK SEAL")
-                                    pdf.text(420, y + 60, "કર્મચારી/અઘિકારીની સહી")
-
-                                    # Export
-                                    pdf_bytes = bytes(pdf.output())
-                                    b64 = base64.b64encode(pdf_bytes).decode()
-                                
-                                    st.success(f"✅ Tour Diary Generated for {selected_pdf_staff} ({start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')})!")
-                                    st.markdown(
-                                        f'<a href="data:application/pdf;base64,{b64}" download="Tour_Diary_{selected_pdf_staff}.pdf" '
-                                        f'style="display:block;padding:12px;background:#10b981;color:white;text-align:center;'
-                                        f'font-weight:bold;border-radius:6px;text-decoration:none;">'
-                                        f'⬇️ Download Official Tour Diary PDF</a>', 
-                                        unsafe_allow_html=True
-                                    )
-                        except Exception as e:
-                            st.error(f"🚨 Error generating PDF: {e}")
-                        
-                else:
-                    st.info("No tour plans have been saved yet! Click 'Refresh Data & Load Table' to load data.")
-            
-            st.divider()
-            st.markdown("##### ✅ Daily Check-list for MHT-1")
-            st.checkbox("Check weighing scale and height tape calibration")
-            st.checkbox("Ensure blank referral cards are printed (Backup)")
-            st.checkbox("Charge tablet/mobile to 100%")
+        render_tour_plan_tab(current_user, selected_team)
 
     with tab_review:
         if not _auth_can_view_state_review(current_user):
@@ -2839,6 +4204,39 @@ elif menu == "2. Child Screening":
                 st.error("No School Student data found.")
 
         if selected_inst != "-- Select --":
+            # Visit Briefing summary (shared Module 1 engine). Button-
+            # gated and fully guarded: it can never break screening.
+            try:
+                with st.expander("🔭 Visit Briefing (bird-view)"):
+                    if st.button("Show briefing for this institution",
+                                 key="m2_briefing_button"):
+                        _m2_village = ""
+                        for _vcol in ("VILLAGE", "Village"):
+                            if _vcol in filtered_children.columns and \
+                                    not filtered_children.empty:
+                                _m2_village = str(
+                                    filtered_children.iloc[0].get(
+                                        _vcol, "")).strip()
+                                break
+                        with st.spinner("Building visit briefing..."):
+                            st.session_state["m2_briefing_result"] = \
+                                _briefing_for_selection(
+                                    current_user, selected_team,
+                                    _m2_village,
+                                    selected_inst if category !=
+                                    "👶 Anganwadi" else "",
+                                    selected_inst if category ==
+                                    "👶 Anganwadi" else "")
+                            st.session_state["m2_briefing_inst"] = \
+                                selected_inst
+                    if st.session_state.get("m2_briefing_inst") == \
+                            selected_inst and st.session_state.get(
+                                "m2_briefing_result"):
+                        _render_briefing(
+                            st.session_state["m2_briefing_result"],
+                            compact=True)
+            except Exception as _brief_err:
+                st.caption(f"Visit Briefing unavailable: {_brief_err}")
             class_column = None
             if category != "👶 Anganwadi":
                 for col in filtered_children.columns:
