@@ -510,33 +510,8 @@ def render_header(title, subtitle, icon, bg_color):
     </div>
     """, unsafe_allow_html=True)
 
-def check_password():
-    if "role" not in st.session_state:
-        st.markdown("<br><br>", unsafe_allow_html=True)
-        render_header("RBSK Secure Access", "Please enter credentials to continue", "🔒", "#1e293b")
-        
-        pwd = st.text_input("Enter Password", type="password")
-        if st.button("Login"):
-            # Check for Main Admin Password
-            if pwd == st.secrets["password"]:
-                st.session_state["role"] = "Admin"
-                st.session_state["password_correct"] = True
-                st.rerun()
-            # Check for CMTC Assistant Password
-            elif "cmtc_password" in st.secrets and pwd == st.secrets["cmtc_password"]:
-                st.session_state["role"] = "CMTC"
-                st.session_state["password_correct"] = True
-                st.rerun()
-            else:
-                st.error("🚫 Incorrect Password.")
-        return False
-    return True
-
-if not check_password():
-    st.stop()
-
-# 🛡️ Get the current user's role
-current_role = st.session_state.get("role", "Admin")
+# Login gate is defined after the Sheet connection below
+# (auth_gate), because per-user login reads the app_users tab.
 
 # ==========================================
 # GLOBAL PDF ENGINE: OFFICIAL RBSK FORMAT
@@ -681,6 +656,670 @@ def sheet_write_with_retry(write_fn, description="sheet write"):
             )
             time.sleep(delays[attempt])
 
+# ==========================================
+# LOGIN FOUNDATION v1 (per-user username + PIN)
+# Users live in the "app_users" tab of the master Sheet; audit rows go
+# to "app_audit_log". PINs are stored ONLY as salted PBKDF2 hashes.
+# No TTL is added anywhere: sessions end only on Logout / browser close,
+# never mid-entry. Legacy shared passwords remain as emergency fallback
+# during rollout (set secret legacy_login_enabled = "false" to disable).
+# ==========================================
+import hashlib as _hashlib
+import hmac as _hmac
+import base64 as _base64
+import secrets as _secrets
+import uuid as _uuid
+
+AUTH_USERS_TAB = "app_users"
+AUTH_AUDIT_TAB = "app_audit_log"
+AUTH_USER_FIELDS = [
+    "username", "full_name", "role", "preset", "team", "pin_hash",
+    "must_change_pin", "active", "failed_attempts", "locked_until",
+    "last_login_at", "created_at", "updated_at",
+]
+AUTH_AUDIT_FIELDS = [
+    "timestamp_ist", "username", "full_name", "role", "preset", "team",
+    "session_id", "event", "module", "details",
+]
+AUTH_ACTIVITY_MODULE = "18. User Activity (Admin)"
+AUTH_ALL_MODULES = [
+    "1. Daily Tour Plan",
+    "2. Child Screening",
+    "3. 4D Defect Registry",
+    "4. Visual Analysis",
+    "5. HBNC Newborn Visit",
+    "6. Success Story Builder",
+    "7. Anemia Tracker",
+    "8. School Directory",
+    "9. Anganwadi Directory",
+    "10. Staff Directory",
+    "11. Annual FY Planner",
+    "12. Automated State Report",
+    "13. Offline Batch Sync",
+    "14. TECHO Entry Queue",
+    "15. Clinical & IFA Tracker",
+    "16. CMTC Inpatient Tracker",
+    "17. Village-Wise Analysis",
+]
+# Preset -> modules the preset may OPEN. Write/delete/export controls
+# inside modules are enforced module-by-module in phase 2; v1 blocks
+# module access + team switching and audits login/module use.
+AUTH_PRESET_MODULES = {
+    "Super Admin": AUTH_ALL_MODULES + [AUTH_ACTIVITY_MODULE],
+    "MO": [
+        "1. Daily Tour Plan", "2. Child Screening",
+        "3. 4D Defect Registry", "4. Visual Analysis",
+        "5. HBNC Newborn Visit", "7. Anemia Tracker",
+        "8. School Directory", "9. Anganwadi Directory",
+        "11. Annual FY Planner", "14. TECHO Entry Queue",
+        "15. Clinical & IFA Tracker", "17. Village-Wise Analysis",
+    ],
+    "ANM": [
+        "1. Daily Tour Plan", "2. Child Screening",
+        "5. HBNC Newborn Visit", "7. Anemia Tracker",
+        "9. Anganwadi Directory",
+    ],
+    "Pharmacist": [
+        "1. Daily Tour Plan", "2. Child Screening",
+        "7. Anemia Tracker", "8. School Directory",
+        "9. Anganwadi Directory", "15. Clinical & IFA Tracker",
+    ],
+    "CMTC": ["16. CMTC Inpatient Tracker"],
+    "THO": [
+        "1. Daily Tour Plan", "3. 4D Defect Registry",
+        "4. Visual Analysis", "7. Anemia Tracker",
+        "8. School Directory", "9. Anganwadi Directory",
+        "10. Staff Directory", "12. Automated State Report",
+        "17. Village-Wise Analysis",
+    ],
+    "Viewer": [
+        "1. Daily Tour Plan", "3. 4D Defect Registry",
+        "4. Visual Analysis", "7. Anemia Tracker",
+        "8. School Directory", "9. Anganwadi Directory",
+        "10. Staff Directory", "12. Automated State Report",
+        "17. Village-Wise Analysis",
+    ],
+}
+# Seed roster (no PINs here; temporary PINs are entered by Nihar at
+# setup time in the Admin Activity page / seed script, never in code).
+AUTH_SEED_USERS = [
+    ("nihar", "Nihar", "Super Admin", "Super Admin", "ALL"),
+    ("sushmita315", "Dr Sushmita", "Team Staff", "MO", "1240315"),
+    ("shobha315", "Shobha", "Team Staff", "ANM", "1240315"),
+    ("shruti309", "Dr Shruti", "Team Staff", "MO", "1240309"),
+    ("rinkal309", "Rinkal", "Team Staff", "Pharmacist", "1240309"),
+    ("vaishali309", "Vaishali", "Team Staff", "ANM", "1240309"),
+    ("priyanka", "Priyanka", "CMTC Staff", "CMTC", "CMTC"),
+    ("drbhesaniya", "Dr Bhesaniya", "THO", "THO", "ALL"),
+]
+_AUTH_IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+_AUTH_MAX_FAILURES = 5
+_AUTH_LOCK_MINUTES = 15
+_AUTH_PBKDF2_ITERATIONS = 200000
+
+
+def _auth_now_ist():
+    return datetime.datetime.now(_AUTH_IST)
+
+
+def _auth_now_str():
+    return _auth_now_ist().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _auth_hash_pin(pin, salt=None, iterations=_AUTH_PBKDF2_ITERATIONS):
+    """Salted PBKDF2-HMAC-SHA256 hash; plain PIN is never stored."""
+    if salt is None:
+        salt = _secrets.token_bytes(16)
+    digest = _hashlib.pbkdf2_hmac(
+        "sha256", str(pin).encode("utf-8"), salt, int(iterations))
+    return "pbkdf2_sha256${}${}${}".format(
+        int(iterations),
+        _base64.b64encode(salt).decode("ascii"),
+        _base64.b64encode(digest).decode("ascii"),
+    )
+
+
+def _auth_verify_pin(pin, stored):
+    try:
+        scheme, iterations, salt_b64, digest_b64 = str(stored).split("$")
+        if scheme != "pbkdf2_sha256":
+            return False
+        salt = _base64.b64decode(salt_b64)
+        expected = _base64.b64decode(digest_b64)
+        digest = _hashlib.pbkdf2_hmac(
+            "sha256", str(pin).encode("utf-8"), salt, int(iterations))
+        return _hmac.compare_digest(digest, expected)
+    except Exception:
+        return False
+
+
+def _auth_validate_new_pin(pin):
+    """Return an error string, or '' when the PIN is acceptable."""
+    pin = str(pin or "").strip()
+    if len(pin) != 6 or not pin.isdigit():
+        return "PIN must be exactly 6 digits. / PIN ૬ અંકનો હોવો જોઈએ."
+    if len(set(pin)) == 1 or pin in ("123456", "654321", "112233"):
+        return "PIN is too easy to guess. Choose another. / બીજો PIN પસંદ કરો."
+    return ""
+
+
+def _auth_truthy(value):
+    return str(value).strip().lower() in ("true", "yes", "1", "y")
+
+
+def _auth_allowed_modules(user):
+    if not user:
+        return []
+    return list(AUTH_PRESET_MODULES.get(str(user.get("preset", "")), []))
+
+
+def _auth_can_open(user, module):
+    return module in _auth_allowed_modules(user)
+
+
+def _auth_locked_team(user):
+    """'TEAM-1240315' style lock for team staff, else None (both teams)."""
+    team = str((user or {}).get("team", "")).strip()
+    if team in ("1240315", "1240309"):
+        return "TEAM-" + team
+    return None
+
+
+def _auth_can_switch_team(user):
+    return str((user or {}).get("preset", "")) in (
+        "Super Admin", "THO", "Viewer")
+
+
+def _auth_can_view_state_review(user):
+    return str((user or {}).get("preset", "")) in (
+        "Super Admin", "THO", "Viewer")
+
+
+def _auth_can_use_tour_plan(user):
+    return str((user or {}).get("preset", "")) not in ("THO", "Viewer")
+
+
+def _auth_legacy_role(user):
+    """Map to the old role names existing module code understands."""
+    preset = str((user or {}).get("preset", ""))
+    if preset == "Super Admin":
+        return "Admin"
+    if preset == "CMTC":
+        return "CMTC"
+    return preset or "Staff"
+
+
+def _auth_audit_row(user, session_id, event, module="", details="",
+                    timestamp=None):
+    user = user or {}
+    return [
+        timestamp or _auth_now_str(),
+        str(user.get("username", "")),
+        str(user.get("full_name", "")),
+        str(user.get("role", "")),
+        str(user.get("preset", "")),
+        str(user.get("team", "")),
+        str(session_id or ""),
+        str(event),
+        str(module or ""),
+        str(details or "")[:300],
+    ]
+
+
+def _auth_buffer_add(buffer, row, last_module=""):
+    """Append an audit row to the session buffer, deduping module opens.
+
+    Returns (buffer, last_module). Pure helper so it can be unit-tested
+    without Streamlit. Buffer is capped so a broken audit tab can never
+    grow session memory without bound.
+    """
+    buffer = list(buffer or [])
+    event = row[7] if len(row) > 7 else ""
+    module = row[8] if len(row) > 8 else ""
+    if event == "module_opened":
+        if module == last_module:
+            return buffer, last_module
+        last_module = module
+    buffer.append(row)
+    if len(buffer) > 200:
+        buffer = buffer[-200:]
+    return buffer, last_module
+
+
+def _auth_audit(event, module="", details="", user=None):
+    """Queue an audit event in session; never raises, never blocks work."""
+    try:
+        if user is None:
+            user = st.session_state.get("auth_user") or {}
+        session_id = st.session_state.get("auth_session_id", "")
+        row = _auth_audit_row(user, session_id, event, module, details)
+        buffer, last_module = _auth_buffer_add(
+            st.session_state.get("auth_audit_buffer", []), row,
+            st.session_state.get("auth_last_module", ""))
+        st.session_state["auth_audit_buffer"] = buffer
+        st.session_state["auth_last_module"] = last_module
+        if event in ("login_success", "login_failure", "logout",
+                     "pin_changed") or len(buffer) >= 10:
+            _auth_flush_audit()
+    except Exception:
+        pass
+
+
+def _auth_flush_audit():
+    """Batch-append buffered audit rows. Failure keeps the buffer (capped)
+    and is swallowed: audit must never block screening entry or saves."""
+    try:
+        buffer = st.session_state.get("auth_audit_buffer", [])
+        if not buffer:
+            return True
+        ws = get_spreadsheet().worksheet(AUTH_AUDIT_TAB)
+        ws.append_rows(buffer, value_input_option="RAW")
+        st.session_state["auth_audit_buffer"] = []
+        return True
+    except Exception:
+        return False
+
+
+def _auth_read_users():
+    """Return (users_by_username, error). Missing tab is a clear error,
+    not empty users, so bootstrap problems are visible to Admin."""
+    try:
+        ws = get_spreadsheet().worksheet(AUTH_USERS_TAB)
+        records = ws.get_all_records()
+    except Exception as e:
+        return None, str(e)
+    users = {}
+    for rec in records:
+        username = str(rec.get("username", "")).strip().lower()
+        if username:
+            rec = dict(rec)
+            rec["username"] = username
+            users[username] = rec
+    return users, None
+
+
+def _auth_update_user_fields(username, updates):
+    """Best-effort cell updates for one user row. Returns True/False."""
+    try:
+        ws = get_spreadsheet().worksheet(AUTH_USERS_TAB)
+        values = ws.get_all_values()
+        if not values:
+            return False
+        header = [str(h).strip() for h in values[0]]
+        col = {name: i + 1 for i, name in enumerate(header)}
+        row_idx = None
+        for i, row in enumerate(values[1:], start=2):
+            if row and str(row[0]).strip().lower() == username:
+                row_idx = i
+                break
+        if row_idx is None:
+            return False
+        cells = []
+        for field, value in updates.items():
+            if field in col:
+                cells.append(gspread.Cell(
+                    row=row_idx, col=col[field], value=str(value)))
+        if cells:
+            ws.update_cells(cells, value_input_option="RAW")
+        return True
+    except Exception:
+        return False
+
+
+def _auth_start_session(user, legacy=False):
+    clean = {
+        "username": str(user.get("username", "")),
+        "full_name": str(user.get("full_name", "")),
+        "role": str(user.get("role", "")),
+        "preset": str(user.get("preset", "")),
+        "team": str(user.get("team", "")),
+        "legacy": bool(legacy),
+        "must_change_pin": _auth_truthy(user.get("must_change_pin", "")),
+    }
+    st.session_state["auth_user"] = clean
+    st.session_state["role"] = _auth_legacy_role(clean)
+    st.session_state["password_correct"] = True
+    st.session_state["auth_session_id"] = _uuid.uuid4().hex[:16]
+    st.session_state["auth_last_module"] = ""
+    _auth_audit(
+        "login_success",
+        details="legacy_shared_password" if legacy else "username_pin",
+        user=clean)
+
+
+def _auth_try_login(username, pin):
+    """Attempt per-user login. Returns (ok, user_or_none, message)."""
+    username = str(username or "").strip().lower()
+    pin = str(pin or "").strip()
+    generic = ("Username or PIN is wrong. / "
+               "યુઝરનેમ અથવા PIN ખોટો છે.")
+    if not username or not pin:
+        return False, None, generic
+    users, error = _auth_read_users()
+    if users is None:
+        _auth_audit("login_failure",
+                    details="app_users_tab_unavailable",
+                    user={"username": username})
+        return False, None, (
+            "User list is not ready yet. Please inform Dr Nihar. / "
+            "યુઝર લિસ્ટ તૈયાર નથી, ડૉ. નિહારને જણાવો.")
+    user = users.get(username)
+    if user is None or not _auth_truthy(user.get("active", "TRUE")):
+        time.sleep(1)
+        _auth_audit("login_failure", details="unknown_or_inactive_user",
+                    user={"username": username})
+        return False, None, generic
+    locked_until = str(user.get("locked_until", "")).strip()
+    if locked_until:
+        try:
+            lock_dt = datetime.datetime.strptime(
+                locked_until, "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=_AUTH_IST)
+            if _auth_now_ist() < lock_dt:
+                _auth_audit("login_failure", details="locked",
+                            user=user)
+                return False, None, (
+                    "Too many wrong tries. Try again after some time, "
+                    "or inform Dr Nihar. / થોડા સમય પછી ફરી પ્રયત્ન કરો.")
+        except Exception:
+            pass
+    if not _auth_verify_pin(pin, user.get("pin_hash", "")):
+        try:
+            failures = int(float(user.get("failed_attempts") or 0)) + 1
+        except Exception:
+            failures = 1
+        updates = {"failed_attempts": failures,
+                   "updated_at": _auth_now_str()}
+        if failures >= _AUTH_MAX_FAILURES:
+            updates["locked_until"] = (
+                _auth_now_ist() + datetime.timedelta(
+                    minutes=_AUTH_LOCK_MINUTES)).strftime(
+                        "%Y-%m-%d %H:%M:%S")
+        _auth_update_user_fields(username, updates)
+        time.sleep(1)
+        _auth_audit("login_failure", details="wrong_pin", user=user)
+        return False, None, generic
+    _auth_update_user_fields(username, {
+        "failed_attempts": 0, "locked_until": "",
+        "last_login_at": _auth_now_str(), "updated_at": _auth_now_str(),
+    })
+    return True, user, ""
+
+
+def _auth_legacy_enabled():
+    try:
+        return str(st.secrets.get(
+            "legacy_login_enabled", "true")).strip().lower() not in (
+                "false", "0", "no")
+    except Exception:
+        return True
+
+
+def _auth_change_pin_screen(user):
+    st.markdown("<br><br>", unsafe_allow_html=True)
+    render_header("Set Your New PIN", "First login: choose your own PIN",
+                  "🔑", "#1e293b")
+    st.info(
+        "Choose a new 6-digit PIN that only you know. / "
+        "તમારો પોતાનો ૬ અંકનો નવો PIN પસંદ કરો.")
+    new_pin = st.text_input("New 6-digit PIN / નવો PIN", type="password",
+                            max_chars=6, key="auth_new_pin")
+    confirm_pin = st.text_input(
+        "Type new PIN again / PIN ફરી લખો", type="password",
+        max_chars=6, key="auth_confirm_pin")
+    if st.button("💾 Save New PIN / PIN સાચવો", type="primary",
+                 use_container_width=True):
+        error = _auth_validate_new_pin(new_pin)
+        if error:
+            st.error(error)
+        elif str(new_pin).strip() != str(confirm_pin).strip():
+            st.error("Both PINs do not match. / બંને PIN સરખા નથી.")
+        else:
+            ok = _auth_update_user_fields(user["username"], {
+                "pin_hash": _auth_hash_pin(str(new_pin).strip()),
+                "must_change_pin": "FALSE", "failed_attempts": 0,
+                "locked_until": "", "updated_at": _auth_now_str(),
+            })
+            if not ok:
+                st.error(
+                    "PIN could not be saved. Please try again or "
+                    "inform Dr Nihar.")
+            else:
+                user = dict(user)
+                user["must_change_pin"] = False
+                st.session_state["auth_user"] = user
+                _auth_audit("pin_changed", user=user)
+                st.success("PIN saved. Welcome! / PIN સાચવાઈ ગયો.")
+                time.sleep(0.5)
+                st.rerun()
+
+
+def auth_gate():
+    """Login gate. Returns True only when a user may enter the app."""
+    user = st.session_state.get("auth_user")
+    if user:
+        if user.get("must_change_pin"):
+            _auth_change_pin_screen(user)
+            return False
+        return True
+    st.markdown("<br><br>", unsafe_allow_html=True)
+    render_header("RBSK Secure Access",
+                  "Login with your username and PIN", "🔒", "#1e293b")
+    st.info(
+        "Type your username and 6-digit PIN, then press Login. / "
+        "તમારું યુઝરનેમ અને ૬ અંકનો PIN લખીને Login દબાવો. "
+        "PIN ભૂલી ગયા હો તો ડૉ. નિહારને જણાવો.")
+    username = st.text_input(
+        "Username / યુઝરનેમ", key="auth_username",
+        placeholder="example: shobha315")
+    pin = st.text_input(
+        "6-digit PIN / PIN", type="password", max_chars=6,
+        key="auth_pin", placeholder="******",
+        help="Tap the eye icon to see the PIN while typing.")
+    if st.button("🔓 Login / લોગિન", type="primary",
+                 use_container_width=True):
+        ok, found_user, message = _auth_try_login(username, pin)
+        if ok:
+            _auth_start_session(found_user)
+            st.rerun()
+        else:
+            st.error("🚫 " + message)
+    if _auth_legacy_enabled():
+        with st.expander("Emergency login (old shared password)"):
+            st.caption(
+                "Only during rollout if personal login fails. "
+                "This use is recorded in the audit log.")
+            legacy_pwd = st.text_input(
+                "Old shared password", type="password",
+                key="auth_legacy_pwd")
+            if st.button("Emergency Login", use_container_width=True):
+                admin_pwd = None
+                cmtc_pwd = None
+                try:
+                    admin_pwd = st.secrets.get("password")
+                    cmtc_pwd = st.secrets.get("cmtc_password")
+                except Exception:
+                    pass
+                if admin_pwd and _hmac.compare_digest(
+                        str(legacy_pwd), str(admin_pwd)):
+                    _auth_start_session({
+                        "username": "legacy-admin",
+                        "full_name": "Legacy Admin (shared password)",
+                        "role": "Super Admin", "preset": "Super Admin",
+                        "team": "ALL",
+                    }, legacy=True)
+                    st.rerun()
+                elif cmtc_pwd and _hmac.compare_digest(
+                        str(legacy_pwd), str(cmtc_pwd)):
+                    _auth_start_session({
+                        "username": "legacy-cmtc",
+                        "full_name": "Legacy CMTC (shared password)",
+                        "role": "CMTC Staff", "preset": "CMTC",
+                        "team": "CMTC",
+                    }, legacy=True)
+                    st.rerun()
+                else:
+                    time.sleep(1)
+                    _auth_audit(
+                        "login_failure",
+                        details="legacy_wrong_password",
+                        user={"username": "legacy"})
+                    st.error("🚫 Incorrect password.")
+    return False
+
+
+def _auth_ensure_tabs():
+    """Create app_users / app_audit_log tabs with headers if missing.
+    Called only from the Super Admin setup button, never automatically."""
+    created = []
+    sheet = get_spreadsheet()
+    titles = [ws.title for ws in sheet.worksheets()]
+    if AUTH_USERS_TAB not in titles:
+        ws = sheet.add_worksheet(title=AUTH_USERS_TAB, rows=100, cols=13)
+        ws.update(range_name="A1", values=[AUTH_USER_FIELDS],
+                  value_input_option="RAW")
+        created.append(AUTH_USERS_TAB)
+    if AUTH_AUDIT_TAB not in titles:
+        ws = sheet.add_worksheet(title=AUTH_AUDIT_TAB, rows=5000, cols=10)
+        ws.update(range_name="A1", values=[AUTH_AUDIT_FIELDS],
+                  value_input_option="RAW")
+        created.append(AUTH_AUDIT_TAB)
+    return created
+
+
+def _auth_seed_users(temp_pins, reset_existing=False):
+    """Create/update seed users with temporary PINs entered by Nihar.
+    Returns (created, reset, skipped) username lists."""
+    users, error = _auth_read_users()
+    if users is None:
+        raise RuntimeError(
+            "app_users tab not found. Create tabs first. " + str(error))
+    ws = get_spreadsheet().worksheet(AUTH_USERS_TAB)
+    created, reset, skipped = [], [], []
+    now = _auth_now_str()
+    for username, full_name, role, preset, team in AUTH_SEED_USERS:
+        pin = str(temp_pins.get(username, "")).strip()
+        if not pin:
+            skipped.append(username)
+            continue
+        error = _auth_validate_new_pin(pin)
+        if error:
+            raise ValueError(f"{username}: {error}")
+        if username in users and not reset_existing:
+            skipped.append(username)
+            continue
+        if username in users:
+            ok = _auth_update_user_fields(username, {
+                "full_name": full_name, "role": role, "preset": preset,
+                "team": team, "pin_hash": _auth_hash_pin(pin),
+                "must_change_pin": "TRUE", "active": "TRUE",
+                "failed_attempts": 0, "locked_until": "",
+                "updated_at": now,
+            })
+            (reset if ok else skipped).append(username)
+        else:
+            ws.append_row([
+                username, full_name, role, preset, team,
+                _auth_hash_pin(pin), "TRUE", "TRUE", 0, "", "",
+                now, now,
+            ], value_input_option="RAW")
+            created.append(username)
+    return created, reset, skipped
+
+
+def render_user_activity():
+    """Super Admin only: basic activity view + first-time user setup."""
+    render_header("User Activity", "Who logged in and what was opened",
+                  "👥", "#1e293b")
+    st.subheader("🛠️ First-time setup (Super Admin)")
+    st.caption(
+        "Step 1: create the app_users and app_audit_log tabs. "
+        "Step 2: type a temporary 6-digit PIN for each person and save. "
+        "Share each PIN privately; staff must change it on first login. "
+        "Existing users are skipped unless reset is ticked.")
+    if st.button("1️⃣ Create app_users + app_audit_log tabs"):
+        try:
+            created = _auth_ensure_tabs()
+            if created:
+                st.success("Created tabs: " + ", ".join(created))
+            else:
+                st.info("Both tabs already exist. Nothing changed.")
+        except Exception as e:
+            st.error(f"Could not create tabs: {e}")
+    temp_pins = {}
+    for username, full_name, role, preset, team in AUTH_SEED_USERS:
+        temp_pins[username] = st.text_input(
+            f"Temporary PIN for {full_name} ({username}, {preset}, "
+            f"team {team})",
+            type="password", max_chars=6, key=f"seed_pin_{username}")
+    reset_existing = st.checkbox(
+        "Reset PIN for users who already exist (use only for forgot PIN)")
+    if st.button("2️⃣ Save users with temporary PINs", type="primary"):
+        try:
+            created, reset, skipped = _auth_seed_users(
+                temp_pins, reset_existing=reset_existing)
+            st.success(
+                f"Created: {created or 'none'} | "
+                f"Reset: {reset or 'none'} | "
+                f"Skipped: {skipped or 'none'}")
+            _auth_audit(
+                "users_seeded",
+                details=f"created={created};reset={reset}")
+            _auth_flush_audit()
+        except Exception as e:
+            st.error(f"Could not save users: {e}")
+    st.divider()
+    st.subheader("📊 Recent activity")
+    _auth_flush_audit()
+    try:
+        values = get_spreadsheet().worksheet(
+            AUTH_AUDIT_TAB).get_all_values()
+    except Exception:
+        st.info(
+            "app_audit_log tab not found yet. Create tabs above; "
+            "activity will appear after logins.")
+        return
+    if len(values) < 2:
+        st.info("No activity recorded yet.")
+        return
+    header = [str(h).strip() for h in values[0]]
+    rows = values[1:][-5000:]
+    df = pd.DataFrame(rows, columns=header[:len(rows[0])])
+    for col in AUTH_AUDIT_FIELDS:
+        if col not in df.columns:
+            df[col] = ""
+    today = _auth_now_ist().strftime("%Y-%m-%d")
+    today_df = df[df["timestamp_ist"].astype(str).str.startswith(today)]
+    logins_today = today_df[today_df["event"] == "login_success"]
+    failed = df[df["event"] == "login_failure"]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Logins today", len(logins_today))
+    c2.metric("Users active today",
+              logins_today["username"].nunique() if len(logins_today) else 0)
+    c3.metric("Failed logins (recent)", len(failed))
+    st.markdown("#### Last login per user")
+    success = df[df["event"] == "login_success"]
+    if not success.empty:
+        last_login = (success.sort_values("timestamp_ist")
+                      .groupby("username", as_index=False)
+                      .tail(1)[["username", "full_name", "preset",
+                                "team", "timestamp_ist", "details"]]
+                      .sort_values("timestamp_ist", ascending=False))
+        st.dataframe(last_login, use_container_width=True)
+    else:
+        st.info("No successful logins recorded yet.")
+    st.markdown("#### Modules opened (recent)")
+    opened = df[df["event"] == "module_opened"]
+    if not opened.empty:
+        counts = (opened["module"].value_counts()
+                  .rename_axis("module").reset_index(name="opens"))
+        st.dataframe(counts, use_container_width=True)
+    else:
+        st.info("No module opens recorded yet.")
+    st.markdown("#### Recent events")
+    st.dataframe(df.tail(100).iloc[::-1], use_container_width=True)
+
+
 # Tabs whose code depends on a TEAM-like column (team filtering).
 _TEAM_COLUMN_TABS = {"df_aw_master", "df_all_students"}
 
@@ -761,6 +1400,7 @@ MODULE_TABS = {
     "15. Clinical & IFA Tracker": ("df_aw_master", "df_all_students"),
     "16. CMTC Inpatient Tracker": (),
     "17. Village-Wise Analysis": ("df_aw_master", "df_all_students"),
+    "18. User Activity (Admin)": (),
 }
 
 @st.cache_data(max_entries=6)
@@ -798,6 +1438,13 @@ except Exception as e:
     else:
         st.error(f"An error occurred while loading data: {e}")
         st.stop()
+
+# Login gate: per-user username + PIN (legacy shared password is
+# emergency fallback only). Nothing below renders before login.
+if not auth_gate():
+    st.stop()
+current_user = st.session_state.get("auth_user", {})
+current_role = _auth_legacy_role(current_user)
 
 # Globals start empty and are filled by load_module_data() below, after
 # the sidebar menu choice is known. df_aw / df_students are the
@@ -849,7 +1496,7 @@ def clear_module_caches(menu_choice):
 
 def load_module_data(menu_choice):
     """Load only the worksheets the selected module needs, then apply
-    the sidebar team filter to the alias frames (Admin only)."""
+    the selected/locked team filter to the alias frames."""
     global df_4d, df_directory, df_aw_contacts, df_staff
     global df_aw_master, df_all_students, df_q_perf, df_q_loc
     global df_q_demo, df_team_4d, df_aw, df_students, df_schools
@@ -868,7 +1515,7 @@ def load_module_data(menu_choice):
     df_aw = df_aw_master
     df_students = df_all_students
     df_schools = df_directory
-    if current_role == "Admin" and selected_team != "District Admin (All Teams)":
+    if selected_team in ("TEAM-1240315", "TEAM-1240309"):
         try:
             if not df_aw.empty:
                 team_col_aw = [c for c in df_aw.columns if 'team' in str(c).strip().lower()][0]
@@ -880,93 +1527,86 @@ def load_module_data(menu_choice):
             st.sidebar.error("⚠️ Could not find the 'TEAM' column in one of the master sheets. Please check your Google Sheet headers!")
 
 # ==========================================
-# 🌍 DISTRICT COMMAND & SIDEBAR NAVIGATION
+# SIDEBAR NAVIGATION (login foundation v1)
+# Menu is filtered by preset; the selected module is re-checked in
+# code below, so hiding a menu item is not the only protection.
+# Team staff are locked to their team; Super Admin / THO / Viewer
+# may switch teams. Manual Sync behaviour is unchanged, no TTL.
 # ==========================================
 
-if current_role == "Admin":
-    st.sidebar.header("🌍 District Command")
+@st.cache_data(max_entries=1)
+def get_today_stats():
+    try:
+        today_str = str(datetime.date.today())
+        aw_df, sch_df, _ = get_daily_logs()
 
-    team_options = ["TEAM-1240315", "TEAM-1240309", "District Admin (All Teams)"]
-    selected_team = st.sidebar.selectbox("🏥 Select Active Team:", team_options)
-    st.sidebar.divider()
+        def count_today(df):
+            if df.empty: return 0
+            date_col = next((c for c in df.columns if 'date' in str(c).lower()), None)
+            if not date_col: return 0
+            return len(df[df[date_col].astype(str).str.contains(today_str)])
 
-    # Team filtering of df_aw/df_students happens in load_module_data(),
-    # once the selected module (and its worksheets) is known.
+        return count_today(aw_df) + count_today(sch_df)
+    except Exception as e:
+        _report_load_error("today_stats", "Screened Today counter", str(e))
+        return 0
 
-    @st.cache_data(max_entries=1)
-    def get_today_stats():
-        try:
-            today_str = str(datetime.date.today())
-            aw_df, sch_df, _ = get_daily_logs()
-            
-            def count_today(df):
-                if df.empty: return 0
-                date_col = next((c for c in df.columns if 'date' in str(c).lower()), None)
-                if not date_col: return 0
-                return len(df[df[date_col].astype(str).str.contains(today_str)])
-                
-            return count_today(aw_df) + count_today(sch_df)
-        except Exception as e:
-            _report_load_error("today_stats", "Screened Today counter", str(e))
-            return 0
+st.sidebar.markdown("### 🏛️ RBSK Team Portal")
+st.sidebar.write(
+    f"👤 **{current_user.get('full_name', '')}** "
+    f"({current_user.get('username', '')})")
+st.sidebar.write(
+    f"Role: {current_user.get('preset', '')} | "
+    f"Team: {current_user.get('team', '')}")
+if current_user.get("legacy"):
+    st.sidebar.warning(
+        "⚠️ Emergency shared-password login. "
+        "Please use personal login.")
+st.sidebar.divider()
 
-    st.sidebar.markdown("### 🏛️ RBSK Team Portal")
-    st.sidebar.write("Team: Visavadar MHT-1240315")
-    st.sidebar.divider()
-    
-    # 🚀 FIX 2: THE MANUAL SYNC BUTTON 
-    if st.sidebar.button("🔄 Sync Latest Cloud Data", type="primary", use_container_width=True):
-        clear_module_caches(st.session_state.get("_last_menu", "1. Daily Tour Plan"))
-        st.toast("✅ Current module data synced!", icon="🔄")
-        time.sleep(0.5)
-        st.rerun()
-        
-    st.sidebar.divider()
-    
-    st.sidebar.title("🩺 RBSK Menu")
-    st.sidebar.write("Dr. Workspace")
+_locked_team = _auth_locked_team(current_user)
+if _auth_can_switch_team(current_user):
+    team_options = ["TEAM-1240315", "TEAM-1240309",
+                    "District Admin (All Teams)"]
+    selected_team = st.sidebar.selectbox(
+        "🏥 Select Active Team:", team_options, index=2)
+elif _locked_team:
+    selected_team = _locked_team
+    st.sidebar.info(f"🏥 Your team: {_locked_team} (locked)")
+else:
+    selected_team = str(current_user.get("team", ""))
+st.sidebar.divider()
 
-    # Filled after the menu choice below; placeholder keeps the counter
-    # in its usual sidebar position.
-    today_stats_placeholder = st.sidebar.empty()
+if st.sidebar.button("🔄 Sync Latest Cloud Data", type="primary",
+                     use_container_width=True):
+    clear_module_caches(
+        st.session_state.get("_last_menu", "1. Daily Tour Plan"))
+    st.toast("✅ Current module data synced!", icon="🔄")
+    time.sleep(0.5)
+    st.rerun()
 
-    menu_options = [
-        "1. Daily Tour Plan", 
-        "2. Child Screening", 
-        "3. 4D Defect Registry", 
-        "4. Visual Analysis", 
-        "5. HBNC Newborn Visit", 
-        "6. Success Story Builder",
-        "7. Anemia Tracker",
-        "8. School Directory",
-        "9. Anganwadi Directory",
-        "10. Staff Directory",
-        "11. Annual FY Planner",
-        "12. Automated State Report",
-        "13. Offline Batch Sync",
-        "14. TECHO Entry Queue",
-        "15. Clinical & IFA Tracker",
-        "16. CMTC Inpatient Tracker",
-        "17. Village-Wise Analysis"
-    ]
+st.sidebar.divider()
+st.sidebar.title("🩺 RBSK Menu")
 
-elif current_role == "CMTC":
-    st.sidebar.markdown("### 🏥 CMTC Ward Portal")
-    st.sidebar.write("Inpatient Management")
-    st.sidebar.divider()
-    
-    if st.sidebar.button("🔄 Sync Latest Cloud Data", type="primary", use_container_width=True):
-        clear_module_caches("16. CMTC Inpatient Tracker")
-        st.rerun()
-        
-    st.sidebar.divider()
-    
-    menu_options = [
-        "16. CMTC Inpatient Tracker"
-    ]
+# Filled after the menu choice below; placeholder keeps the counter
+# in its usual sidebar position. CMTC keeps its old light sidebar.
+today_stats_placeholder = (
+    st.sidebar.empty()
+    if current_user.get("preset") != "CMTC" else None)
+
+menu_options = _auth_allowed_modules(current_user)
+if not menu_options:
+    st.error("No modules are assigned to your account. "
+             "Please inform Dr Nihar.")
+    st.stop()
 
 menu = st.sidebar.radio("Go to:", menu_options)
+if not _auth_can_open(current_user, menu):
+    st.error("🚫 You do not have access to this module.")
+    st.stop()
 st.session_state["_last_menu"] = menu
+_auth_audit("module_opened", module=menu)
+_auth_flush_audit()
 
 # Lazy-load: fetch only this module's worksheets (CMTC: none of the
 # boot tabs; Module 16 fetches cmtc_admissions itself).
@@ -985,9 +1625,20 @@ if today_stats_placeholder is not None:
 
 st.sidebar.markdown("---")
 if st.sidebar.button("🔓 Logout"):
-    for key in st.session_state.keys():
+    _auth_audit("logout", module=menu)
+    _auth_flush_audit()
+    for key in list(st.session_state.keys()):
         del st.session_state[key]
     st.rerun()
+# ==========================================
+# MODULE 18: USER ACTIVITY (Super Admin only, login foundation v1)
+# ==========================================
+if menu == AUTH_ACTIVITY_MODULE:
+    if current_user.get("preset") != "Super Admin":
+        st.error("🚫 Admin only.")
+        st.stop()
+    render_user_activity()
+
 # ==========================================
 # MODULE 1: THE EXECUTIVE DASHBOARD & TOUR PLAN
 # ==========================================
@@ -998,246 +1649,254 @@ elif menu == "1. Daily Tour Plan":
     tab_tour, tab_review = st.tabs(["📅 Daily Tour Plan", "🏆 State Review Dashboard"])
 
     with tab_tour:
-        st.markdown("#### 🗺️ Manage Daily Tour Plan")
+        if not _auth_can_use_tour_plan(current_user):
+            st.info("View-only access: Daily Tour Plan entry is disabled for your role. Open the State Review Dashboard tab.")
+        else:
+            st.markdown("#### 🗺️ Manage Daily Tour Plan")
         
-        with st.form("add_tour_form"):
-            st.write("**📌 Enter Today's Target Locations**")
-            c1, c2 = st.columns(2)
-            with c1:
-                staff_name = st.selectbox("Select Staff Name", ["Dr. Nihar", "Dr. Sushmita", "Dr.Shruti", "Shobhaben", "Rinkalben", "Vaishaliben"])
-                tour_date = st.date_input("Tour Date")
-                tour_village = st.text_input("Village/City Name")
-            with c2:
-                tour_school = st.text_input("Target School (Optional)")
-                tour_awc = st.text_input("Target Anganwadi (Optional)")
-                tour_activity = st.text_input("Field Activity (Optional)")
+            with st.form("add_tour_form"):
+                st.write("**📌 Enter Today's Target Locations**")
+                c1, c2 = st.columns(2)
+                with c1:
+                    staff_name = st.selectbox("Select Staff Name", ["Dr. Nihar", "Dr. Sushmita", "Dr.Shruti", "Shobhaben", "Rinkalben", "Vaishaliben"])
+                    tour_date = st.date_input("Tour Date")
+                    tour_village = st.text_input("Village/City Name")
+                with c2:
+                    tour_school = st.text_input("Target School (Optional)")
+                    tour_awc = st.text_input("Target Anganwadi (Optional)")
+                    tour_activity = st.text_input("Field Activity (Optional)")
             
-            submit_tour = st.form_submit_button("💾 Save Tour Plan")
+                submit_tour = st.form_submit_button("💾 Save Tour Plan")
             
-            if submit_tour:
+                if submit_tour:
+                    try:
+                        tour_sheet = spreadsheet.worksheet("tour_plans")
+                        date_str = tour_date.strftime("%d-%m-%Y")
+                        tour_sheet.append_row([staff_name, date_str, tour_village, tour_school, tour_awc, tour_activity])
+                        st.toast(f"✅ Tour Plan for {tour_village} saved!", icon="🎉")
+                    except Exception as e:
+                        st.error(f"❌ Could not save! Error: {e}")
+
+            st.write("---")
+            st.subheader("📅 Live Tour Plan Preview")
+
+            if st.button("🔄 Refresh Data & Load Table"):
                 try:
                     tour_sheet = spreadsheet.worksheet("tour_plans")
-                    date_str = tour_date.strftime("%d-%m-%Y")
-                    tour_sheet.append_row([staff_name, date_str, tour_village, tour_school, tour_awc, tour_activity])
-                    st.toast(f"✅ Tour Plan for {tour_village} saved!", icon="🎉")
+                    st.session_state.tour_data = tour_sheet.get_all_records()
                 except Exception as e:
-                    st.error(f"❌ Could not save! Error: {e}")
+                    st.error(f"❌ Could not load the table. Error: {e}")
 
-        st.write("---")
-        st.subheader("📅 Live Tour Plan Preview")
-
-        if st.button("🔄 Refresh Data & Load Table"):
-            try:
-                tour_sheet = spreadsheet.worksheet("tour_plans")
-                st.session_state.tour_data = tour_sheet.get_all_records()
-            except Exception as e:
-                st.error(f"❌ Could not load the table. Error: {e}")
-
-        if "tour_data" in st.session_state and st.session_state.tour_data:
-            df_tour = pd.DataFrame(st.session_state.tour_data)
+            if "tour_data" in st.session_state and st.session_state.tour_data:
+                df_tour = pd.DataFrame(st.session_state.tour_data)
             
-            search_word = st.text_input("🔍 Search for a Staff Name, Village, or Date:")
-            if search_word:
-                df_tour_display = df_tour[df_tour.astype(str).apply(lambda col: col.str.contains(search_word, case=False)).any(axis=1)]
-            else:
-                df_tour_display = df_tour
-            st.dataframe(df_tour_display, use_container_width=True)
-            
-            # ==========================================
-            # 🚀 GUJARATI MONTHLY DIARY GENERATOR
-            # ==========================================
-            st.divider()
-            st.markdown("#### 🖨️ Auto-Generate Monthly Tour Diary (Gujarati PDF)")
-            st.info("Select a staff member and a DATE RANGE to generate their official tour diary PDF.")
-            
-            # Adaptive column naming
-            name_col = 'name' if 'name' in df_tour.columns else df_tour.columns[0]
-            date_col = 'Date' if 'Date' in df_tour.columns else df_tour.columns[1]
-            village_col = 'Village' if 'Village' in df_tour.columns else df_tour.columns[2]
-            activity_col = 'tour_activity' if 'tour_activity' in df_tour.columns else (df_tour.columns[5] if len(df_tour.columns) > 5 else None)
-
-            pdf_c1, pdf_c2, pdf_c3 = st.columns(3)
-            with pdf_c1:
-                unique_staff = sorted([str(x) for x in df_tour[name_col].dropna().unique()])
-                selected_pdf_staff = st.selectbox("Select Team Member for PDF:", unique_staff)
-            with pdf_c2:
-                import datetime
-                current_month = datetime.datetime.now().strftime("%B %Y").upper()
-                selected_month_str = st.text_input("Report Month Title:", value=current_month)
-            with pdf_c3:
-                # 🚀 FIX 1: New Date Range Selector!
-                today = datetime.date.today()
-                first_day = today.replace(day=1)
-                date_range = st.date_input("Select Date Range (Start - End):", [first_day, today])
-            
-            if st.button("📄 Generate Gujarati Monthly Diary PDF", type="primary"):
-                if len(date_range) != 2:
-                    st.warning("⚠️ Please select BOTH a start date and an end date!")
+                search_word = st.text_input("🔍 Search for a Staff Name, Village, or Date:")
+                if search_word:
+                    df_tour_display = df_tour[df_tour.astype(str).apply(lambda col: col.str.contains(search_word, case=False)).any(axis=1)]
                 else:
-                    try:
-                        import os
-                        from fpdf import FPDF
-                        import base64
-                        
-                        if not os.path.exists("NotoSansGujarati-Regular.ttf"):
-                            st.error("🚨 CRITICAL: 'NotoSansGujarati-Regular.ttf' Font Missing from GitHub!")
-                        else:
-                            # 1. Filter Data for selected staff member
-                            df_pdf = df_tour[df_tour[name_col].astype(str) == selected_pdf_staff].copy()
-                            
-                            # 2. Parse dates for sorting and assigning Days of the Week
-                            df_pdf['Parsed_Date'] = pd.to_datetime(df_pdf[date_col], errors='coerce', dayfirst=True)
-                            
-                            # 🚀 APPLY DATE RANGE FILTER
-                            start_date, end_date = date_range
-                            mask = (df_pdf['Parsed_Date'].dt.date >= start_date) & (df_pdf['Parsed_Date'].dt.date <= end_date)
-                            df_pdf = df_pdf.loc[mask]
-                            
-                            if df_pdf.empty:
-                                st.warning(f"No tour data found for {selected_pdf_staff} between {start_date.strftime('%d-%m-%Y')} and {end_date.strftime('%d-%m-%Y')}.")
-                            else:
-                                df_pdf = df_pdf.sort_values(by='Parsed_Date')
-                                df_pdf['Day_Name'] = df_pdf['Parsed_Date'].dt.strftime('%A').str.upper()
-                                df_pdf['Day_Name'] = df_pdf['Day_Name'].fillna('')
-                                
-                                # 3. Setup FPDF2
-                                pdf = FPDF(unit='pt', format='A4')
-                                pdf.add_page()
-                                pdf.add_font('Gujarati', '', 'NotoSansGujarati-Regular.ttf')
-                                
-                                # Header Title
-                                pdf.set_font('Gujarati', '', 14)
-                                pdf.cell(0, 20, "TOUR ડાયરી/મંથલી કામગીરી (એન.એચ.એમ)", align='C', ln=True)
-                                
-                                pdf.set_font('Gujarati', '', 11)
-                                pdf.cell(0, 15, f"માહે : {selected_month_str}", align='R', ln=True)
-                                pdf.ln(10)
-
-                                def header_row(label, value):
-                                    pdf.set_font('Gujarati', '', 11)
-                                    pdf.cell(200, 15, label, border=0)
-                                    pdf.set_font('Helvetica', 'B', 11) 
-                                    pdf.cell(200, 15, str(value).upper(), border=0, ln=True)
-
-                                header_row("અઘિકારીશ્રી નું નામ :-", selected_pdf_staff)
-                                header_row("અઘિકારીશ્રી નો હોદ્દો :-", "R.B.S.K. M.O")
-                                header_row("અઘિકારીશ્રી નું હેડક્વાર્ટર:-", "VISAVADAR")
-                                header_row("પ્રાHEADQUARTER :-", "TALUKA HEALTH OFFICE")
-                                pdf.ln(15)
-
-                                # Table Header
-                                pdf.set_font('Gujarati', '', 10)
-                                pdf.set_fill_color(220, 220, 220)
-                                
-                                col_widths = [30, 70, 75, 120, 80, 40, 130]
-                                headers = ["ક્રમ", "તારીખ", "વાર", "મુલાકાત લીધેલ ગામનું નામ", "મુસા. નું વાહન", "કી.મી.", "કરવામાં આવેલ કામગીરી"]
-                                
-                                for i, head in enumerate(headers):
-                                    pdf.cell(col_widths[i], 25, head, border=1, fill=True, align='C')
-                                pdf.ln()
-
-                                # Table Rows
-                                pdf.set_font('Gujarati', '', 9)
-                                for index, row in enumerate(df_pdf.itertuples(), start=1):
-                                    d_val = str(getattr(row, date_col, ''))
-                                    day_val = str(getattr(row, 'Day_Name', ''))
-                                    v_val = str(getattr(row, village_col, ''))
-                                    
-                                    # 🚀 FIX 2: Smart Auto-Fill for Activity Column
-                                    a_val = str(getattr(row, activity_col, '')).strip() if activity_col else ''
-                                    if a_val.lower() in ['', 'nan', 'none', 'null']:
-                                        a_val = "AW/SCHOOL VISIT"
-                                    
-                                    pdf.cell(col_widths[0], 20, str(index), border=1, align='C')
-                                    pdf.cell(col_widths[1], 20, d_val, border=1, align='C')
-                                    pdf.cell(col_widths[2], 20, day_val, border=1, align='C')
-                                    pdf.cell(col_widths[3], 20, v_val[:18], border=1, align='C') # Truncate long names
-                                    pdf.cell(col_widths[4], 20, "RBSK VEHICLE", border=1, align='C') 
-                                    pdf.cell(col_widths[5], 20, "0", border=1, align='C')
-                                    pdf.cell(col_widths[6], 20, a_val[:22], border=1, align='C')
-                                    pdf.ln()
-                                    
-                                pdf.ln(15)
-                                
-                                # ==========================================
-                                # 🚀 NEW: SUMMARY & CERTIFICATE BLOCK
-                                # ==========================================
-                                pdf.set_font('Gujarati', '', 10)
-                                
-                                col1_labels = [
-                                    "માસના કુલ દિવસો",
-                                    "ઓફીસ કામગીરીના દિવસો",
-                                    "પ્રવાસના દિવસો",
-                                    "બિન પગારી રજા/ contract break",
-                                    "ચૂકવવા પાત્ર પગાર નાં દિવસો"
-                                ]
-                                col2_labels = [
-                                    "જાહેર રજા",
-                                    "CL",
-                                    "SICK LEAVE",
-                                    "SPECIAL LEAVE",
-                                    "MATERNITY LEAVE"
-                                ]
-                                
-                                # Draw the two-column layout dynamically
-                                for i in range(5):
-                                    pdf.cell(180, 20, col1_labels[i], border=0)
-                                    pdf.cell(60, 20, "__________", border=0)
-                                    pdf.cell(150, 20, col2_labels[i], border=0)
-                                    pdf.cell(60, 20, "__________", border=0)
-                                    pdf.ln()
-
-                                pdf.ln(10)
-                                pdf.set_font('Gujarati', '', 12)
-                                pdf.cell(0, 20, "પ્રમાણપત્ર", align='C', ln=True)
-                                
-                                pdf.set_font('Gujarati', '', 10)
-                                cert_text = "આથી પ્રમાણપત્ર આપવામાં આવે છે કે, ઉક્ત ડાયરીમાં દર્શાવેલ કામગીરીના દિવસો, CL, SICK LEAVE, SPECIAL LEAVE, LEAVE WITHOUT PAY, તેમજ કરવાની થતી કામગીરી તેમના દ્વારા સંતોષ કારક રીતે કરવામાં આવેલ છે અને તેમની કામગીરી તથા તમામ રાજા ની નોંધ અત્રેની કચેરીના રેકોર્ડ / HRMS સાથે સુસંગત છે જેની ખાતરી બદલ આથી પ્રમાણપત્ર આપવામાં આવે છે."
-                                
-                                # multi_cell handles wrapping natively so it doesn't push off the screen edge
-                                pdf.multi_cell(0, 15, cert_text, align='J')
-                                pdf.ln(30)
-                                
-                                # Signature & Seal Injection Block
-                                y = pdf.get_y()
-                                
-                                seal_path = "SEAL.jpeg"
-                                if os.path.exists(seal_path):
-                                    pdf.image(seal_path, x=80, y=y, w=50)
-                                
-                                sign_path = "sign.jpg"
-                                if os.path.exists(sign_path):
-                                    pdf.image(sign_path, x=420, y=y, w=70)
-                                    
-                                pdf.set_font('Gujarati', '', 10)
-                                pdf.text(80, y + 60, "RBSK SEAL")
-                                pdf.text(420, y + 60, "કર્મચારી/અઘિકારીની સહી")
-
-                                # Export
-                                pdf_bytes = bytes(pdf.output())
-                                b64 = base64.b64encode(pdf_bytes).decode()
-                                
-                                st.success(f"✅ Tour Diary Generated for {selected_pdf_staff} ({start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')})!")
-                                st.markdown(
-                                    f'<a href="data:application/pdf;base64,{b64}" download="Tour_Diary_{selected_pdf_staff}.pdf" '
-                                    f'style="display:block;padding:12px;background:#10b981;color:white;text-align:center;'
-                                    f'font-weight:bold;border-radius:6px;text-decoration:none;">'
-                                    f'⬇️ Download Official Tour Diary PDF</a>', 
-                                    unsafe_allow_html=True
-                                )
-                    except Exception as e:
-                        st.error(f"🚨 Error generating PDF: {e}")
-                        
-            else:
-                st.info("No tour plans have been saved yet! Click 'Refresh Data & Load Table' to load data.")
+                    df_tour_display = df_tour
+                st.dataframe(df_tour_display, use_container_width=True)
             
-        st.divider()
-        st.markdown("##### ✅ Daily Check-list for MHT-1")
-        st.checkbox("Check weighing scale and height tape calibration")
-        st.checkbox("Ensure blank referral cards are printed (Backup)")
-        st.checkbox("Charge tablet/mobile to 100%")
+                # ==========================================
+                # 🚀 GUJARATI MONTHLY DIARY GENERATOR
+                # ==========================================
+                st.divider()
+                st.markdown("#### 🖨️ Auto-Generate Monthly Tour Diary (Gujarati PDF)")
+                st.info("Select a staff member and a DATE RANGE to generate their official tour diary PDF.")
+            
+                # Adaptive column naming
+                name_col = 'name' if 'name' in df_tour.columns else df_tour.columns[0]
+                date_col = 'Date' if 'Date' in df_tour.columns else df_tour.columns[1]
+                village_col = 'Village' if 'Village' in df_tour.columns else df_tour.columns[2]
+                activity_col = 'tour_activity' if 'tour_activity' in df_tour.columns else (df_tour.columns[5] if len(df_tour.columns) > 5 else None)
+
+                pdf_c1, pdf_c2, pdf_c3 = st.columns(3)
+                with pdf_c1:
+                    unique_staff = sorted([str(x) for x in df_tour[name_col].dropna().unique()])
+                    selected_pdf_staff = st.selectbox("Select Team Member for PDF:", unique_staff)
+                with pdf_c2:
+                    import datetime
+                    current_month = datetime.datetime.now().strftime("%B %Y").upper()
+                    selected_month_str = st.text_input("Report Month Title:", value=current_month)
+                with pdf_c3:
+                    # 🚀 FIX 1: New Date Range Selector!
+                    today = datetime.date.today()
+                    first_day = today.replace(day=1)
+                    date_range = st.date_input("Select Date Range (Start - End):", [first_day, today])
+            
+                if st.button("📄 Generate Gujarati Monthly Diary PDF", type="primary"):
+                    if len(date_range) != 2:
+                        st.warning("⚠️ Please select BOTH a start date and an end date!")
+                    else:
+                        try:
+                            import os
+                            from fpdf import FPDF
+                            import base64
+                        
+                            if not os.path.exists("NotoSansGujarati-Regular.ttf"):
+                                st.error("🚨 CRITICAL: 'NotoSansGujarati-Regular.ttf' Font Missing from GitHub!")
+                            else:
+                                # 1. Filter Data for selected staff member
+                                df_pdf = df_tour[df_tour[name_col].astype(str) == selected_pdf_staff].copy()
+                            
+                                # 2. Parse dates for sorting and assigning Days of the Week
+                                df_pdf['Parsed_Date'] = pd.to_datetime(df_pdf[date_col], errors='coerce', dayfirst=True)
+                            
+                                # 🚀 APPLY DATE RANGE FILTER
+                                start_date, end_date = date_range
+                                mask = (df_pdf['Parsed_Date'].dt.date >= start_date) & (df_pdf['Parsed_Date'].dt.date <= end_date)
+                                df_pdf = df_pdf.loc[mask]
+                            
+                                if df_pdf.empty:
+                                    st.warning(f"No tour data found for {selected_pdf_staff} between {start_date.strftime('%d-%m-%Y')} and {end_date.strftime('%d-%m-%Y')}.")
+                                else:
+                                    df_pdf = df_pdf.sort_values(by='Parsed_Date')
+                                    df_pdf['Day_Name'] = df_pdf['Parsed_Date'].dt.strftime('%A').str.upper()
+                                    df_pdf['Day_Name'] = df_pdf['Day_Name'].fillna('')
+                                
+                                    # 3. Setup FPDF2
+                                    pdf = FPDF(unit='pt', format='A4')
+                                    pdf.add_page()
+                                    pdf.add_font('Gujarati', '', 'NotoSansGujarati-Regular.ttf')
+                                
+                                    # Header Title
+                                    pdf.set_font('Gujarati', '', 14)
+                                    pdf.cell(0, 20, "TOUR ડાયરી/મંથલી કામગીરી (એન.એચ.એમ)", align='C', ln=True)
+                                
+                                    pdf.set_font('Gujarati', '', 11)
+                                    pdf.cell(0, 15, f"માહે : {selected_month_str}", align='R', ln=True)
+                                    pdf.ln(10)
+
+                                    def header_row(label, value):
+                                        pdf.set_font('Gujarati', '', 11)
+                                        pdf.cell(200, 15, label, border=0)
+                                        pdf.set_font('Helvetica', 'B', 11) 
+                                        pdf.cell(200, 15, str(value).upper(), border=0, ln=True)
+
+                                    header_row("અઘિકારીશ્રી નું નામ :-", selected_pdf_staff)
+                                    header_row("અઘિકારીશ્રી નો હોદ્દો :-", "R.B.S.K. M.O")
+                                    header_row("અઘિકારીશ્રી નું હેડક્વાર્ટર:-", "VISAVADAR")
+                                    header_row("પ્રાHEADQUARTER :-", "TALUKA HEALTH OFFICE")
+                                    pdf.ln(15)
+
+                                    # Table Header
+                                    pdf.set_font('Gujarati', '', 10)
+                                    pdf.set_fill_color(220, 220, 220)
+                                
+                                    col_widths = [30, 70, 75, 120, 80, 40, 130]
+                                    headers = ["ક્રમ", "તારીખ", "વાર", "મુલાકાત લીધેલ ગામનું નામ", "મુસા. નું વાહન", "કી.મી.", "કરવામાં આવેલ કામગીરી"]
+                                
+                                    for i, head in enumerate(headers):
+                                        pdf.cell(col_widths[i], 25, head, border=1, fill=True, align='C')
+                                    pdf.ln()
+
+                                    # Table Rows
+                                    pdf.set_font('Gujarati', '', 9)
+                                    for index, row in enumerate(df_pdf.itertuples(), start=1):
+                                        d_val = str(getattr(row, date_col, ''))
+                                        day_val = str(getattr(row, 'Day_Name', ''))
+                                        v_val = str(getattr(row, village_col, ''))
+                                    
+                                        # 🚀 FIX 2: Smart Auto-Fill for Activity Column
+                                        a_val = str(getattr(row, activity_col, '')).strip() if activity_col else ''
+                                        if a_val.lower() in ['', 'nan', 'none', 'null']:
+                                            a_val = "AW/SCHOOL VISIT"
+                                    
+                                        pdf.cell(col_widths[0], 20, str(index), border=1, align='C')
+                                        pdf.cell(col_widths[1], 20, d_val, border=1, align='C')
+                                        pdf.cell(col_widths[2], 20, day_val, border=1, align='C')
+                                        pdf.cell(col_widths[3], 20, v_val[:18], border=1, align='C') # Truncate long names
+                                        pdf.cell(col_widths[4], 20, "RBSK VEHICLE", border=1, align='C') 
+                                        pdf.cell(col_widths[5], 20, "0", border=1, align='C')
+                                        pdf.cell(col_widths[6], 20, a_val[:22], border=1, align='C')
+                                        pdf.ln()
+                                    
+                                    pdf.ln(15)
+                                
+                                    # ==========================================
+                                    # 🚀 NEW: SUMMARY & CERTIFICATE BLOCK
+                                    # ==========================================
+                                    pdf.set_font('Gujarati', '', 10)
+                                
+                                    col1_labels = [
+                                        "માસના કુલ દિવસો",
+                                        "ઓફીસ કામગીરીના દિવસો",
+                                        "પ્રવાસના દિવસો",
+                                        "બિન પગારી રજા/ contract break",
+                                        "ચૂકવવા પાત્ર પગાર નાં દિવસો"
+                                    ]
+                                    col2_labels = [
+                                        "જાહેર રજા",
+                                        "CL",
+                                        "SICK LEAVE",
+                                        "SPECIAL LEAVE",
+                                        "MATERNITY LEAVE"
+                                    ]
+                                
+                                    # Draw the two-column layout dynamically
+                                    for i in range(5):
+                                        pdf.cell(180, 20, col1_labels[i], border=0)
+                                        pdf.cell(60, 20, "__________", border=0)
+                                        pdf.cell(150, 20, col2_labels[i], border=0)
+                                        pdf.cell(60, 20, "__________", border=0)
+                                        pdf.ln()
+
+                                    pdf.ln(10)
+                                    pdf.set_font('Gujarati', '', 12)
+                                    pdf.cell(0, 20, "પ્રમાણપત્ર", align='C', ln=True)
+                                
+                                    pdf.set_font('Gujarati', '', 10)
+                                    cert_text = "આથી પ્રમાણપત્ર આપવામાં આવે છે કે, ઉક્ત ડાયરીમાં દર્શાવેલ કામગીરીના દિવસો, CL, SICK LEAVE, SPECIAL LEAVE, LEAVE WITHOUT PAY, તેમજ કરવાની થતી કામગીરી તેમના દ્વારા સંતોષ કારક રીતે કરવામાં આવેલ છે અને તેમની કામગીરી તથા તમામ રાજા ની નોંધ અત્રેની કચેરીના રેકોર્ડ / HRMS સાથે સુસંગત છે જેની ખાતરી બદલ આથી પ્રમાણપત્ર આપવામાં આવે છે."
+                                
+                                    # multi_cell handles wrapping natively so it doesn't push off the screen edge
+                                    pdf.multi_cell(0, 15, cert_text, align='J')
+                                    pdf.ln(30)
+                                
+                                    # Signature & Seal Injection Block
+                                    y = pdf.get_y()
+                                
+                                    seal_path = "SEAL.jpeg"
+                                    if os.path.exists(seal_path):
+                                        pdf.image(seal_path, x=80, y=y, w=50)
+                                
+                                    sign_path = "sign.jpg"
+                                    if os.path.exists(sign_path):
+                                        pdf.image(sign_path, x=420, y=y, w=70)
+                                    
+                                    pdf.set_font('Gujarati', '', 10)
+                                    pdf.text(80, y + 60, "RBSK SEAL")
+                                    pdf.text(420, y + 60, "કર્મચારી/અઘિકારીની સહી")
+
+                                    # Export
+                                    pdf_bytes = bytes(pdf.output())
+                                    b64 = base64.b64encode(pdf_bytes).decode()
+                                
+                                    st.success(f"✅ Tour Diary Generated for {selected_pdf_staff} ({start_date.strftime('%d-%m-%Y')} to {end_date.strftime('%d-%m-%Y')})!")
+                                    st.markdown(
+                                        f'<a href="data:application/pdf;base64,{b64}" download="Tour_Diary_{selected_pdf_staff}.pdf" '
+                                        f'style="display:block;padding:12px;background:#10b981;color:white;text-align:center;'
+                                        f'font-weight:bold;border-radius:6px;text-decoration:none;">'
+                                        f'⬇️ Download Official Tour Diary PDF</a>', 
+                                        unsafe_allow_html=True
+                                    )
+                        except Exception as e:
+                            st.error(f"🚨 Error generating PDF: {e}")
+                        
+                else:
+                    st.info("No tour plans have been saved yet! Click 'Refresh Data & Load Table' to load data.")
+            
+            st.divider()
+            st.markdown("##### ✅ Daily Check-list for MHT-1")
+            st.checkbox("Check weighing scale and height tape calibration")
+            st.checkbox("Ensure blank referral cards are printed (Backup)")
+            st.checkbox("Charge tablet/mobile to 100%")
 
     with tab_review:
+        if not _auth_can_view_state_review(current_user):
+            st.info("🔒 State Review Dashboard is for Admin / THO only.")
+            # Stop here: dashboard code/data below must not run for
+            # team staff. Sidebar, Sync and Logout already rendered.
+            st.stop()
         st.subheader("🏆 State Review Dashboard — Visavadar Block")
         st.caption(
             "One ready-to-print dashboard. Achieved = each child counted "
@@ -2557,7 +3216,12 @@ elif menu == "2. Child Screening":
         
         c_col1, c_col2 = st.columns(2)
         with c_col1:
-            selected_team = st.selectbox("👥 Select Assigned Team:", ["TEAM-1240315", "TEAM-1240309"])
+            _coverage_locked = _auth_locked_team(current_user)
+            if _coverage_locked:
+                selected_team = _coverage_locked
+                st.info(f"👥 Your team: {_coverage_locked} (locked)")
+            else:
+                selected_team = st.selectbox("👥 Select Assigned Team:", ["TEAM-1240315", "TEAM-1240309"])
         with c_col2:
             view_category = st.radio("Select View Category:", ["👶 Anganwadis", "🏫 Schools"], horizontal=True)
             
