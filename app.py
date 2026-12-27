@@ -3297,9 +3297,109 @@ def _m2_context_team(user, selected_team, category, institution,
     return ""
 
 
+M2_SOURCE_PRESENT = "Present"
+M2_SOURCE_AWW = "AWW Record"
+M2_SOURCE_ABSENT = "Absent-Follow-up"
+M2_SOURCE_PREVIOUS = "Previous Record"
+M2_SOURCE_UNKNOWN = "Legacy Unknown"
+M2_ENTRY_SOURCES = (M2_SOURCE_PRESENT, M2_SOURCE_AWW,
+                    M2_SOURCE_ABSENT, M2_SOURCE_PREVIOUS)
+
+
+def _m2_source_label(value="", status=""):
+    """Canonical entry source. Absent status always wins; legacy
+    'Online Entry'/blank is Legacy Unknown, never guessed Present."""
+    text = " ".join(str(value or "").strip().lower().split()).replace(" - ", "-")
+    if str(status or "").strip().upper() == "ABSENT" or \
+            text in ("absent", "absent-follow-up", "absent follow-up"):
+        return M2_SOURCE_ABSENT
+    if text in ("present", "screened-present", "screened present"):
+        return M2_SOURCE_PRESENT
+    if text in ("aww record", "screened-aww record", "aww",
+                "anganwadi worker record"):
+        return M2_SOURCE_AWW
+    if text in ("previous record", "previous"):
+        return M2_SOURCE_PREVIOUS
+    return M2_SOURCE_UNKNOWN
+
+
+def _m2_row_source(row, category):
+    """Source from a positional daily-log row. AW: col P (index 15,
+    Entry_Source, written tolerantly before its header exists);
+    School: Entry_Source col K (index 10)."""
+    row = list(row or [])
+    if "Anganwadi" in str(category):
+        status = row[12] if len(row) > 12 else ""
+        value = row[15] if len(row) > 15 else ""
+    else:
+        status = ""
+        value = row[10] if len(row) > 10 else ""
+    return _m2_source_label(value, status)
+
+
+def _m2_source_covered(source):
+    """Covered = Present or AWW Record (labelled) or legacy screened
+    row of unknown source. Absent/Previous never count covered."""
+    return source in (M2_SOURCE_PRESENT, M2_SOURCE_AWW,
+                      M2_SOURCE_UNKNOWN)
+
+
+def _m2_coverage_counts(target_names, child_sources):
+    """Official counts. child_sources: name -> latest/best source.
+    Absent is internal follow-up, not a headline; pending is the
+    honest officer-facing remainder."""
+    target = set(target_names or [])
+    present = {n for n, v in child_sources.items()
+               if v == M2_SOURCE_PRESENT}
+    aww = {n for n, v in child_sources.items() if v == M2_SOURCE_AWW}
+    unknown = {n for n, v in child_sources.items()
+               if v == M2_SOURCE_UNKNOWN}
+    absent = {n for n, v in child_sources.items()
+              if v == M2_SOURCE_ABSENT}
+    covered = present | aww | unknown
+    return {
+        "target": len(target),
+        "present": len(target & present),
+        "aww_record": len(target & aww),
+        "legacy_unknown": len(target & unknown),
+        "total_covered": len(target & covered),
+        "absent_followup": len(target & absent - covered),
+        "pending": max(0, len(target) - len(target & covered)),
+        "excess_covered": len(covered - target),
+    }
+
+
+def _m2_best_source(sources):
+    """Best source for a child this cycle: covered beats absent;
+    Present beats AWW beats legacy unknown."""
+    order = [M2_SOURCE_PRESENT, M2_SOURCE_AWW, M2_SOURCE_UNKNOWN,
+             M2_SOURCE_ABSENT, M2_SOURCE_PREVIOUS]
+    for candidate in order:
+        if candidate in sources:
+            return candidate
+    return M2_SOURCE_UNKNOWN
+
+
+def _m2_age_group(dob_value, on_date=None):
+    """Internal follow-up age band: 0-3 years / 3-6 years / 6+."""
+    dob = dob_value if isinstance(dob_value, datetime.date) \
+        else _m2_parse_date(dob_value)
+    if dob is None:
+        return "Age unknown"
+    on_date = on_date or datetime.date.today()
+    months = (on_date.year - dob.year) * 12 + on_date.month - dob.month
+    if on_date.day < dob.day:
+        months -= 1
+    if months < 36:
+        return "0-3 years"
+    if months < 72:
+        return "3-6 years"
+    return "6+ years"
+
+
 def _m2_audit_details(category="", institution="", date_value="",
                       status="", anemia_label="", count=None,
-                      outcome=""):
+                      outcome="", source=""):
     """Sanitised audit details: institution/date/labels/count only.
     Classification labels are allowlisted; any other status text
     (which could carry a health value) is dropped."""
@@ -3323,18 +3423,21 @@ def _m2_audit_details(category="", institution="", date_value="",
             pass
     if outcome in ("appended", "updated", "deleted", "exported"):
         parts.append("outcome=" + outcome)
+    if source in M2_ENTRY_SOURCES + (M2_SOURCE_UNKNOWN,):
+        parts.append("source=" + source)
     return "; ".join(parts)[:300]
 
 
 def _m2_audit(event, category="", institution="", date_value="",
-              status="", anemia_label="", count=None, outcome=""):
+              status="", anemia_label="", count=None, outcome="",
+              source=""):
     """Queue + flush one Module 2 audit event. Never raises and
     never blocks the save it describes."""
     try:
         _auth_audit(event, module="2. Child Screening",
                     details=_m2_audit_details(
                         category, institution, date_value, status,
-                        anemia_label, count, outcome))
+                        anemia_label, count, outcome, source))
         _auth_flush_audit()
     except Exception:
         pass
@@ -3855,6 +3958,19 @@ elif menu == "1. Daily Tour Plan":
             df["_date"] = dates[keep]
             _quality["entries_period"] += len(df)
             df["Location_Type"] = location
+            # Entry source: AW col P Entry_Source may not have a
+            # header yet (legacy unknown); School Entry_Source
+            # exists. Absent rows are follow-up, NOT achieved.
+            if "Entry_Source" in df.columns:
+                _src_vals = df["Entry_Source"].astype(str)
+            else:
+                _src_vals = [""] * len(df)
+            _status_vals = (df["Status"].astype(str)
+                            if "Status" in df.columns
+                            else [""] * len(df))
+            df["_source"] = [_m2_source_label(v, st_)
+                             for v, st_ in zip(_src_vals,
+                                               _status_vals)]
             df["_inst"] = df[inst_col].astype(str)
             df["_name"] = df[name_col].astype(str)
             df["Team"] = df["_inst"].map(lambda v: team_map.get(_sr_norm_text(v), "UNASSIGNED"))
@@ -3865,8 +3981,28 @@ elif menu == "1. Daily Tour Plan":
             ]
             return df
 
-        _aw_period = _prepare_logs(_aw_logs, "Anganwadi", "Institute", "Child Name", _aw_map)
-        _sch_period = _prepare_logs(_sch_logs, "School", "Institution", "Student Name", _sch_map)
+        _aw_all_period = _prepare_logs(_aw_logs, "Anganwadi", "Institute", "Child Name", _aw_map)
+        _sch_all_period = _prepare_logs(_sch_logs, "School", "Institution", "Student Name", _sch_map)
+        def _covered_only(_f):
+            if _f is None or _f.empty or "_source" not in _f.columns:
+                return _f
+            return _f[_f["_source"].isin(
+                [M2_SOURCE_PRESENT, M2_SOURCE_AWW,
+                 M2_SOURCE_UNKNOWN])].copy()
+        _aw_period = _covered_only(_aw_all_period)
+        _sch_period = _covered_only(_sch_all_period)
+        _source_split = {}
+        for _f in (_aw_period, _sch_period):
+            if _f is not None and not _f.empty:
+                for _src_name, _grp in _f.groupby("_source"):
+                    _source_split[_src_name] = _source_split.get(
+                        _src_name, 0) + int(_grp["ChildKey"].nunique())
+        _absent_followup_unique = 0
+        for _f in (_aw_all_period, _sch_all_period):
+            if _f is not None and not _f.empty:
+                _abs = _f[_f["_source"] == M2_SOURCE_ABSENT]
+                _absent_followup_unique += int(
+                    _abs["ChildKey"].nunique()) if not _abs.empty else 0
         _period_frames = [f for f in (_aw_period, _sch_period) if not f.empty]
         _period_df = (pd.concat(_period_frames, ignore_index=True)
                       if _period_frames else pd.DataFrame())
@@ -3936,6 +4072,17 @@ elif menu == "1. Daily Tour Plan":
                         "children were screened. Shown, not hidden.")
         _k6.metric("🧾 Screening entries (period)", f"{_quality['entries_period']:,}",
                    help="All entries incl. repeat screenings of same child.")
+        st.caption(
+            "Source split (unique children): Screened - Present "
+            "{:,} | Screened - AWW Record {:,} | Legacy Unknown "
+            "(source not recorded) {:,}. Pending is the official "
+            "remainder; absent follow-up ({:,} unique, internal "
+            "revisit planning) is not counted as screened and is "
+            "not a performance headline.".format(
+                _source_split.get(M2_SOURCE_PRESENT, 0),
+                _source_split.get(M2_SOURCE_AWW, 0),
+                _source_split.get(M2_SOURCE_UNKNOWN, 0),
+                _absent_followup_unique))
         if _excess_total:
             st.info(
                 f"ℹ️ {_excess_total:,} unique children were screened above the "
@@ -4732,44 +4879,86 @@ elif menu == "2. Child Screening":
             _cycle_window = _aw_window if category == "👶 Anganwadi" else _sch_window
             current_cutoff_date = _cycle_window["start"]
             
-            recent_status = {} 
-            
+            _child_sources = {}
+            _absent_last = {}
             for r in inst_records:
                 try:
                     rec_date = _m2_parse_date(r[0])
-                    # GATEKEEPER: only current-cycle records tag the
-                    # roster; older cycles stay in history, untouched.
                     if rec_date and _m2_in_cycle(rec_date, _cycle_window):
                         c_name = str(r[2]).strip()
-                        status_col = 12 if category == "👶 Anganwadi" else 10
-                        status = str(r[status_col]).strip() if len(r) > status_col else ""
-                        
-                        recent_status[c_name] = "ABSENT" if status == "ABSENT" else "SCREENED"
-                except:
+                        _src = _m2_row_source(r, category)
+                        _child_sources.setdefault(c_name, set()).add(_src)
+                        if _src == M2_SOURCE_ABSENT:
+                            _prev = _absent_last.get(c_name)
+                            if _prev is None or rec_date > _prev:
+                                _absent_last[c_name] = rec_date
+                except Exception:
                     pass
-                    
-            screened_names = [name for name, stat in recent_status.items() if stat == "SCREENED"]
-            absent_names = [name for name, stat in recent_status.items() if stat == "ABSENT"]
-
-            _roster_set = set(actual_children)
-            _screened_in_roster = len(_roster_set & set(screened_names))
-            _absent_in_roster = len(_roster_set & set(absent_names))
-            _pending_count = max(0, len(actual_children)
-                                 - _screened_in_roster - _absent_in_roster)
+            recent_status = {n: _m2_best_source(v)
+                             for n, v in _child_sources.items()}
+            screened_names = [n for n, v in recent_status.items()
+                              if _m2_source_covered(v)]
+            absent_names = [n for n, v in recent_status.items()
+                            if v == M2_SOURCE_ABSENT]
+            _counts = _m2_coverage_counts(actual_children,
+                                          recent_status)
+            _pending_count = _counts["pending"]
             st.caption(
                 "📅 {} ({} to {}) — new registrations add to roster/"
                 "target.".format(
                     _cycle_window["label"],
                     _cycle_window["start"].strftime("%d-%m-%Y"),
                     _cycle_window["end"].strftime("%d-%m-%Y")))
-            _hc1, _hc2, _hc3, _hc4 = st.columns(4)
-            _hc1.metric("Target (roster)", len(actual_children))
-            _hc2.metric("Screened this cycle", _screened_in_roster)
-            _hc3.metric("Absent", _absent_in_roster)
-            _hc4.metric("Pending", _pending_count)
+            _hc = st.columns(5)
+            _hc[0].metric("Target (roster)", _counts["target"])
+            _hc[1].metric("Screened - Present", _counts["present"])
+            _hc[2].metric("Screened - AWW Record",
+                          _counts["aww_record"])
+            _hc[3].metric("Total Covered", _counts["total_covered"],
+                          help="Present + AWW Record + legacy rows "
+                               "whose source was not recorded.")
+            _hc[4].metric("Pending", _counts["pending"])
+            if _counts["legacy_unknown"]:
+                st.caption("Legacy rows (source not recorded): {} - "
+                           "counted covered, shown separately."
+                           .format(_counts["legacy_unknown"]))
+            with st.expander("🔁 Internal follow-up (absent - "
+                             "revisit planning, not official "
+                             "coverage)"):
+                if absent_names:
+                    _name_col_fu = ("Beneficiary Name" if category ==
+                                    "👶 Anganwadi" else "StudentName")
+                    _dob_col_fu = ("DoB" if category ==
+                                   "👶 Anganwadi" else "DOB")
+                    _fu_rows = []
+                    for _n in sorted(absent_names):
+                        _m = filtered_children[
+                            filtered_children[_name_col_fu].astype(
+                                str).str.strip() == _n]
+                        _dob_fu = (_m.iloc[0].get(_dob_col_fu, "")
+                                   if not _m.empty else "")
+                        _fu_rows.append({
+                            "Child": _n,
+                            "Age group": _m2_age_group(_dob_fu),
+                            "Last absent": str(
+                                _absent_last.get(_n, "")),
+                            "Revisit": "Plan revisit / call via AWW",
+                        })
+                    st.dataframe(pd.DataFrame(_fu_rows),
+                                 use_container_width=True,
+                                 hide_index=True)
+                    _fu_age = {}
+                    for _r in _fu_rows:
+                        _fu_age[_r["Age group"]] = _fu_age.get(
+                            _r["Age group"], 0) + 1
+                    st.caption("Follow-up by age: " + ", ".join(
+                        "{}: {}".format(k, v)
+                        for k, v in sorted(_fu_age.items())))
+                else:
+                    st.caption("No absent follow-up this cycle.")
 
             with st.expander("🚀 Bulk Absentee Entry"):
-                st.write("Mark multiple children as absent instantly.")
+                st.write("Mark multiple children absent for internal follow-up / revisit planning. Absent does not count as covered; official view shows Pending.")
                 pending_only = [n for n in actual_children if n not in screened_names and n not in absent_names]
                 absent_selection = st.multiselect("Select Absent Children:", pending_only)
                 
@@ -4789,13 +4978,14 @@ elif menu == "2. Child Screening":
                                 if bulk_class == 'nan': bulk_class = ""
 
                             if category == "👶 Anganwadi":
-                                rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DoB','')), str(match.get('Gender','')), 0, 0, 0, 0, "None", "", str(match.get('TechoID','')), "ABSENT", "Pending", bulk_class])
+                                rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DoB','')), str(match.get('Gender','')), 0, 0, 0, 0, "None", "", str(match.get('TechoID','')), "ABSENT", "Pending", bulk_class, M2_SOURCE_ABSENT])
                             else:
-                                rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DOB','')), str(match.get('Gender','')), 0, 0, 0, "None", str(match.get('CONTACT NUMBER','')), "ABSENT", "Pending", bulk_class])
+                                rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DOB','')), str(match.get('Gender','')), 0, 0, 0, "None", str(match.get('CONTACT NUMBER','')), M2_SOURCE_ABSENT, "Pending", bulk_class])
                         sheet_write_with_retry(lambda: ws_bulk.append_rows(rows_to_push), "bulk screening upload")
                         _m2_audit("absent_bulk", category, selected_inst,
                                   bulk_date, status="ABSENT",
-                                  count=len(rows_to_push))
+                                  count=len(rows_to_push),
+                                  source=M2_SOURCE_ABSENT)
                         st.toast("Bulk absences recorded!", icon="✅")
                         get_recent_screenings.clear() 
                         import time
@@ -4814,11 +5004,18 @@ elif menu == "2. Child Screening":
                         raw_class = str(student_row.iloc[0][class_column]).strip()
                         display_str += f" [Class: {raw_class[:-2] if raw_class.endswith('.0') else raw_class}]"
                 
-                if name in absent_names:
-                    display_str += " 🛑 [ABSENT]"
+                _tag = recent_status.get(name)
+                if _tag == M2_SOURCE_ABSENT:
+                    display_str += " 🔁 [ABSENT - FOLLOW-UP]"
                     done_list.append(name)
-                elif name in screened_names:
-                    display_str += " ✅ [SCREENED]"
+                elif _tag == M2_SOURCE_PRESENT:
+                    display_str += " ✅ [PRESENT]"
+                    done_list.append(name)
+                elif _tag == M2_SOURCE_AWW:
+                    display_str += " 📋 [AWW RECORD]"
+                    done_list.append(name)
+                elif _tag == M2_SOURCE_UNKNOWN:
+                    display_str += " ✅ [SCREENED - LEGACY]"
                     done_list.append(name)
                 else:
                     pending_list.append(name)
@@ -4833,6 +5030,17 @@ elif menu == "2. Child Screening":
                 if selected_child == "➕ Register New Child":
                     st.subheader("🆕 Register & Screen New Child")
                     st.info("Fill out the details below to add a new walk-in or enrolled child and record their first screening.")
+                    _new_source = st.radio(
+                        "Entry source", [M2_SOURCE_PRESENT,
+                                         M2_SOURCE_AWW,
+                                         M2_SOURCE_PREVIOUS],
+                        horizontal=True, key="m2_new_source",
+                        format_func=lambda v: {
+                            M2_SOURCE_PRESENT: "Screened - Present",
+                            M2_SOURCE_AWW: "Screened - AWW Record",
+                            M2_SOURCE_PREVIOUS: "Previous Record (reference only)"}[v])
+                    if _new_source == M2_SOURCE_PREVIOUS:
+                        st.warning("⚠️ Previous-record values are reference only and cannot be saved as a new screening. Select Present or AWW Record with today's measured/recorded values.")
                     
                     if True:  # live preview: inputs outside form so classification updates as typed
                         c1, c2 = st.columns(2)
@@ -4872,7 +5080,7 @@ elif menu == "2. Child Screening":
                         
                         _new_age_m = _age_months(new_dob, datetime.date.today())
                         _new_nut, _new_ane = _clinical_preview(_new_age_m, new_gender, safe_float(h_str) or None, safe_float(w_str) or None, safe_float(m_str) or None, safe_float(hb_str) or None, oedema_str == "Yes")
-                        save_new = st.button("💾 Save New Child & Screening")
+                        save_new = st.button("💾 Save New Child & Screening", disabled=(_new_source == M2_SOURCE_PREVIOUS))
                         
                     if save_new:
                         if not _m2_guard("register", _m2_team):
@@ -4896,16 +5104,18 @@ elif menu == "2. Child Screening":
                             ws = spreadsheet.worksheet(target_sheet)
                             
                             if category == "👶 Anganwadi":
-                                new_row = [screening_date, selected_inst, new_name, str(new_dob), new_gender, height_val, weight_val, muac_val, hb_val, final_disease, new_contact, new_techo, final_status, "Pending", new_class]
+                                # Col P Entry_Source written tolerantly
+                                # even before its header is added.
+                                new_row = [screening_date, selected_inst, new_name, str(new_dob), new_gender, height_val, weight_val, muac_val, hb_val, final_disease, new_contact, new_techo, final_status, "Pending", new_class, _new_source]
                             else:
-                                new_row = [screening_date, selected_inst, new_name, str(new_dob), new_gender, height_val, weight_val, hb_val, final_disease, new_contact, "Online Entry", "Pending", new_class]
+                                new_row = [screening_date, selected_inst, new_name, str(new_dob), new_gender, height_val, weight_val, hb_val, final_disease, new_contact, _new_source, "Pending", new_class]
                                 
                             sheet_write_with_retry(lambda: ws.append_row(new_row), "new child screening append")
                             _m2_audit("child_registered", category,
                                       selected_inst, screening_date,
                                       status=final_status,
                                       anemia_label=_ane["label"],
-                                      count=1)
+                                      count=1, source=_new_source)
                             if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
                                 _cmtc_referral_guard(screening_date, selected_inst, new_name, new_dob, new_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
                             
@@ -4955,20 +5165,37 @@ elif menu == "2. Child Screening":
 
                         st.divider()
 
-                        is_absent = st.checkbox(f"🚨 Mark {selected_child} as ABSENT today", key=f"emr_single_abs_{str(selected_child).replace(' ', '_')}")
+                        _entry_source = st.radio(
+                            "Entry source", [M2_SOURCE_PRESENT,
+                                             M2_SOURCE_AWW,
+                                             M2_SOURCE_ABSENT,
+                                             M2_SOURCE_PREVIOUS],
+                            horizontal=True,
+                            key="m2_entry_source_" + str(selected_child).replace(" ", "_"),
+                            format_func=lambda v: {
+                                M2_SOURCE_PRESENT: "Screened - Present",
+                                M2_SOURCE_AWW: "Screened - AWW Record",
+                                M2_SOURCE_ABSENT: "Absent - Follow-up",
+                                M2_SOURCE_PREVIOUS: "Previous Record (reference only)"}[v])
+                        is_absent = _entry_source == M2_SOURCE_ABSENT
+                        if _entry_source == M2_SOURCE_PREVIOUS:
+                            st.warning("⚠️ Previous vitals above are reference only. Copying them cannot be saved as a new screening - select Present or AWW Record and enter today's values.")
+                        elif _entry_source == M2_SOURCE_AWW:
+                            st.info("📋 AWW Record: values from Anganwadi worker / Poshan record, child not physically present. Counts covered, labelled AWW Record.")
                         
                         if is_absent:
                             if st.button("🚩 Confirm Single Absence") and _m2_guard("absent", _m2_team):
                                 try:
                                     ws = spreadsheet.worksheet(target_sheet)
                                     if category == "👶 Anganwadi":
-                                        row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, 0, "None", existing_contact, str(match.get('TechoID','')), "ABSENT", "Pending", existing_class]
+                                        row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, 0, "None", existing_contact, str(match.get('TechoID','')), "ABSENT", "Pending", existing_class, M2_SOURCE_ABSENT]
                                     else:
-                                        row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, "None", existing_contact, "ABSENT", "Pending", existing_class]
+                                        row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, "None", existing_contact, M2_SOURCE_ABSENT, "Pending", existing_class]
                                     sheet_write_with_retry(lambda: ws.append_row(row), "single absence append")
                                     _m2_audit("absent_marked", category,
                                               selected_inst, today_string,
-                                              status="ABSENT", count=1)
+                                              status="ABSENT", count=1,
+                                              source=M2_SOURCE_ABSENT)
                                     st.toast("Recorded absence!", icon="✅")
                                     get_recent_screenings.clear() 
                                     import time
@@ -5027,7 +5254,7 @@ elif menu == "2. Child Screening":
                                             st.success("Roster entry deleted. Press Sync.")
                                             st.rerun()
 
-                        if not is_absent:
+                        if not is_absent and _entry_source != M2_SOURCE_PREVIOUS:
                             st.divider()
                             st.subheader("🩺 Enter New Screening Vitals")
                             
@@ -5096,7 +5323,7 @@ elif menu == "2. Child Screening":
                                             st.error("⚠️ " + _ane["reason"]); st.stop()
                                         merged_disease = _disease_with_anemia(raw_disease, _ane)
                                         
-                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_m, merged_hb, merged_disease, merged_contact, merged_techo, merged_status, "Pending", merged_class]
+                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_m, merged_hb, merged_disease, merged_contact, merged_techo, merged_status, "Pending", merged_class, _entry_source]
                                     else:
                                         merged_hb = safe_float(hb_str) if has_new_hb else safe_float(existing_row[7])
                                         raw_disease = disease if has_new_disease else (existing_row[8] if str(existing_row[8]).strip() != "" else "None")
@@ -5109,7 +5336,7 @@ elif menu == "2. Child Screening":
                                             st.error("⚠️ " + _ane["reason"]); st.stop()
                                         merged_disease = _disease_with_anemia(raw_disease, _ane)
                                         
-                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_hb, merged_disease, merged_contact, "Online Entry", "Pending", merged_class]
+                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), merged_h, merged_w, merged_hb, merged_disease, merged_contact, _entry_source, "Pending", merged_class]
                                         
                                     if not _m2_guard("edit", _m2_team, screening_date):
                                         st.stop()
@@ -5123,7 +5350,7 @@ elif menu == "2. Child Screening":
                                               selected_inst, screening_date,
                                               status=merged_status if category == "👶 Anganwadi" else _nut["status"],
                                               anemia_label=_ane["label"],
-                                              count=1)
+                                              count=1, source=_entry_source)
                                     st.toast(f"✅ Safely merged records for {final_child_name}!", icon="🤝")
                                     if category == "👶 Anganwadi" and merged_status in ["SAM", "MAM"]:
                                         _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, merged_contact, merged_h, merged_w, merged_m, merged_status, _m2_team, category)
@@ -5141,9 +5368,9 @@ elif menu == "2. Child Screening":
                                     final_disease = _disease_with_anemia(disease, _ane)
                                     
                                     if category == "👶 Anganwadi":
-                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), height_val, weight_val, muac_val, hb_val, final_disease, updated_contact, techo_id, final_status, "Pending", updated_class]
+                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), height_val, weight_val, muac_val, hb_val, final_disease, updated_contact, techo_id, final_status, "Pending", updated_class, _entry_source]
                                     else:
-                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), height_val, weight_val, hb_val, final_disease, updated_contact, "Online Entry", "Pending", updated_class]
+                                        new_row = [str(screening_date), selected_inst, final_child_name, str(dob), str(gender), height_val, weight_val, hb_val, final_disease, updated_contact, _entry_source, "Pending", updated_class]
 
                                     if not _m2_guard("save", _m2_team):
                                         st.stop()
@@ -5152,7 +5379,7 @@ elif menu == "2. Child Screening":
                                               selected_inst, screening_date,
                                               status=final_status,
                                               anemia_label=_ane["label"],
-                                              count=1)
+                                              count=1, source=_entry_source)
                                     st.toast(f"✅ New screening saved for {final_child_name}!", icon="🎉")
                                     if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
                                         _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, updated_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
@@ -5199,7 +5426,7 @@ elif menu == "2. Child Screening":
             # instead of downloading a second full copy.
             master_raw = df_aw_master if v_category == "👶 Anganwadis" else df_all_students
             if master_raw.empty:
-                return pd.DataFrame(), 0
+                return pd.DataFrame(), 0, pd.DataFrame()
                 
             # Find the exact columns
             def find_col(df, keys):
@@ -5213,11 +5440,17 @@ elif menu == "2. Child Screening":
                 master_raw = master_raw[master_raw[team_col].astype(str).str.strip().str.upper() == team_id.upper()]
                 
             master_counts = {}
+            master_names = {}
+            _mname_col = find_col(master_raw, ["BENEFICIARY NAME",
+                                               "STUDENTNAME"])
             if loc_col and not master_raw.empty:
                 for _, row in master_raw.iterrows():
                     inst = str(row[loc_col]).strip()
                     if inst and inst not in ['nan', 'None', '']:
                         master_counts[inst] = master_counts.get(inst, 0) + 1
+                        if _mname_col:
+                            master_names.setdefault(inst, []).append(
+                                str(row[_mname_col]).strip())
                         
             # 3. Fetch the Daily Logs to see actual Screenings (Numerator)
             # Cycle cutoff fix: previously `cutoff_date` was undefined,
@@ -5250,12 +5483,23 @@ elif menu == "2. Child Screening":
                         if is_recent:
                             d_inst = str(r[1]).strip()
                             d_child = str(r[2]).strip()
-                            d_status = str(r[status_idx]).strip() if len(r) > status_idx else "SCREENED"
-                            
+                            _cat = ("👶 Anganwadi" if v_category ==
+                                    "👶 Anganwadis" else "🏫 Schools")
+                            d_source = _m2_row_source(r, _cat)
                             if d_inst not in daily_stats:
-                                daily_stats[d_inst] = {'children': {}, 'last_date': ''}
-                                
-                            daily_stats[d_inst]['children'][d_child] = d_status
+                                daily_stats[d_inst] = {
+                                    'sources': {}, 'absent': {},
+                                    'last_date': ''}
+                            daily_stats[d_inst]['sources'].setdefault(
+                                d_child, set()).add(d_source)
+                            if d_source == M2_SOURCE_ABSENT:
+                                _dob_v = r[3] if len(r) > 3 else ""
+                                _prev = daily_stats[d_inst][
+                                    'absent'].get(d_child)
+                                if _prev is None or parsed_d_date > _prev[0]:
+                                    daily_stats[d_inst]['absent'][
+                                        d_child] = (parsed_d_date,
+                                                    _dob_v)
                             if parsed_d_date.isoformat() > daily_stats[d_inst]['last_date']:
                                 daily_stats[d_inst]['last_date'] = parsed_d_date.isoformat()
             except Exception:
@@ -5263,15 +5507,21 @@ elif menu == "2. Child Screening":
                 
             # 4. Merge & Compute Progress Math
             coverage_list = []
+            followup_list = []
             for inst, total_reg in master_counts.items():
-                stats = daily_stats.get(inst, {'children': {}, 'last_date': 'Not Visited'})
-                
-                # We don't count absent kids as "Screened". They are pending!
-                screened_children = [c for c, s in stats['children'].items() if s != 'ABSENT']
-                screened_count = len(screened_children)
-                pending_count = max(0, total_reg - screened_count)
+                stats = daily_stats.get(inst, {'sources': {},
+                                               'absent': {},
+                                               'last_date': 'Not Visited'})
+                _best = {n: _m2_best_source(v) for n, v in
+                         stats['sources'].items()}
+                _c = _m2_coverage_counts(
+                    master_names.get(inst, []), _best)
+                # Target is roster count even if names repeat.
+                _c["target"] = total_reg
+                _c["pending"] = max(0, total_reg -
+                                    _c["total_covered"])
+                screened_count = _c["total_covered"]
                 last_visit = stats['last_date']
-                
                 if screened_count == 0:
                     status_flag = "🔴 Pending"
                 elif screened_count >= total_reg:
@@ -5279,17 +5529,42 @@ elif menu == "2. Child Screening":
                 else:
                     pct = int((screened_count / total_reg) * 100) if total_reg > 0 else 0
                     status_flag = f"🟡 In Progress ({pct}%)"
-                    
                 coverage_list.append({
                     "Institution Name": inst,
-                    "Total Registered": total_reg,
-                    "Screened": screened_count,
-                    "Pending": pending_count,
+                    "Target": total_reg,
+                    "Screened - Present": _c["present"],
+                    "Screened - AWW Record": _c["aww_record"],
+                    "Legacy Unknown": _c["legacy_unknown"],
+                    "Total Covered": screened_count,
+                    "Pending": _c["pending"],
                     "Last Visit": last_visit,
                     "Status": status_flag
                 })
-                
-            return pd.DataFrame(coverage_list), invalid_date_count
+                _covered_names = {n for n, v in _best.items()
+                                  if _m2_source_covered(v)}
+                _age_counts = {}
+                _last_absent = ""
+                for _n, (_d, _dob_v) in stats['absent'].items():
+                    if _n in _covered_names:
+                        continue
+                    _g = _m2_age_group(_dob_v, _d)
+                    _age_counts[_g] = _age_counts.get(_g, 0) + 1
+                    if _d.isoformat() > _last_absent:
+                        _last_absent = _d.isoformat()
+                if _age_counts:
+                    followup_list.append({
+                        "Institution Name": inst,
+                        "Absent follow-up": sum(_age_counts.values()),
+                        "0-3 years": _age_counts.get("0-3 years", 0),
+                        "3-6 years": _age_counts.get("3-6 years", 0),
+                        "6+ years": _age_counts.get("6+ years", 0),
+                        "Age unknown": _age_counts.get(
+                            "Age unknown", 0),
+                        "Last absent date": _last_absent,
+                        "Revisit": "Plan revisit / call via AWW",
+                    })
+            return (pd.DataFrame(coverage_list), invalid_date_count,
+                    pd.DataFrame(followup_list))
             
         _cov_window_label = _m2_cycle_window(
             "👶 Anganwadi" if view_category == "👶 Anganwadis"
@@ -5302,7 +5577,7 @@ elif menu == "2. Child Screening":
                 _cov_window_label["start"].strftime("%d-%m-%Y"),
                 _cov_window_label["end"].strftime("%d-%m-%Y")))
         with st.spinner(f"Crunching latest data for {selected_team}..."):
-            cov_df, _invalid_dates = fetch_master_and_build_coverage(
+            cov_df, _invalid_dates, _followup_df = fetch_master_and_build_coverage(
                 selected_team, view_category,
                 _module_sync_generation(menu),
                 _cov_window_label["start"].isoformat())
@@ -5351,6 +5626,25 @@ elif menu == "2. Child Screening":
                         outcome="exported"))
             else:
                 st.caption("Export: Admin / Medical Officer only.")
+            st.caption(
+                "Official coverage: Target {} | Present {} | "
+                "AWW Record {} | Legacy Unknown {} | Total "
+                "Covered {} | Pending {}. Absent is internal "
+                "follow-up below, not a performance headline."
+                .format(int(cov_df["Target"].sum()),
+                        int(cov_df["Screened - Present"].sum()),
+                        int(cov_df["Screened - AWW Record"].sum()),
+                        int(cov_df["Legacy Unknown"].sum()),
+                        int(cov_df["Total Covered"].sum()),
+                        int(cov_df["Pending"].sum())))
+            with st.expander("🔁 Internal absent follow-up "
+                             "(revisit planning - team view)"):
+                if _followup_df is not None and not _followup_df.empty:
+                    st.dataframe(_followup_df,
+                                 use_container_width=True,
+                                 hide_index=True)
+                else:
+                    st.caption("No absent follow-up this cycle.")
         else:
             st.warning(f"No {view_category} found assigned to {selected_team}. Make sure the master database contains the exact team name.")
    
