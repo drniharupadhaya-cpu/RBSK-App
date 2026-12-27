@@ -3299,16 +3299,43 @@ def _m2_context_team(user, selected_team, category, institution,
 
 M2_SOURCE_PRESENT = "Present"
 M2_SOURCE_AWW = "AWW Record"
+M2_SOURCE_SCHOOL = "School Record"
 M2_SOURCE_ABSENT = "Absent-Follow-up"
 M2_SOURCE_PREVIOUS = "Previous Record"
-M2_SOURCE_UNKNOWN = "Legacy Unknown"
+# Rows screened before Entry_Source existed (blank/'Online Entry'):
+# covered, but nobody recorded whether child was present or values
+# came from a record. Never guess Present for them.
+M2_SOURCE_UNKNOWN = "Screened (source not recorded)"
+M2_RECORD_SOURCES = (M2_SOURCE_AWW, M2_SOURCE_SCHOOL)
 M2_ENTRY_SOURCES = (M2_SOURCE_PRESENT, M2_SOURCE_AWW,
-                    M2_SOURCE_ABSENT, M2_SOURCE_PREVIOUS)
+                    M2_SOURCE_SCHOOL, M2_SOURCE_ABSENT,
+                    M2_SOURCE_PREVIOUS)
+
+
+def _m2_record_source(category=""):
+    """Record-based source for this institution type: Anganwadi
+    values come from AWW/Poshan record, school values from school
+    record. Never label a school entry as AWW Record."""
+    return (M2_SOURCE_AWW if "Anganwadi" in str(category)
+            else M2_SOURCE_SCHOOL)
+
+
+def _m2_source_display(source, category=""):
+    """User-facing label for a canonical entry source."""
+    if source in M2_RECORD_SOURCES:
+        return "Screened - " + _m2_record_source(category)
+    return {
+        M2_SOURCE_PRESENT: "Screened - Present",
+        M2_SOURCE_ABSENT: "Absent - Follow-up",
+        M2_SOURCE_PREVIOUS: "Previous Record (reference only)",
+        M2_SOURCE_UNKNOWN: M2_SOURCE_UNKNOWN,
+    }.get(source, M2_SOURCE_UNKNOWN)
 
 
 def _m2_source_label(value="", status=""):
-    """Canonical entry source. Absent status always wins; legacy
-    'Online Entry'/blank is Legacy Unknown, never guessed Present."""
+    """Canonical entry source. Absent status always wins; rows from
+    before Entry_Source existed ('Online Entry'/blank) are
+    'Screened (source not recorded)', never guessed Present."""
     text = " ".join(str(value or "").strip().lower().split()).replace(" - ", "-")
     if str(status or "").strip().upper() == "ABSENT" or \
             text in ("absent", "absent-follow-up", "absent follow-up"):
@@ -3318,6 +3345,9 @@ def _m2_source_label(value="", status=""):
     if text in ("aww record", "screened-aww record", "aww",
                 "anganwadi worker record"):
         return M2_SOURCE_AWW
+    if text in ("school record", "screened-school record",
+                "school"):
+        return M2_SOURCE_SCHOOL
     if text in ("previous record", "previous"):
         return M2_SOURCE_PREVIOUS
     return M2_SOURCE_UNKNOWN
@@ -3334,14 +3364,20 @@ def _m2_row_source(row, category):
     else:
         status = ""
         value = row[10] if len(row) > 10 else ""
-    return _m2_source_label(value, status)
+    source = _m2_source_label(value, status)
+    # Rows saved before this fix stored school record entries as
+    # 'AWW Record'; display/store them as School Record by category.
+    if source in M2_RECORD_SOURCES:
+        return _m2_record_source(category)
+    return source
 
 
 def _m2_source_covered(source):
-    """Covered = Present or AWW Record (labelled) or legacy screened
-    row of unknown source. Absent/Previous never count covered."""
-    return source in (M2_SOURCE_PRESENT, M2_SOURCE_AWW,
-                      M2_SOURCE_UNKNOWN)
+    """Covered = Present or record-based (AWW/School, labelled) or
+    screened row from before source was recorded. Absent/Previous
+    never count covered."""
+    return source in (M2_SOURCE_PRESENT, M2_SOURCE_UNKNOWN) \
+        or source in M2_RECORD_SOURCES
 
 
 def _m2_coverage_counts(target_names, child_sources):
@@ -3351,7 +3387,8 @@ def _m2_coverage_counts(target_names, child_sources):
     target = set(target_names or [])
     present = {n for n, v in child_sources.items()
                if v == M2_SOURCE_PRESENT}
-    aww = {n for n, v in child_sources.items() if v == M2_SOURCE_AWW}
+    aww = {n for n, v in child_sources.items()
+           if v in M2_RECORD_SOURCES}
     unknown = {n for n, v in child_sources.items()
                if v == M2_SOURCE_UNKNOWN}
     absent = {n for n, v in child_sources.items()
@@ -3361,6 +3398,7 @@ def _m2_coverage_counts(target_names, child_sources):
         "target": len(target),
         "present": len(target & present),
         "aww_record": len(target & aww),
+        "record": len(target & aww),
         "legacy_unknown": len(target & unknown),
         "total_covered": len(target & covered),
         "absent_followup": len(target & absent - covered),
@@ -3371,9 +3409,10 @@ def _m2_coverage_counts(target_names, child_sources):
 
 def _m2_best_source(sources):
     """Best source for a child this cycle: covered beats absent;
-    Present beats AWW beats legacy unknown."""
-    order = [M2_SOURCE_PRESENT, M2_SOURCE_AWW, M2_SOURCE_UNKNOWN,
-             M2_SOURCE_ABSENT, M2_SOURCE_PREVIOUS]
+    Present beats record-based beats source-not-recorded."""
+    order = [M2_SOURCE_PRESENT, M2_SOURCE_AWW, M2_SOURCE_SCHOOL,
+             M2_SOURCE_UNKNOWN, M2_SOURCE_ABSENT,
+             M2_SOURCE_PREVIOUS]
     for candidate in order:
         if candidate in sources:
             return candidate
@@ -3958,9 +3997,9 @@ elif menu == "1. Daily Tour Plan":
             df["_date"] = dates[keep]
             _quality["entries_period"] += len(df)
             df["Location_Type"] = location
-            # Entry source: AW col P Entry_Source may not have a
-            # header yet (legacy unknown); School Entry_Source
-            # exists. Absent rows are follow-up, NOT achieved.
+            # Entry source: rows before Entry_Source existed are
+            # 'Screened (source not recorded)'. Absent rows are
+            # follow-up, NOT achieved.
             if "Entry_Source" in df.columns:
                 _src_vals = df["Entry_Source"].astype(str)
             else:
@@ -3968,9 +4007,11 @@ elif menu == "1. Daily Tour Plan":
             _status_vals = (df["Status"].astype(str)
                             if "Status" in df.columns
                             else [""] * len(df))
-            df["_source"] = [_m2_source_label(v, st_)
-                             for v, st_ in zip(_src_vals,
-                                               _status_vals)]
+            df["_source"] = [
+                (_m2_record_source(location)
+                 if _m2_source_label(v, st_) in M2_RECORD_SOURCES
+                 else _m2_source_label(v, st_))
+                for v, st_ in zip(_src_vals, _status_vals)]
             df["_inst"] = df[inst_col].astype(str)
             df["_name"] = df[name_col].astype(str)
             df["Team"] = df["_inst"].map(lambda v: team_map.get(_sr_norm_text(v), "UNASSIGNED"))
@@ -3987,8 +4028,8 @@ elif menu == "1. Daily Tour Plan":
             if _f is None or _f.empty or "_source" not in _f.columns:
                 return _f
             return _f[_f["_source"].isin(
-                [M2_SOURCE_PRESENT, M2_SOURCE_AWW,
-                 M2_SOURCE_UNKNOWN])].copy()
+                [M2_SOURCE_PRESENT, M2_SOURCE_UNKNOWN]
+                + list(M2_RECORD_SOURCES))].copy()
         _aw_period = _covered_only(_aw_all_period)
         _sch_period = _covered_only(_sch_all_period)
         _source_split = {}
@@ -4074,13 +4115,16 @@ elif menu == "1. Daily Tour Plan":
                    help="All entries incl. repeat screenings of same child.")
         st.caption(
             "Source split (unique children): Screened - Present "
-            "{:,} | Screened - AWW Record {:,} | Legacy Unknown "
-            "(source not recorded) {:,}. Pending is the official "
+            "{:,} | Screened - AWW Record {:,} | Screened - "
+            "School Record {:,} | Screened (source not recorded) "
+            "{:,} - rows from before entry source was recorded, "
+            "counted covered. Pending is the official "
             "remainder; absent follow-up ({:,} unique, internal "
             "revisit planning) is not counted as screened and is "
             "not a performance headline.".format(
                 _source_split.get(M2_SOURCE_PRESENT, 0),
                 _source_split.get(M2_SOURCE_AWW, 0),
+                _source_split.get(M2_SOURCE_SCHOOL, 0),
                 _source_split.get(M2_SOURCE_UNKNOWN, 0),
                 _absent_followup_unique))
         if _excess_total:
@@ -4912,14 +4956,17 @@ elif menu == "2. Child Screening":
             _hc = st.columns(5)
             _hc[0].metric("Target (roster)", _counts["target"])
             _hc[1].metric("Screened - Present", _counts["present"])
-            _hc[2].metric("Screened - AWW Record",
-                          _counts["aww_record"])
+            _hc[2].metric(_m2_source_display(
+                              _m2_record_source(category), category),
+                          _counts["record"])
             _hc[3].metric("Total Covered", _counts["total_covered"],
-                          help="Present + AWW Record + legacy rows "
-                               "whose source was not recorded.")
+                          help="Present + record-based + screened "
+                               "rows from before entry source was "
+                               "recorded.")
             _hc[4].metric("Pending", _counts["pending"])
             if _counts["legacy_unknown"]:
-                st.caption("Legacy rows (source not recorded): {} - "
+                st.caption("Screened (source not recorded): {} - "
+                           "screened before entry source existed, "
                            "counted covered, shown separately."
                            .format(_counts["legacy_unknown"]))
             with st.expander("🔁 Internal follow-up (absent - "
@@ -4942,7 +4989,9 @@ elif menu == "2. Child Screening":
                             "Age group": _m2_age_group(_dob_fu),
                             "Last absent": str(
                                 _absent_last.get(_n, "")),
-                            "Revisit": "Plan revisit / call via AWW",
+                            "Revisit": ("Plan revisit / call via AWW"
+                                        if category == "👶 Anganwadi"
+                                        else "Plan revisit / call via school"),
                         })
                     st.dataframe(pd.DataFrame(_fu_rows),
                                  use_container_width=True,
@@ -5011,11 +5060,13 @@ elif menu == "2. Child Screening":
                 elif _tag == M2_SOURCE_PRESENT:
                     display_str += " ✅ [PRESENT]"
                     done_list.append(name)
-                elif _tag == M2_SOURCE_AWW:
-                    display_str += " 📋 [AWW RECORD]"
+                elif _tag in M2_RECORD_SOURCES:
+                    display_str += " 📋 [{}]".format(
+                        _m2_record_source(category).upper())
                     done_list.append(name)
                 elif _tag == M2_SOURCE_UNKNOWN:
-                    display_str += " ✅ [SCREENED - LEGACY]"
+                    display_str += (" ✅ [SCREENED (SOURCE NOT "
+                                    "RECORDED)]")
                     done_list.append(name)
                 else:
                     pending_list.append(name)
@@ -5030,17 +5081,16 @@ elif menu == "2. Child Screening":
                 if selected_child == "➕ Register New Child":
                     st.subheader("🆕 Register & Screen New Child")
                     st.info("Fill out the details below to add a new walk-in or enrolled child and record their first screening.")
+                    _record_source = _m2_record_source(category)
                     _new_source = st.radio(
                         "Entry source", [M2_SOURCE_PRESENT,
-                                         M2_SOURCE_AWW,
+                                         _record_source,
                                          M2_SOURCE_PREVIOUS],
                         horizontal=True, key="m2_new_source",
-                        format_func=lambda v: {
-                            M2_SOURCE_PRESENT: "Screened - Present",
-                            M2_SOURCE_AWW: "Screened - AWW Record",
-                            M2_SOURCE_PREVIOUS: "Previous Record (reference only)"}[v])
+                        format_func=lambda v: _m2_source_display(
+                            v, category))
                     if _new_source == M2_SOURCE_PREVIOUS:
-                        st.warning("⚠️ Previous-record values are reference only and cannot be saved as a new screening. Select Present or AWW Record with today's measured/recorded values.")
+                        st.warning("⚠️ Previous-record values are reference only and cannot be saved as a new screening. Select Present or {} with today's measured/recorded values.".format(_m2_source_display(_record_source, category)))
                     
                     if True:  # live preview: inputs outside form so classification updates as typed
                         c1, c2 = st.columns(2)
@@ -5165,23 +5215,24 @@ elif menu == "2. Child Screening":
 
                         st.divider()
 
+                        _record_source = _m2_record_source(category)
                         _entry_source = st.radio(
                             "Entry source", [M2_SOURCE_PRESENT,
-                                             M2_SOURCE_AWW,
+                                             _record_source,
                                              M2_SOURCE_ABSENT,
                                              M2_SOURCE_PREVIOUS],
                             horizontal=True,
                             key="m2_entry_source_" + str(selected_child).replace(" ", "_"),
-                            format_func=lambda v: {
-                                M2_SOURCE_PRESENT: "Screened - Present",
-                                M2_SOURCE_AWW: "Screened - AWW Record",
-                                M2_SOURCE_ABSENT: "Absent - Follow-up",
-                                M2_SOURCE_PREVIOUS: "Previous Record (reference only)"}[v])
+                            format_func=lambda v: _m2_source_display(
+                                v, category))
                         is_absent = _entry_source == M2_SOURCE_ABSENT
                         if _entry_source == M2_SOURCE_PREVIOUS:
-                            st.warning("⚠️ Previous vitals above are reference only. Copying them cannot be saved as a new screening - select Present or AWW Record and enter today's values.")
-                        elif _entry_source == M2_SOURCE_AWW:
-                            st.info("📋 AWW Record: values from Anganwadi worker / Poshan record, child not physically present. Counts covered, labelled AWW Record.")
+                            st.warning("⚠️ Previous vitals above are reference only. Copying them cannot be saved as a new screening - select Present or {} and enter today's values.".format(_m2_source_display(_record_source, category)))
+                        elif _entry_source in M2_RECORD_SOURCES:
+                            if category == "👶 Anganwadi":
+                                st.info("📋 AWW Record: values from Anganwadi worker / Poshan record, child not physically present. Counts covered, labelled AWW Record.")
+                            else:
+                                st.info("📋 School Record: values from school record, child not physically present in school. Counts covered, labelled School Record.")
                         
                         if is_absent:
                             if st.button("🚩 Confirm Single Absence") and _m2_guard("absent", _m2_team):
@@ -5529,12 +5580,14 @@ elif menu == "2. Child Screening":
                 else:
                     pct = int((screened_count / total_reg) * 100) if total_reg > 0 else 0
                     status_flag = f"🟡 In Progress ({pct}%)"
+                _record_col = _m2_source_display(
+                    _m2_record_source(v_category), v_category)
                 coverage_list.append({
                     "Institution Name": inst,
                     "Target": total_reg,
                     "Screened - Present": _c["present"],
-                    "Screened - AWW Record": _c["aww_record"],
-                    "Legacy Unknown": _c["legacy_unknown"],
+                    _record_col: _c["record"],
+                    M2_SOURCE_UNKNOWN: _c["legacy_unknown"],
                     "Total Covered": screened_count,
                     "Pending": _c["pending"],
                     "Last Visit": last_visit,
@@ -5561,7 +5614,9 @@ elif menu == "2. Child Screening":
                         "Age unknown": _age_counts.get(
                             "Age unknown", 0),
                         "Last absent date": _last_absent,
-                        "Revisit": "Plan revisit / call via AWW",
+                        "Revisit": ("Plan revisit / call via AWW"
+                                    if "Anganwadi" in str(v_category)
+                                    else "Plan revisit / call via school"),
                     })
             return (pd.DataFrame(coverage_list), invalid_date_count,
                     pd.DataFrame(followup_list))
@@ -5626,15 +5681,19 @@ elif menu == "2. Child Screening":
                         outcome="exported"))
             else:
                 st.caption("Export: Admin / Medical Officer only.")
+            _record_col = _m2_source_display(
+                _m2_record_source(view_category), view_category)
             st.caption(
                 "Official coverage: Target {} | Present {} | "
-                "AWW Record {} | Legacy Unknown {} | Total "
-                "Covered {} | Pending {}. Absent is internal "
-                "follow-up below, not a performance headline."
+                "{} {} | Screened (source not recorded) {} | "
+                "Total Covered {} | Pending {}. Absent is "
+                "internal follow-up below, not a performance "
+                "headline."
                 .format(int(cov_df["Target"].sum()),
                         int(cov_df["Screened - Present"].sum()),
-                        int(cov_df["Screened - AWW Record"].sum()),
-                        int(cov_df["Legacy Unknown"].sum()),
+                        _record_col,
+                        int(cov_df[_record_col].sum()),
+                        int(cov_df[M2_SOURCE_UNKNOWN].sum()),
                         int(cov_df["Total Covered"].sum()),
                         int(cov_df["Pending"].sum())))
             with st.expander("🔁 Internal absent follow-up "
