@@ -3104,6 +3104,60 @@ def _module_sync_generation(menu_choice):
     """Per-session generation counter for a module's own cached loaders."""
     return st.session_state.get("_module_sync_generations", {}).get(menu_choice, 0)
 
+# ==========================================
+# MODULE 2 CYCLE ENGINE (Phase 1)
+# AW: Cycle 1 = 1 Apr-30 Sep, Cycle 2 = 1 Oct-31 Mar (twice/year).
+# School: once/year, 1 Apr-31 Mar. Historical rows are never deleted;
+# cycle windows only decide what counts as screened THIS cycle.
+# ==========================================
+def _m2_cycle_window(category, on_date=None):
+    """Return dict(label, start, end, fy_label) for the active cycle."""
+    on_date = on_date or datetime.date.today()
+    is_aw = "Anganwadi" in str(category)
+    if on_date.month >= 4:
+        fy_start = datetime.date(on_date.year, 4, 1)
+    else:
+        fy_start = datetime.date(on_date.year - 1, 4, 1)
+    fy_end = datetime.date(fy_start.year + 1, 3, 31)
+    fy_label = "FY {}-{}".format(fy_start.year, str(fy_start.year + 1)[-2:])
+    if not is_aw:
+        return {"label": "School {}".format(fy_label),
+                "start": fy_start, "end": fy_end, "fy_label": fy_label}
+    if 4 <= on_date.month <= 9:
+        return {"label": "AW Cycle 1 {}".format(fy_label),
+                "start": fy_start,
+                "end": datetime.date(fy_start.year, 9, 30),
+                "fy_label": fy_label}
+    cycle2_start = datetime.date(fy_start.year, 10, 1)
+    return {"label": "AW Cycle 2 {}".format(fy_label),
+            "start": cycle2_start, "end": fy_end, "fy_label": fy_label}
+
+
+def _m2_parse_date(value):
+    """Parse a Sheet date cell; return date or None (never guess)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+                "%d-%m-%y", "%d/%m/%y"):
+        try:
+            return datetime.datetime.strptime(text[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _m2_in_cycle(value, window):
+    parsed = value if isinstance(value, datetime.date) else _m2_parse_date(value)
+    return bool(parsed and window["start"] <= parsed <= window["end"])
+
+
+def _m2_allowed_views(user):
+    """Module 2 views for a user; Pharmacist keeps full screening."""
+    if "2. Child Screening" not in _auth_allowed_modules(user):
+        return []
+    return ["🩺 Child Screening", "🏫 Institution Coverage"]
+
 def clear_module_caches(menu_choice):
     """Targeted Sync: refetch only the current module's data.
 
@@ -4174,7 +4228,7 @@ elif menu == "2. Child Screening":
             else: return "Normal"
 
     # 🚀 Fixed-Cycle Background Checker
-    @st.cache_data(ttl=60, max_entries=20)
+    @st.cache_data(max_entries=20)
     def get_recent_screenings(sheet_name, inst_name, _sync_generation=0):
         try:
             records = spreadsheet.worksheet(sheet_name).get_all_values()
@@ -4186,32 +4240,29 @@ elif menu == "2. Child Screening":
     today_date = datetime.date.today()
     today_string = today_date.strftime('%Y-%m-%d')
 
-    current_year = today_date.year
-    current_month = today_date.month
-    # 🚀 FIX: STRICT RBSK CYCLE DATE LOGIC (Replacing the flat 180-day rule)
-    if today_date.month >= 10:
-        # Oct, Nov, Dec -> Cycle 2 started Oct 1st of this year
-        active_aw_cutoff = datetime.date(today_date.year, 10, 1)
-        active_sch_cutoff = datetime.date(today_date.year, 4, 1) 
-    elif today_date.month <= 3:
-        # Jan, Feb, Mar -> Cycle 2 started Oct 1st of PREVIOUS year
-        active_aw_cutoff = datetime.date(today_date.year - 1, 10, 1)
-        active_sch_cutoff = datetime.date(today_date.year - 1, 4, 1)
-    else:
-        # Apr - Sept -> Cycle 1 started Apr 1st of this year
-        active_aw_cutoff = datetime.date(today_date.year, 4, 1)
-        active_sch_cutoff = datetime.date(today_date.year, 4, 1)
-        
+    # Cycle engine: AW Cycle 1 Apr-Sep / Cycle 2 Oct-Mar (twice a
+    # year); School Apr-Mar (once a year). See _m2_cycle_window.
+    _aw_window = _m2_cycle_window("👶 Anganwadi", today_date)
+    _sch_window = _m2_cycle_window("🏫 Schools", today_date)
+    active_aw_cutoff = _aw_window["start"]
+    active_sch_cutoff = _sch_window["start"]
     active_aw_cutoff_str = active_aw_cutoff.strftime('%Y-%m-%d')
     active_sch_cutoff_str = active_sch_cutoff.strftime('%Y-%m-%d')
     
 
-    # ==========================================
-    # 🚀 DUAL TAB INTERFACE (SCREENING & COVERAGE)
-    # ==========================================
-    tab_screening, tab_coverage = st.tabs(["🩺 1. Child Screening Desktop", "🏫 2. Institution Coverage Engine"])
+    # View selector, NOT st.tabs: Streamlit executes every tab's
+    # code on every rerun, so the coverage engine (full daily-log
+    # fetch) ran behind screening entry: spinner + content bleed.
+    # Only the selected view runs now (Module 1 pattern).
+    _m2_views = _m2_allowed_views(current_user)
+    if not _m2_views:
+        st.error("🚫 Module 2 is not available for your role.")
+        st.stop()
+    _m2_view = st.radio(
+        "Module 2 view", _m2_views, horizontal=True,
+        key="m2_view", label_visibility="collapsed")
 
-    with tab_screening:
+    if _m2_view == "🩺 Child Screening":
         category = st.radio("Select Visit Type:", ["🏫 Schools", "👶 Anganwadi"], horizontal=True)
         st.divider()
 
@@ -4293,16 +4344,17 @@ elif menu == "2. Child Screening":
             inst_records, _load_err = get_recent_screenings(target_sheet, selected_inst, _module_sync_generation(menu))
             _report_load_error("recent_screenings", "recent screenings roster", _load_err)
             
-            current_cutoff_date = active_aw_cutoff if category == "👶 Anganwadi" else active_sch_cutoff
+            _cycle_window = _aw_window if category == "👶 Anganwadi" else _sch_window
+            current_cutoff_date = _cycle_window["start"]
             
             recent_status = {} 
             
             for r in inst_records:
                 try:
-                    rec_date = datetime.datetime.strptime(r[0], '%Y-%m-%d').date()
-                    
-                    # 🚦 GATEKEEPER: If the screening is older than the cycle start date, IGNORE IT.
-                    if rec_date >= current_cutoff_date:
+                    rec_date = _m2_parse_date(r[0])
+                    # GATEKEEPER: only current-cycle records tag the
+                    # roster; older cycles stay in history, untouched.
+                    if rec_date and _m2_in_cycle(rec_date, _cycle_window):
                         c_name = str(r[2]).strip()
                         status_col = 12 if category == "👶 Anganwadi" else 10
                         status = str(r[status_col]).strip() if len(r) > status_col else ""
@@ -4313,6 +4365,23 @@ elif menu == "2. Child Screening":
                     
             screened_names = [name for name, stat in recent_status.items() if stat == "SCREENED"]
             absent_names = [name for name, stat in recent_status.items() if stat == "ABSENT"]
+
+            _roster_set = set(actual_children)
+            _screened_in_roster = len(_roster_set & set(screened_names))
+            _absent_in_roster = len(_roster_set & set(absent_names))
+            _pending_count = max(0, len(actual_children)
+                                 - _screened_in_roster - _absent_in_roster)
+            st.caption(
+                "📅 {} ({} to {}) — new registrations add to roster/"
+                "target.".format(
+                    _cycle_window["label"],
+                    _cycle_window["start"].strftime("%d-%m-%Y"),
+                    _cycle_window["end"].strftime("%d-%m-%Y")))
+            _hc1, _hc2, _hc3, _hc4 = st.columns(4)
+            _hc1.metric("Target (roster)", len(actual_children))
+            _hc2.metric("Screened this cycle", _screened_in_roster)
+            _hc3.metric("Absent", _absent_in_roster)
+            _hc4.metric("Pending", _pending_count)
 
             with st.expander("🚀 Bulk Absentee Entry"):
                 st.write("Mark multiple children as absent instantly.")
@@ -4651,9 +4720,9 @@ elif menu == "2. Child Screening":
                                 st.rerun()
 
     # ==========================================
-    # 🏫 TAB 2: INSTITUTION COVERAGE ENGINE
+    # 🏫 VIEW 2: INSTITUTION COVERAGE ENGINE
     # ==========================================
-    with tab_coverage:
+    elif _m2_view == "🏫 Institution Coverage":
         st.subheader("🏫 Real-Time Coverage Tracker")
         st.write("Track real-time screening progress team-wise across your assigned institutions.")
         
@@ -4668,8 +4737,8 @@ elif menu == "2. Child Screening":
         with c_col2:
             view_category = st.radio("Select View Category:", ["👶 Anganwadis", "🏫 Schools"], horizontal=True)
             
-        @st.cache_data(ttl=300, max_entries=4)
-        def fetch_master_and_build_coverage(team_id, v_category, _sync_generation=0):
+        @st.cache_data(max_entries=4)
+        def fetch_master_and_build_coverage(team_id, v_category, _sync_generation=0, _cycle_start=""):
             # 1. Configuration Check
             if v_category == "👶 Anganwadis":
                 master_sheet_name = "aw new data"
@@ -4687,7 +4756,7 @@ elif menu == "2. Child Screening":
             # instead of downloading a second full copy.
             master_raw = df_aw_master if v_category == "👶 Anganwadis" else df_all_students
             if master_raw.empty:
-                return pd.DataFrame()
+                return pd.DataFrame(), 0
                 
             # Find the exact columns
             def find_col(df, keys):
@@ -4708,6 +4777,17 @@ elif menu == "2. Child Screening":
                         master_counts[inst] = master_counts.get(inst, 0) + 1
                         
             # 3. Fetch the Daily Logs to see actual Screenings (Numerator)
+            # Cycle cutoff fix: previously `cutoff_date` was undefined,
+            # the bare except counted ALL-TIME records as recent, and
+            # coverage overstated the current cycle. Now only records
+            # inside the active cycle window count; invalid dates are
+            # counted separately, never silently treated as recent.
+            _cov_window = _m2_cycle_window(
+                "👶 Anganwadi" if v_category == "👶 Anganwadis"
+                else "🏫 Schools")
+            cutoff_date = _cov_window["start"]
+            cycle_end = _cov_window["end"]
+            invalid_date_count = 0
             daily_stats = {}
             try:
                 raw_daily = spreadsheet.worksheet(daily_sheet).get_all_values()
@@ -4717,11 +4797,12 @@ elif menu == "2. Child Screening":
                         
                         # 🚀 FIX: Alphabetical string comparison was failing for DD/MM/YYYY dates.
                         # Using pandas robust date parser instead to ensure coverage metrics don't break.
-                        try:
-                            parsed_d_date = pd.to_datetime(d_date, dayfirst=True).date()
-                            is_recent = parsed_d_date >= cutoff_date
-                        except:
-                            is_recent = True # Fallback to True so we don't lose data
+                        parsed_d_date = _m2_parse_date(d_date)
+                        if parsed_d_date is None:
+                            invalid_date_count += 1
+                            is_recent = False
+                        else:
+                            is_recent = cutoff_date <= parsed_d_date <= cycle_end
                         
                         if is_recent:
                             d_inst = str(r[1]).strip()
@@ -4732,10 +4813,9 @@ elif menu == "2. Child Screening":
                                 daily_stats[d_inst] = {'children': {}, 'last_date': ''}
                                 
                             daily_stats[d_inst]['children'][d_child] = d_status
-                            # Keep last date as string for display
-                            if d_date > daily_stats[d_inst]['last_date']:
-                                daily_stats[d_inst]['last_date'] = d_date
-            except:
+                            if parsed_d_date.isoformat() > daily_stats[d_inst]['last_date']:
+                                daily_stats[d_inst]['last_date'] = parsed_d_date.isoformat()
+            except Exception:
                 pass
                 
             # 4. Merge & Compute Progress Math
@@ -4766,10 +4846,27 @@ elif menu == "2. Child Screening":
                     "Status": status_flag
                 })
                 
-            return pd.DataFrame(coverage_list)
+            return pd.DataFrame(coverage_list), invalid_date_count
             
+        _cov_window_label = _m2_cycle_window(
+            "👶 Anganwadi" if view_category == "👶 Anganwadis"
+            else "🏫 Schools")
+        st.caption(
+            "📅 Coverage counts ONLY {} ({} to {}). Earlier cycles "
+            "stay in history. Headline may be lower than before: "
+            "all-time records no longer inflate current coverage.".format(
+                _cov_window_label["label"],
+                _cov_window_label["start"].strftime("%d-%m-%Y"),
+                _cov_window_label["end"].strftime("%d-%m-%Y")))
         with st.spinner(f"Crunching latest data for {selected_team}..."):
-            cov_df = fetch_master_and_build_coverage(selected_team, view_category, _module_sync_generation(menu))
+            cov_df, _invalid_dates = fetch_master_and_build_coverage(
+                selected_team, view_category,
+                _module_sync_generation(menu),
+                _cov_window_label["start"].isoformat())
+        if _invalid_dates:
+            st.caption(
+                "⚠️ {} daily-log rows have unreadable dates and are "
+                "not counted in coverage.".format(_invalid_dates))
             
         if not cov_df.empty:
             total_inst = len(cov_df)
