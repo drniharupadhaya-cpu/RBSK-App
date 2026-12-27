@@ -2218,35 +2218,83 @@ def _tour_load_frame():
     return _tour_rows_frame(header, values), None
 
 
+def _tour_canonical_display(variant_counts):
+    """One display name for case variants of the same place.
+
+    Prefer a mixed/Title-case variant (school master is often ALL
+    CAPS, Anganwadi master often lower case); otherwise Title Case
+    the most common variant. Source Sheet values are never changed.
+    """
+    if not variant_counts:
+        return ""
+    def _score(item):
+        name, count = item
+        mixed = any(c.islower() for c in name) and any(
+            c.isupper() for c in name)
+        return (mixed, count)
+    best = max(variant_counts.items(), key=_score)[0]
+    if best.isupper() or best.islower():
+        return best.title()
+    return best
+
+
 def _tour_place_options(df_aw, df_students):
-    """Village -> schools / Anganwadis from the (team-filtered)
-    master rosters already loaded for Module 1."""
-    villages = {}
+    """Canonical village -> schools / Anganwadis from the
+    (team-filtered) master rosters already loaded for Module 1.
+
+    Villages are keyed by normalised name, so 'AMBALA' (school
+    master) and 'ambala' (Anganwadi master) become ONE dropdown
+    entry whose school and Anganwadi lists are merged. Institution
+    names are likewise de-duplicated case-insensitively.
+    """
+    raw = {}
+
+    def _add(village, kind, institution):
+        village = str(village or "").strip()
+        if not village:
+            return
+        entry = raw.setdefault(_sr_norm_text(village), {
+            "variants": {}, "schools": {}, "awcs": {}})
+        entry["variants"][village] = entry["variants"].get(village, 0) + 1
+        institution = str(institution or "").strip()
+        if institution:
+            bucket = entry[kind].setdefault(
+                _sr_norm_text(institution), {})
+            bucket[institution] = bucket.get(institution, 0) + 1
+
     if df_aw is not None and not df_aw.empty:
         village_col = _brief_col(df_aw, ["VILLAGE"])
         awc_col = _brief_col(df_aw, ["AWC Name"])
         if village_col and awc_col:
             for _, row in df_aw.iterrows():
-                village = str(row.get(village_col, "")).strip()
-                awc = str(row.get(awc_col, "")).strip()
-                if village:
-                    villages.setdefault(village, {"schools": set(),
-                                                  "awcs": set()})
-                    if awc:
-                        villages[village]["awcs"].add(awc)
+                _add(row.get(village_col, ""), "awcs",
+                     row.get(awc_col, ""))
     if df_students is not None and not df_students.empty:
         village_col = _brief_col(df_students, ["Village"])
         school_col = _brief_col(df_students, ["School"])
         if village_col and school_col:
             for _, row in df_students.iterrows():
-                village = str(row.get(village_col, "")).strip()
-                school = str(row.get(school_col, "")).strip()
-                if village:
-                    villages.setdefault(village, {"schools": set(),
-                                                  "awcs": set()})
-                    if school:
-                        villages[village]["schools"].add(school)
+                _add(row.get(village_col, ""), "schools",
+                     row.get(school_col, ""))
+    villages = {}
+    for entry in raw.values():
+        display = _tour_canonical_display(entry["variants"])
+        villages[display] = {
+            "schools": {_tour_canonical_display(c)
+                        for c in entry["schools"].values()},
+            "awcs": {_tour_canonical_display(c)
+                     for c in entry["awcs"].values()},
+        }
     return villages
+
+
+def _m1_allowed_views(can_view_state_review):
+    """Module 1 views for this user. Staff never get the State
+    Review option, so its code/data never run for them."""
+    views = ["📅 Daily Tour Plan"]
+    if can_view_state_review:
+        views.append("🏆 State Review Dashboard")
+    return views
 
 
 def _briefing_load_frames(user, selected_team=""):
@@ -2564,7 +2612,7 @@ def render_tour_plan_tab(current_user, selected_team):
     else:
         st.info("View-only access: tour entry is disabled for your "
                 "role. You can view tour plans and monthly summary "
-                "below, and use the State Review Dashboard tab.")
+                "below, and use the State Review Dashboard view above.")
         # THO/Viewer briefing by village selection.
         village_options = ["-- Select village --"] + sorted(places)
         village_choice = st.selectbox(
@@ -2909,14 +2957,6 @@ def render_tour_plan_tab(current_user, selected_team):
                     "tour_diary_filename", "Tour_Diary.pdf"),
                 mime="application/pdf", key="tour_diary_download")
 
-    st.divider()
-    st.markdown("##### ✅ Daily Check-list for MHT-1")
-    st.checkbox("Check weighing scale and height tape calibration",
-                key="tour_check_scale")
-    st.checkbox("Ensure blank referral cards are printed (Backup)",
-                key="tour_check_cards")
-    st.checkbox("Charge tablet/mobile to 100%",
-                key="tour_check_charge")
 
 
 # Tabs whose code depends on a TEAM-like column (team filtering).
@@ -3250,18 +3290,23 @@ if menu == AUTH_ACTIVITY_MODULE:
 elif menu == "1. Daily Tour Plan":
     render_header("Executive Dashboard", "Live team overview and daily screening stats", "📊", "#3b82f6")
 
-    # 👇 New Tab initialized here
-    tab_tour, tab_review = st.tabs(["📅 Daily Tour Plan", "🏆 State Review Dashboard"])
+    # View selector, NOT st.tabs: Streamlit executes every tab's
+    # code on every rerun, so the heavy State Review dashboard
+    # (daily-log loads, charts, exports) ran behind the tour tab,
+    # causing the continuous spinner and content bleed below.
+    # Only the selected view's code runs now.
+    _m1_views = _m1_allowed_views(
+        _auth_can_view_state_review(current_user))
+    if len(_m1_views) > 1:
+        _m1_view = st.radio(
+            "Module 1 view", _m1_views, horizontal=True,
+            key="m1_view", label_visibility="collapsed")
+    else:
+        _m1_view = _m1_views[0]
 
-    with tab_tour:
+    if _m1_view == "📅 Daily Tour Plan":
         render_tour_plan_tab(current_user, selected_team)
-
-    with tab_review:
-        if not _auth_can_view_state_review(current_user):
-            st.info("🔒 State Review Dashboard is for Admin / THO only.")
-            # Stop here: dashboard code/data below must not run for
-            # team staff. Sidebar, Sync and Logout already rendered.
-            st.stop()
+    elif _auth_can_view_state_review(current_user):
         st.subheader("🏆 State Review Dashboard — Visavadar Block")
         st.caption(
             "One ready-to-print dashboard. Achieved = each child counted "
@@ -3963,9 +4008,9 @@ elif menu == "1. Daily Tour Plan":
                 except Exception as _e:
                     st.error(f"Failed to generate PDF: {_e}")
 
-# ==========================================
-# MODULE 2: EMR SCREENING (180-Day Roster & Manual Sync)
-# ==========================================
+    # ==========================================
+    # MODULE 2: EMR SCREENING (180-Day Roster & Manual Sync)
+    # ==========================================
 elif menu == "2. Child Screening":
     render_header("Child Screening & EMR", "Record vitals and auto-calculate SAM/MAM", "🩺", "#10b981")
     # 🚀 LOCAL SESSION CACHE: Keeps the UI instant without hitting Google API limits
