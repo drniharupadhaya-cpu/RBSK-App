@@ -9,6 +9,7 @@ import time
 import datetime
 from io import BytesIO
 import numpy as np # Added globally for maximum speed
+import calendar as _calendar
 
 # ==========================================
 # MASTER DATA ENGINE (Optimized for Speed & Multiple Users)
@@ -711,7 +712,8 @@ AUTH_PRESET_MODULES = {
         "3. 4D Defect Registry", "4. Visual Analysis",
         "5. HBNC Newborn Visit", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
-        "11. Annual FY Planner", "14. TECHO Entry Queue",
+        "11. Annual FY Planner",
+        "14. TECHO Entry Queue",
         "15. Clinical & IFA Tracker", "17. Village-Wise Analysis",
     ],
     "ANM": [
@@ -736,7 +738,7 @@ AUTH_PRESET_MODULES = {
         "1. Daily Tour Plan", "3. 4D Defect Registry",
         "4. Visual Analysis", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
-        "10. Staff Directory", "12. Automated State Report",
+        "10. Staff Directory",
         "17. Village-Wise Analysis",
     ],
 }
@@ -3851,6 +3853,935 @@ def _m2_row_verified(actual_row, expected_date, expected_institution,
             and str(row[2]).strip() == str(expected_name).strip())
 
 
+
+
+# ==========================================
+# SHARED REPORTING ENGINE (Module 12 v2)
+# Single source of truth for Module 12 preview, monthly district
+# Excel, Live Scoreboard and Month-wise History. Locked definitions
+# (Nihar, 28 Dec 2026):
+# - Headline screened = UNIQUE child per period; entries beside.
+# - Cumulative (district Excel) = sum of monthly unique counts;
+#   FY-unique children shown beside, never mixed.
+# - District target 26,366 for pro-rata; roster target for
+#   coverage/pending; both labelled.
+# - Covered = Present + AWW/School Record + source-not-recorded;
+#   Absent/Previous excluded from official counts (internal only).
+# - District age bands 6w-3y / 3-6y / 6-18y at screening date.
+# - Conditions via State Review 4D auto-clean (_sr_split_diseases)
+#   then ONE canonical -> 44-row district map below.
+# - Unassigned / both-team institutions flagged, never dropped
+#   silently and never last-wins.
+# - Manual block is asked, never assumed. THO aggregate only,
+#   no child line list anywhere in Module 12.
+# Pure helpers: no Sheet writes, no TTL, no child data in audit.
+# ==========================================
+REP_TEAMS = ("1240309", "1240315")
+REP_BANDS = ("6w_3y", "3_6y", "6_18y")
+REP_BAND_LABELS = {"6w_3y": "6 weeks-3 years", "3_6y": "3-6 years",
+                   "6_18y": "6-18 years"}
+REP_DISTRICT_TARGET = 26366
+# District annual target split from the Nov 2026 workbook team sheets
+# (B/H/N target cells). Sums to REP_DISTRICT_TARGET.
+REP_DISTRICT_TARGETS = {
+    "1240309": {"6w_3y": {"male": 1252, "female": 1096},
+                "3_6y": {"male": 1236, "female": 1164},
+                "6_18y": {"male": 5375, "female": 3375}},
+    "1240315": {"6w_3y": {"male": 1484, "female": 1340},
+                "3_6y": {"male": 1242, "female": 1248},
+                "6_18y": {"male": 4149, "female": 3405}},
+}
+REP_CONDITION_ROWS = {
+    25: "Neural tube defect", 26: "Down Syndrome",
+    27: "Cleft Lip & Palate", 28: "Club foot",
+    29: "Developmental dysplasia of the hip",
+    30: "Congenital cataract", 31: "Congenital deafness",
+    32: "Congenital heart diseases",
+    33: "Retinopathy of Prematurity", 34: "Microcephaly",
+    35: "Macrocephaly", 37: "Severe Anaemia",
+    38: "Vitamin A deficiency", 39: "Vitamin D Deficiency",
+    40: "SAM", 41: "Severe Thinning", 42: "Obesity", 43: "Goitre",
+    44: "Severe Stunting", 45: "Vitamin B complex deficiency",
+    47: "Skin conditions", 48: "Otitis Media",
+    49: "Rheumatic heart disease", 50: "Reactive airway disease",
+    51: "Dental Conditions", 52: "Convulsive disorders",
+    53: "Childhood leprosy", 54: "Childhood TB",
+    55: "Childhood Extra Pulmonary TB", 57: "Vision impairment",
+    58: "Hearing Impairment", 59: "Neuro motor impairment",
+    60: "Motor delay", 61: "Cognitive delay", 62: "Language delay",
+    63: "Behaviour disorder (Autism)", 64: "Learning disorder",
+    65: "ADHD", 66: "Others", 68: "Growing up concerns",
+    69: "Substance abuse", 70: "Feel depressed",
+    71: "Delay in menstruation", 72: "Irregular periods",
+    73: "Pain/burning urination", 74: "Genitourinary discharge",
+    75: "Pain during menstruation",
+}
+# Canonical condition (inner name, _sr_norm_text form) -> district row.
+# Canonicals absent here have NO district row (moderate/mild anaemia,
+# MAM, worms, squint, ...) and are reported in preview, not lost.
+_REP_CANONICAL_TO_ROW = {
+    "neural tube defect": 25, "down s syndrome": 26,
+    "down syndrome": 26, "cleft lip palate cleft palate alone": 27,
+    "cleft lip palate": 27, "club foot": 28,
+    "developmental dysplasia of the hip": 29,
+    "congenital cataract": 30, "congenital deafness": 31,
+    "congenital heart disease": 32, "congenital heart diseases": 32,
+    "retinopathy of prematurity": 33, "microcephaly": 34,
+    "macrocephaly": 35, "severe anemia": 37, "severe anaemia": 37,
+    "vitamin a deficiency bitot spots": 38,
+    "vitamin a deficiency": 38,
+    "vitamin d deficiency rickets": 39, "vitamin d deficiency": 39,
+    "severe acute malnutrition sam": 40, "sam": 40,
+    "severe thinning": 41, "obesity": 42, "goiter": 43,
+    "goitre": 43, "severe stunting": 44,
+    "vitamin b complex deficiency": 45, "skin conditions": 47,
+    "otitis media": 48, "rheumatic heart disease": 49,
+    "reactive airways disease": 50, "reactive airway disease": 50,
+    "dental conditions dental caries": 51, "dental conditions": 51,
+    "convulsive disorders": 52, "childhood leprosy": 53,
+    "leprosy": 53, "childhood tb": 54, "tuberculosis": 54,
+    "childhood extra pulmonary tb": 55, "vision impairment": 57,
+    "refractive error": 57, "hearing impairment": 58,
+    "neuro motor impairment": 59, "motor delay": 60,
+    "locomotor impairment": 60, "cognitive delay": 61,
+    "intellectual disability": 61, "language delay": 62,
+    "behavior disorder autism": 63, "behaviour disorder autism": 63,
+    "learning disorder": 64, "learning delay": 64,
+    "attention deficit hyperactivity disorder adhd": 65, "adhd": 65,
+    "others": 66, "growing up concerns": 68, "substance abuse": 69,
+    "feel depressed": 70, "depression": 70,
+    "delay in menstruation": 71, "irregular menstruation": 72,
+    "irregular periods": 72, "pain burning urination": 73,
+    "pain or burning sensation while urinating": 73,
+    "genitourinary discharge": 74,
+    "foul smelling discharge": 74, "pain during menstruation": 75,
+}
+REP_MANUAL_FIELDS = (
+    ("form1_deliveries_1240309_male", "Form I deliveries 309 Male"),
+    ("form1_deliveries_1240309_female", "Form I deliveries 309 Female"),
+    ("form1_deliveries_1240315_male", "Form I deliveries 315 Male"),
+    ("form1_deliveries_1240315_female", "Form I deliveries 315 Female"),
+    ("form1_identified_1240309", "Form I defects identified 309"),
+    ("form1_identified_1240315", "Form I defects identified 315"),
+    ("form2_deliveries_1240309_male", "Form II HBNC deliveries 309 Male"),
+    ("form2_deliveries_1240309_female", "Form II HBNC deliveries 309 Female"),
+    ("form2_deliveries_1240315_male", "Form II HBNC deliveries 315 Male"),
+    ("form2_deliveries_1240315_female", "Form II HBNC deliveries 315 Female"),
+    ("form2_identified_1240309", "Form II defects identified 309"),
+    ("form2_identified_1240315", "Form II defects identified 315"),
+    ("referral_confirmed", "Referral confirmed (all conditions)"),
+    ("referral_managed", "Referral managed (all conditions)"),
+    ("deic_referred", "Children referred at DEIC"),
+    ("cochlear_done", "Cochlear implants done"),
+    ("spectacles", "Free spectacles distributed"),
+    ("kidney_cases", "Kidney disease cases (school health)"),
+    ("cancer_cases", "Cancer cases (school health)"),
+    ("thalassemia_cases", "Thalassemia confirmed cases"),
+    ("rare_disease_cases", "Rare disease children"),
+    ("asha_count", "Number of ASHAs (Form II)"),
+)
+
+
+def _rep_parse_date(value):
+    """Date/datetime/str -> date or None. Mixed formats, never guess
+    a day/month swap beyond the parsers already used in the app."""
+    if value is None:
+        return None
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    parsed = _m2_parse_date(value)
+    if parsed:
+        return parsed
+    try:
+        ts = _sr_parse_dates(pd.Series([str(value).strip()])).iloc[0]
+        if pd.notna(ts):
+            return ts.date()
+    except Exception:
+        pass
+    return None
+
+
+def _rep_gender(value):
+    s = str(value or "").strip().upper()
+    if s.startswith("M"):
+        return "male"
+    if s.startswith("F"):
+        return "female"
+    return None
+
+
+def _rep_age_band(age_days):
+    """District bands. Same boundaries as the Dec 2026 generator:
+    <6 weeks or >18y is out of range (flagged, never forced)."""
+    if age_days is None:
+        return None
+    if age_days < 42 or age_days > 18 * 365.25:
+        return None
+    if age_days <= 3 * 365.25:
+        return "6w_3y"
+    if age_days <= 6 * 365.25:
+        return "3_6y"
+    return "6_18y"
+
+
+def _rep_condition_row(canonical):
+    """Canonical _sr condition -> district row, or None (no row)."""
+    inner = _re.sub(r"^\[(Defect|Deficiency|Disease|Delay|Other)\]\s*",
+                    "", str(canonical or ""))
+    return _REP_CANONICAL_TO_ROW.get(_sr_norm_text(inner))
+
+
+def _rep_team_map(roster):
+    """(category, normalised institution) -> set of team ids, plus a
+    name-only fallback used only when it resolves to one team."""
+    by_cat, by_name = {}, {}
+    for rec in roster or []:
+        team = _m2_team_id(rec.get("team", ""))
+        inst = _sr_norm_text(rec.get("institution", ""))
+        if not team or not inst:
+            continue
+        cat = "Anganwadi" if "Anganwadi" in str(
+            rec.get("category", "")) else "School"
+        by_cat.setdefault((cat, inst), set()).add(team)
+        by_name.setdefault(inst, set()).add(team)
+    return by_cat, by_name
+
+
+def _rep_classify_logs(logs, roster):
+    """Enrich log dicts once: date/dob/age band/gender/team/source/
+    covered/child key/condition rows. Input dict keys: date, dob,
+    gender, institution, category, name, diseases, status, source."""
+    by_cat, by_name = _rep_team_map(roster)
+    out = []
+    for idx, rec in enumerate(logs or []):
+        cat = "Anganwadi" if "Anganwadi" in str(
+            rec.get("category", "")) else "School"
+        inst = str(rec.get("institution", "") or "").strip()
+        inst_key = _sr_norm_text(inst)
+        teams = by_cat.get((cat, inst_key)) or by_name.get(inst_key) \
+            or set()
+        hint = _m2_team_id(rec.get("team", ""))
+        if hint:
+            teams = {hint}
+        if len(teams) == 1:
+            team, team_flag = next(iter(teams)), ""
+        elif len(teams) > 1:
+            team, team_flag = "", "both-teams"
+        else:
+            team, team_flag = "", "unassigned"
+        date_obj = _rep_parse_date(rec.get("date"))
+        dob_obj = _rep_parse_date(rec.get("dob"))
+        age_days = ((date_obj - dob_obj).days
+                    if date_obj and dob_obj else None)
+        source = _m2_source_label(rec.get("source", ""),
+                                  rec.get("status", ""))
+        if source in M2_RECORD_SOURCES:
+            source = _m2_record_source(cat)
+        name = str(rec.get("name", "") or "").strip()
+        child_key = _cov_child_key(name, rec.get("dob", ""), inst) \
+            if name else "row-{}".format(idx)
+        canonicals = _sr_split_diseases(rec.get("diseases", ""))
+        status = str(rec.get("status", "") or "").strip().upper()
+        if status == "SAM" and not any(
+                "Acute Malnutrition (SAM)" in c for c in canonicals):
+            canonicals.append("[Deficiency] Severe Acute "
+                              "Malnutrition (SAM)")
+        if status == "MAM" and not any(
+                "Acute Malnutrition (MAM)" in c for c in canonicals):
+            canonicals.append("[Deficiency] Moderate Acute "
+                              "Malnutrition (MAM)")
+        rows, no_row, unmapped = [], [], []
+        for cond in canonicals:
+            if cond.startswith("[Other] Unmapped:"):
+                unmapped.append(cond.split(":", 1)[1].strip())
+                continue
+            row = _rep_condition_row(cond)
+            if row:
+                if row not in rows:
+                    rows.append(row)
+            else:
+                no_row.append(cond)
+        out.append({
+            "date": date_obj, "dob": dob_obj, "age_days": age_days,
+            "band": _rep_age_band(age_days),
+            "gender": _rep_gender(rec.get("gender", "")),
+            "category": cat, "institution": inst,
+            "institution_key": inst_key, "team": team,
+            "team_flag": team_flag, "source": source,
+            "covered": _m2_source_covered(source),
+            "child_key": child_key, "name_missing": not name,
+            "name": name, "dob_raw": rec.get("dob", ""),
+            "condition_rows": rows, "no_row_conditions": no_row,
+            "unmapped_conditions": unmapped, "status": status,
+        })
+    return out
+
+
+def _rep_roster_target(roster, teams=None):
+    """Roster counts by team/category (coverage target, labelled
+    separately from the district target)."""
+    from collections import Counter as _Counter
+    counts = _Counter()
+    institutions = {}
+    for rec in roster or []:
+        team = _m2_team_id(rec.get("team", ""))
+        if not team or (teams and team not in teams):
+            continue
+        cat = "Anganwadi" if "Anganwadi" in str(
+            rec.get("category", "")) else "School"
+        if str(rec.get("name", "") or "").strip():
+            counts[(team, cat)] += 1
+        inst = _sr_norm_text(rec.get("institution", ""))
+        if inst:
+            institutions.setdefault((team, cat), set()).add(inst)
+    return {
+        "by_team_category": dict(counts),
+        "total": sum(counts.values()),
+        "annualised": sum(
+            counts.get((t, "Anganwadi"), 0) * 2
+            + counts.get((t, "School"), 0)
+            for t in (teams or REP_TEAMS)),
+        "institutions": {k: len(v) for k, v in institutions.items()},
+    }
+
+
+def _rep_aggregate_month(classified, year, month, teams, categories):
+    """One month aggregate + bridge from classified rows."""
+    from collections import Counter as _Counter
+    start = datetime.date(year, month, 1)
+    end = datetime.date(year, month,
+                        _calendar.monthrange(year, month)[1])
+    rows = [r for r in classified
+            if r["date"] and start <= r["date"] <= end
+            and r["category"] in categories]
+    bridge = {"entries": len(rows), "absent_excluded": 0,
+              "previous_excluded": 0, "covered_rows": 0,
+              "other_team_rows": 0, "unassigned_rows": 0,
+              "both_team_rows": 0, "unclassifiable_rows": 0,
+              "classified_rows": 0, "duplicate_rows_removed": 0,
+              "screened_cells": 0, "unique_children": 0}
+    screened, conditions = _Counter(), _Counter()
+    no_row, unmapped = _Counter(), _Counter()
+    seen_cells, seen_cond = set(), set()
+    unique_children, source_best = set(), {}
+    visits, visits_cat = {}, {}
+    unassigned_insts, both_team_insts = set(), set()
+    for r in rows:
+        if r["source"] == M2_SOURCE_ABSENT:
+            bridge["absent_excluded"] += 1
+            continue
+        if r["source"] == M2_SOURCE_PREVIOUS:
+            bridge["previous_excluded"] += 1
+            continue
+        if not r["covered"]:
+            continue
+        bridge["covered_rows"] += 1
+        if r["team_flag"] == "unassigned":
+            bridge["unassigned_rows"] += 1
+            if r["institution"]:
+                unassigned_insts.add(r["institution"])
+            continue
+        if r["team_flag"] == "both-teams":
+            bridge["both_team_rows"] += 1
+            if r["institution"]:
+                both_team_insts.add(r["institution"])
+            continue
+        if r["team"] not in teams:
+            bridge["other_team_rows"] += 1
+            continue
+        visits.setdefault(r["team"], set()).add(r["institution_key"])
+        visits_cat.setdefault((r["team"], r["category"]),
+                              set()).add(r["institution_key"])
+        if not r["band"] or not r["gender"]:
+            bridge["unclassifiable_rows"] += 1
+            continue
+        bridge["classified_rows"] += 1
+        cell = (r["team"], r["band"], r["gender"], r["child_key"])
+        if cell not in seen_cells:
+            seen_cells.add(cell)
+            screened[(r["team"], r["band"], r["gender"])] += 1
+        unique_children.add(r["child_key"])
+        unit = (r["team"], r["child_key"])
+        prev = source_best.get(unit)
+        source_best[unit] = _m2_best_source(
+            [prev, r["source"]] if prev else [r["source"]])
+        for row_no in r["condition_rows"]:
+            ckey = (r["team"], r["band"], r["gender"], row_no,
+                    r["child_key"])
+            if ckey not in seen_cond:
+                seen_cond.add(ckey)
+                conditions[(r["team"], r["band"], r["gender"],
+                            row_no)] += 1
+        for cond in r["no_row_conditions"]:
+            no_row[cond] += 1
+        for cond in r["unmapped_conditions"]:
+            unmapped[cond] += 1
+    bridge["screened_cells"] = sum(screened.values())
+    bridge["unique_children"] = len(unique_children)
+    bridge["duplicate_rows_removed"] = (
+        bridge["classified_rows"] - bridge["screened_cells"])
+    source_split = _Counter(source_best.values())
+    return {
+        "screened": screened, "conditions": conditions,
+        "bridge": bridge, "source_split": source_split,
+        "visits": {t: len(v) for t, v in visits.items()},
+        "visits_by_category": {k: len(v)
+                               for k, v in visits_cat.items()},
+        "no_row_conditions": no_row, "unmapped_conditions": unmapped,
+        "unassigned_institutions": sorted(unassigned_insts),
+        "both_team_institutions": sorted(both_team_insts),
+        "unique_child_keys": unique_children,
+    }
+
+
+def _rep_monthly(logs, roster, year, month, teams=None,
+                 categories=None, classified=None):
+    """Monthly report result: preview == Excel input cells.
+
+    Cumulative = sum of monthly unique counts Apr..selected month
+    (district style); fy_unique_children beside it."""
+    from collections import Counter as _Counter
+    teams = tuple(teams or REP_TEAMS)
+    categories = tuple(categories or ("Anganwadi", "School"))
+    if classified is None:
+        classified = _rep_classify_logs(logs, roster)
+    fy_start_year = year if month >= 4 else year - 1
+    months = []
+    y, m = fy_start_year, 4
+    while (y, m) <= (year, month):
+        months.append((y, m))
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    cumulative, fy_unique = _Counter(), set()
+    current = None
+    for (yy, mm) in months:
+        agg = _rep_aggregate_month(classified, yy, mm, teams,
+                                   categories)
+        cumulative.update(agg["screened"])
+        fy_unique |= agg["unique_child_keys"]
+        if (yy, mm) == (year, month):
+            current = agg
+    district_target = sum(
+        REP_DISTRICT_TARGETS[t][b][g]
+        for t in teams for b in REP_BANDS for g in ("male", "female"))
+    months_elapsed = len(months)
+    monthly_prorata = district_target / 12.0
+    fy_prorata = district_target * months_elapsed / 12.0
+    screened_total = sum(current["screened"].values())
+    cumulative_total = sum(cumulative.values())
+    warnings = []
+    b = current["bridge"]
+    if b["unassigned_rows"]:
+        warnings.append(
+            "{} covered rows in institutions not in roster "
+            "(unassigned, excluded): {}".format(
+                b["unassigned_rows"],
+                ", ".join(current["unassigned_institutions"][:10])))
+    if b["both_team_rows"]:
+        warnings.append(
+            "{} covered rows in institutions present in BOTH teams "
+            "(excluded until renamed): {}".format(
+                b["both_team_rows"],
+                ", ".join(current["both_team_institutions"][:10])))
+    if b["unclassifiable_rows"]:
+        warnings.append(
+            "{} covered rows excluded from age/gender cells "
+            "(missing/out-of-range DOB or gender).".format(
+                b["unclassifiable_rows"]))
+    if current["no_row_conditions"]:
+        warnings.append(
+            "Conditions with no district row (shown, not in Excel): "
+            + ", ".join("{} {}".format(k, v) for k, v in
+                        current["no_row_conditions"].most_common(8)))
+    if current["unmapped_conditions"]:
+        warnings.append(
+            "Unmapped condition text: " + ", ".join(
+                "{} {}".format(k, v) for k, v in
+                current["unmapped_conditions"].most_common(8)))
+    return {
+        "year": year, "month": month,
+        "month_label": "{} {}".format(_calendar.month_name[month],
+                                      year),
+        "fy_label": "FY {}-{}".format(fy_start_year,
+                                      str(fy_start_year + 1)[-2:]),
+        "teams": teams, "categories": categories,
+        "screened": current["screened"],
+        "screened_total": screened_total,
+        "unique_children": b["unique_children"],
+        "entries": b["entries"], "bridge": b,
+        "source_split": current["source_split"],
+        "conditions": current["conditions"],
+        "conditions_total": sum(current["conditions"].values()),
+        "no_row_conditions": current["no_row_conditions"],
+        "unmapped_conditions": current["unmapped_conditions"],
+        "cumulative": cumulative,
+        "cumulative_total": cumulative_total,
+        "prior_cumulative": {
+            k: cumulative.get(k, 0) - current["screened"].get(k, 0)
+            for k in set(cumulative) | set(current["screened"])},
+        "fy_unique_children": len(fy_unique),
+        "visits": current["visits"],
+        "visits_by_category": current["visits_by_category"],
+        "district_target": district_target,
+        "monthly_prorata": round(monthly_prorata, 1),
+        "fy_prorata": round(fy_prorata, 1),
+        "monthly_prorata_pct": round(
+            screened_total / monthly_prorata * 100, 1)
+        if monthly_prorata else 0.0,
+        "fy_prorata_pct": round(cumulative_total / fy_prorata * 100, 1)
+        if fy_prorata else 0.0,
+        "roster_target": _rep_roster_target(roster, teams),
+        "warnings": warnings,
+        "unassigned_institutions":
+            current["unassigned_institutions"],
+        "both_team_institutions": current["both_team_institutions"],
+    }
+
+
+def _rep_history(logs, roster, fy_start_year, teams=None,
+                 categories=None, today=None):
+    """Month-wise FY table from the same engine (Apr..Mar)."""
+    teams = tuple(teams or REP_TEAMS)
+    categories = tuple(categories or ("Anganwadi", "School"))
+    classified = _rep_classify_logs(logs, roster)
+    today = today or datetime.date.today()
+    rows = []
+    y, m = fy_start_year, 4
+    for _ in range(12):
+        res = _rep_monthly(logs, roster, y, m, teams, categories,
+                           classified=classified)
+        rows.append({
+            "Month": "{} {}".format(_calendar.month_abbr[m], y),
+            "Screened (unique)": res["screened_total"],
+            "Entries": res["entries"],
+            "Cumulative (sum of months)": res["cumulative_total"],
+            "FY unique children": res["fy_unique_children"],
+            "Conditions": res["conditions_total"],
+            "Visits (institutions)": sum(res["visits"].values()),
+            "Monthly pro-rata %": res["monthly_prorata_pct"],
+            "FY pro-rata %": res["fy_prorata_pct"],
+            "_future": datetime.date(y, m, 1) > today,
+        })
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return rows
+
+
+def _rep_scoreboard(logs, roster, on_date=None, teams=None):
+    """FY Live Scoreboard on the shared engine: cycle achievement,
+    capped %, pending/excess, pro-rata-to-date, trend, pending
+    institutions, projection. Absent excluded; unassigned shown."""
+    from collections import Counter as _Counter
+    on_date = on_date or datetime.date.today()
+    teams = tuple(teams or REP_TEAMS)
+    classified = _rep_classify_logs(logs, roster)
+    fy_start_year = on_date.year if on_date.month >= 4 \
+        else on_date.year - 1
+    fy_start = datetime.date(fy_start_year, 4, 1)
+    fy_end = datetime.date(fy_start_year + 1, 3, 31)
+    windows = {
+        "AW Cycle 1": (fy_start, datetime.date(fy_start_year, 9, 30),
+                       "Anganwadi"),
+        "AW Cycle 2": (datetime.date(fy_start_year, 10, 1), fy_end,
+                       "Anganwadi"),
+        "School FY": (fy_start, fy_end, "School"),
+    }
+    roster_t = _rep_roster_target(roster, teams)
+    achieved, unassigned = {}, 0
+    cond_fy, seen_cond = _Counter(), set()
+    sam_children, mam_children = set(), set()
+    for label, (start, end, cat) in windows.items():
+        per_team = {t: set() for t in teams}
+        for r in classified:
+            if not (r["date"] and start <= r["date"] <= end
+                    and r["category"] == cat and r["covered"]):
+                continue
+            if r["team"] in teams and r["band"] and r["gender"]:
+                per_team[r["team"]].add(r["child_key"])
+        achieved[label] = {t: len(v) for t, v in per_team.items()}
+    for r in classified:
+        if not (r["date"] and fy_start <= r["date"] <= on_date
+                and r["covered"]):
+            continue
+        if r["team_flag"]:
+            unassigned += 1
+            continue
+        if r["team"] not in teams or not r["band"] or not r["gender"]:
+            continue
+        for row_no in r["condition_rows"]:
+            key = (row_no, r["child_key"])
+            if key not in seen_cond:
+                seen_cond.add(key)
+                cond_fy[row_no] += 1
+        if 40 in r["condition_rows"]:
+            sam_children.add(r["child_key"])
+        if any("Moderate Acute Malnutrition" in c
+               for c in r["no_row_conditions"]):
+            mam_children.add(r["child_key"])
+    team_rows = []
+    for t in teams:
+        aw_target = roster_t["by_team_category"].get(
+            (t, "Anganwadi"), 0)
+        sch_target = roster_t["by_team_category"].get((t, "School"), 0)
+        annual_target = aw_target * 2 + sch_target
+        annual_achieved = (achieved["AW Cycle 1"][t]
+                           + achieved["AW Cycle 2"][t]
+                           + achieved["School FY"][t])
+        stats = _sr_coverage_stats(annual_target, annual_achieved)
+        team_rows.append({
+            "Team": "TEAM-" + t, "AW roster": aw_target,
+            "School roster": sch_target,
+            "Annualised target": annual_target,
+            "AW Cycle 1": achieved["AW Cycle 1"][t],
+            "AW Cycle 2": achieved["AW Cycle 2"][t],
+            "School FY": achieved["School FY"][t],
+            "Achieved": annual_achieved,
+            "Coverage % (capped)": stats["capped_pct"],
+            "Raw %": stats["raw_pct"], "Pending": stats["pending"],
+            "Excess": stats["excess"]})
+    total_target = sum(r["Annualised target"] for r in team_rows)
+    total_achieved = sum(r["Achieved"] for r in team_rows)
+    total_stats = _sr_coverage_stats(total_target, total_achieved)
+    fy_days = (fy_end - fy_start).days + 1
+    elapsed = max(min((on_date - fy_start).days + 1, fy_days), 0)
+    prorata_expected = total_target * elapsed / fy_days \
+        if fy_days else 0
+    district_target = sum(
+        REP_DISTRICT_TARGETS[t][b][g]
+        for t in teams for b in REP_BANDS for g in ("male", "female"))
+    # Trend + recent rate for projection.
+    trend = _rep_history(logs, roster, fy_start_year, teams,
+                         today=on_date)
+    recent_start = on_date - datetime.timedelta(days=27)
+    recent_unique = len({
+        r["child_key"] for r in classified
+        if r["date"] and recent_start <= r["date"] <= on_date
+        and r["covered"] and r["team"] in teams
+        and r["band"] and r["gender"]})
+    daily_rate = recent_unique / 28.0
+    pending = total_stats["pending"]
+    projected = None
+    if pending == 0:
+        projected = on_date
+    elif daily_rate > 0:
+        projected = on_date + datetime.timedelta(
+            days=int(pending / daily_rate) + 1)
+    # Pending institutions via Coverage v2 builder (same definitions).
+    inst_status = _Counter()
+    try:
+        for cat in ("Anganwadi", "School"):
+            cov = _cov_build(
+                [dict(r, category=cat) for r in roster
+                 if ("Anganwadi" in str(r.get("category", "")))
+                 == (cat == "Anganwadi")],
+                [{"date": r["date"], "institution": r["institution"],
+                  "name": r.get("name", ""), "dob": r.get("dob_raw", ""), "source": r["source"]}
+                 for r in classified if r["category"] == cat],
+                cat, on_date=on_date, allowed_teams=set(teams))
+            for row in cov["rows"]:
+                inst_status[row["Status"]] += 1
+    except Exception:
+        inst_status = _Counter()
+    return {
+        "fy_label": "FY {}-{}".format(fy_start_year,
+                                      str(fy_start_year + 1)[-2:]),
+        "team_rows": team_rows, "total_target": total_target,
+        "total_achieved": total_achieved,
+        "coverage": total_stats,
+        "prorata_expected": round(prorata_expected),
+        "prorata_pct": round(total_achieved / prorata_expected * 100, 1)
+        if prorata_expected else 0.0,
+        "district_target": district_target,
+        "roster_target": roster_t,
+        "unassigned_covered_rows": unassigned,
+        "conditions_fy": cond_fy,
+        "conditions_total": sum(cond_fy.values()),
+        "sam_children": len(sam_children),
+        "mam_children": len(mam_children),
+        "trend": [r for r in trend if not r["_future"]],
+        "recent_daily_rate": round(daily_rate, 1),
+        "projected_completion": projected,
+        "institution_status": dict(inst_status),
+    }
+
+
+def _rep_can(user, action):
+    """Module 12 permissions, enforced in code before preview/
+    download/manual edit. Super Admin: full. THO: aggregate
+    preview + Excel download, no manual edit, no line list (none
+    exists). MO/staff/Viewer/ANM/Pharmacist/CMTC: no access."""
+    preset = str((user or {}).get("preset", "")).strip()
+    if preset == "Super Admin":
+        return action in ("preview", "download", "manual", "history",
+                          "scoreboard")
+    if preset == "THO":
+        return action in ("preview", "download", "history",
+                          "scoreboard")
+    return False
+
+
+def _rep_allowed_teams(user):
+    # Only Super Admin and THO reach Module 12; both see both teams.
+    return REP_TEAMS
+
+
+def _rep_validate(result, manual=None, require_manual=False):
+    """Validation gate. Returns (errors, warnings). Manual block is
+    asked, never assumed: final download needs explicit confirm."""
+    errors, warnings = [], list(result.get("warnings", []))
+    band_sum = sum(result["screened"].values())
+    if band_sum != result["screened_total"]:
+        errors.append("Age/gender cells do not sum to screened total.")
+    for key, val in result["screened"].items():
+        if result["cumulative"].get(key, 0) < val:
+            errors.append(
+                "Cumulative below current month for {}.".format(key))
+            break
+    if result["screened_total"] == 0:
+        warnings.append("No classified screened children this month.")
+    manual = manual or {}
+    if require_manual and not manual.get("_verified"):
+        errors.append(
+            "Manual block (Form I/II, referral, DEIC/spectacles) "
+            "not verified yet. Fill it or confirm true zeros.")
+    for key, label in REP_MANUAL_FIELDS:
+        val = manual.get(key)
+        if val is not None and (not isinstance(val, (int, float))
+                                or val < 0):
+            errors.append("{} must be zero or more.".format(label))
+    return errors, warnings
+
+
+def _rep_audit(event, result=None, outcome=""):
+    """Audit preview/download/manual with month/team/total only."""
+    try:
+        details = ""
+        if result:
+            details = "month={}-{:02d}; teams={}; screened={}; " \
+                      "outcome={}".format(
+                          result["year"], result["month"],
+                          ",".join(result["teams"]),
+                          result["screened_total"], outcome)[:300]
+        _auth_audit(event, module="12. Automated State Report",
+                    details=details)
+        _auth_flush_audit()
+    except Exception:
+        pass
+
+
+def _rep_logs_from_frame(frame, category):
+    """Daily-log frame -> engine log dicts (exact header names first,
+    contains-match fallback; Entry_Source/Status carried)."""
+    if frame is None or getattr(frame, "empty", True):
+        return []
+    date_col = _cov_find_col(frame, ["screening date", "date"])
+    inst_col = _cov_find_col(frame, ["institute", "institution"])
+    name_col = _cov_find_col(frame, ["child name", "student name"])
+    dob_col = _cov_find_col(frame, ["dob"])
+    gender_col = _cov_find_col(frame, ["gender"])
+    disease_col = _cov_find_col(frame, ["diseases", "disease", "4d"])
+    status_col = _cov_find_col(frame, ["status"])
+    source_col = _cov_find_col(frame, ["entry_source"])
+    if not date_col or not inst_col:
+        return []
+    records = []
+    for _, rec in frame.iterrows():
+        records.append({
+            "date": rec.get(date_col, ""),
+            "institution": rec.get(inst_col, ""),
+            "name": rec.get(name_col, "") if name_col else "",
+            "dob": rec.get(dob_col, "") if dob_col else "",
+            "gender": rec.get(gender_col, "") if gender_col else "",
+            "diseases": rec.get(disease_col, "")
+            if disease_col else "",
+            "status": rec.get(status_col, "") if status_col else "",
+            "source": rec.get(source_col, "") if source_col else "",
+            "category": category})
+    return records
+
+
+def _rep_roster_from_frames(aw_frame, school_frame):
+    roster = []
+    for frame, cat in ((aw_frame, "Anganwadi"),
+                       (school_frame, "School")):
+        for rec in _cov_roster_from_frame(frame, cat):
+            rec = dict(rec)
+            rec["category"] = cat
+            roster.append(rec)
+    return roster
+
+
+_REP_SCREEN_CELLS = {"6w_3y": {"male": "C10", "female": "C11"},
+                     "3_6y": {"male": "I10", "female": "I11"},
+                     "6_18y": {"male": "O10", "female": "O11"}}
+_REP_PRIOR_HELPERS = {"6w_3y": "AA", "3_6y": "AB", "6_18y": "AC"}
+_REP_COND_COLS = {"6w_3y": {"male": "C", "female": "D"},
+                  "3_6y": {"male": "F", "female": "G"},
+                  "6_18y": {"male": "I", "female": "J"}}
+_REP_TARGET_CELLS = {"6w_3y": {"male": "B10", "female": "B11"},
+                     "3_6y": {"male": "H10", "female": "H11"},
+                     "6_18y": {"male": "N10", "female": "N11"}}
+
+
+def _rep_fill_excel(template_bytes, result, manual=None):
+    """Fill cleaned district template from engine result. Preview
+    numbers are the exact input cells written here. Month/FY/team
+    labels auto-set everywhere; Sec_ter_Care removed if present;
+    DRAFT_NOTE carries bridge/manual/warnings. Returns bytes."""
+    from openpyxl import load_workbook as _load_wb
+    manual = manual or {}
+    year, month = result["year"], result["month"]
+    mon_upper = _calendar.month_name[month].upper()
+    mon_abbr = _calendar.month_abbr[month].upper()
+    fy_start = year if month >= 4 else year - 1
+    fy_label = "{}-{}".format(fy_start, str(fy_start + 1)[-2:])
+    month_end = datetime.date(
+        year, month, _calendar.monthrange(year, month)[1])
+    wb = _load_wb(BytesIO(template_bytes))
+    if "Sec_ter_Care" in wb.sheetnames:
+        del wb["Sec_ter_Care"]
+    # Label sweep: stale month/FY labels in header areas only.
+    _stale_months = ("NOVEMBER", "NOVEEMBER", "MARCH", "JULY",
+                     "JANUARY", "FEBRUARY")
+    for ws in wb.worksheets:
+        for row in ws.iter_rows(min_row=1, max_row=8):
+            for cell in row:
+                if isinstance(cell.value, str):
+                    v = cell.value
+                    for stale in _stale_months:
+                        v = v.replace(stale, mon_upper)
+                    v = v.replace("2025-26", fy_label).replace(
+                        "2024-25", fy_label)
+                    if v.strip() in ("NOV", "Nov"):
+                        v = mon_abbr
+                    cell.value = v
+    for team in REP_TEAMS:
+        sheet = "FormIII{}".format(team)
+        if sheet not in wb.sheetnames:
+            continue
+        ws = wb[sheet]
+        ws["K5"] = "MHT-{}".format(team)
+        ws["O5"] = mon_upper
+        ws["R5"] = year
+        ws["A20"] = ("Number of Children screened in {} {} "
+                     "(Reporting Month)".format(mon_upper, year))
+        ws["C188"] = month_end
+        ws["AA9"] = "Prior cumulative (engine input)"
+        for band in REP_BANDS:
+            for gender in ("male", "female"):
+                cur = result["screened"].get((team, band, gender), 0) \
+                    if team in result["teams"] else 0
+                prior = result["prior_cumulative"].get(
+                    (team, band, gender), 0) \
+                    if team in result["teams"] else 0
+                ws[_REP_SCREEN_CELLS[band][gender]] = cur
+                helper = _REP_PRIOR_HELPERS[band] + \
+                    _REP_SCREEN_CELLS[band][gender][1:]
+                ws[helper] = prior
+                cum_cell = {"6w_3y": "D", "3_6y": "J",
+                            "6_18y": "P"}[band] + \
+                    _REP_SCREEN_CELLS[band][gender][1:]
+                ws[cum_cell] = "={}+{}".format(
+                    helper, _REP_SCREEN_CELLS[band][gender])
+                ws[_REP_TARGET_CELLS[band][gender]] = \
+                    REP_DISTRICT_TARGETS[team][band][gender]
+        for row_no in REP_CONDITION_ROWS:
+            for band in REP_BANDS:
+                for gender in ("male", "female"):
+                    ws["{}{}".format(_REP_COND_COLS[band][gender],
+                                     row_no)] = result[
+                        "conditions"].get(
+                            (team, band, gender, row_no), 0) \
+                        if team in result["teams"] else 0
+        # Visits conducted: AW Visit 1 Apr-Sep / Visit 2 Oct-Mar.
+        aw_visits = result["visits_by_category"].get(
+            (team, "Anganwadi"), 0)
+        sch_visits = result["visits_by_category"].get(
+            (team, "School"), 0)
+        ws["E16"] = aw_visits if month in (4, 5, 6, 7, 8, 9) else 0
+        ws["E17"] = aw_visits if month in (10, 11, 12, 1, 2, 3) else 0
+        ws["E18"] = sch_visits
+    if "Form_I" in wb.sheetnames:
+        ws = wb["Form_I"]
+        ws["E6"], ws["G6"] = mon_upper, year
+        ws["I11"] = manual.get("form1_deliveries_1240309_male", 0)
+        ws["K11"] = manual.get("form1_deliveries_1240309_female", 0)
+        ws["M11"] = manual.get("form1_deliveries_1240315_male", 0)
+        ws["O11"] = manual.get("form1_deliveries_1240315_female", 0)
+        ws["I16"] = manual.get("form1_identified_1240309", 0)
+        ws["M16"] = manual.get("form1_identified_1240315", 0)
+    if "Form_II" in wb.sheetnames:
+        ws = wb["Form_II"]
+        ws["F6"], ws["H6"] = mon_abbr, year
+        if manual.get("asha_count") is not None:
+            ws["C6"] = manual["asha_count"]
+        ws["I9"] = manual.get("form2_deliveries_1240309_male", 0)
+        ws["K9"] = manual.get("form2_deliveries_1240309_female", 0)
+        ws["M9"] = manual.get("form2_deliveries_1240315_male", 0)
+        ws["O9"] = manual.get("form2_deliveries_1240315_female", 0)
+        ws["I14"] = manual.get("form2_identified_1240309", 0)
+        ws["M14"] = manual.get("form2_identified_1240315", 0)
+    # District summary sheet: rename NOV -> month abbr, manual rows.
+    summary = None
+    for name in ("NOV", mon_abbr):
+        if name in wb.sheetnames:
+            summary = wb[name]
+            break
+    if summary is not None:
+        summary.title = mon_abbr
+        summary["D1"] = "JUNAGADH DISTRICT {}".format(fy_label)
+        summary["E1"] = datetime.date(year, month, 1)
+        summary["E73"] = manual.get("deic_referred", 0)
+        summary["E75"] = manual.get("cochlear_done", 0)
+        summary["E76"] = manual.get("spectacles", 0)
+        summary["E77"] = manual.get("kidney_cases", 0)
+        summary["E79"] = manual.get("cancer_cases", 0)
+        summary["E80"] = manual.get("thalassemia_cases", 0)
+        summary["E81"] = manual.get("rare_disease_cases", 0)
+    if "TEAMIDVISE" in wb.sheetnames:
+        ws = wb["TEAMIDVISE"]
+        ws["G3"] = datetime.date(year, month, 1)
+    for name in ("Form_I DP", "Matrix", "Sheet1", "Sheet2",
+                 "FormIII1240309", "FormIII1240315"):
+        if name in wb.sheetnames:
+            wb[name].sheet_state = "hidden"
+    if "DRAFT_NOTE" in wb.sheetnames:
+        del wb["DRAFT_NOTE"]
+    note = wb.create_sheet("DRAFT_NOTE")
+    b = result["bridge"]
+    lines = [
+        "Generated by RBSK Module 12 shared reporting engine.",
+        "Month: {} | Teams: {} | Manual verified: {}".format(
+            result["month_label"], ", ".join(result["teams"]),
+            bool(manual.get("_verified"))),
+        "Definitions: unique child headline; cumulative = sum of "
+        "monthly unique; absent excluded; record source labelled.",
+        "Bridge: entries {} -> absent excluded {} -> covered {} "
+        "-> unassigned {} / both-team {} / unclassifiable {} "
+        "-> classified rows {} -> duplicates removed {} "
+        "-> screened cells {} (unique children {})".format(
+            b["entries"], b["absent_excluded"], b["covered_rows"],
+            b["unassigned_rows"], b["both_team_rows"],
+            b["unclassifiable_rows"], b["classified_rows"],
+            b["duplicate_rows_removed"], b["screened_cells"],
+            b["unique_children"]),
+        "Cumulative (sum of months): {} | FY unique children: {}"
+        .format(result["cumulative_total"],
+                result["fy_unique_children"]),
+        "Referral confirmed: {} | Referral managed: {}".format(
+            manual.get("referral_confirmed", ""),
+            manual.get("referral_managed", "")),
+    ] + ["Warning: " + w for w in result["warnings"]]
+    for i, line in enumerate(lines, start=1):
+        note.cell(row=i, column=1, value=line)
+    wb.calculation.fullCalcOnLoad = True
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
 
 
 # ==========================================
@@ -8171,417 +9102,389 @@ elif menu == "11. Annual FY Planner":
 # MODULE 12: AUTOMATED STATE REPORTING & SCOREBOARD
 # ==========================================
 elif menu == "12. Automated State Report":
-    render_header("Automatic Report Generator", "Get real-time reports", "📅", "#f59e0b")
-    st.write("Generate official Form III exports and track your team's annual targets.")
+    render_header("Automatic Report Generator",
+                  "Monthly district report + live scoreboard, "
+                  "one shared counting engine", "📅", "#f59e0b")
+    if not _rep_can(current_user, "preview"):
+        st.error("🚫 You do not have access to Module 12 reports.")
+        st.stop()
+    _rep_teams_allowed = _rep_allowed_teams(current_user)
+    if not _rep_teams_allowed:
+        st.error("🚫 No team is assigned to your account for reports.")
+        st.stop()
+    _rep_is_mo = str(current_user.get("preset", "")) == "MO"
+    _rep_can_download = _rep_can(current_user, "download")
+    _rep_can_manual = _rep_can(current_user, "manual")
+    if _rep_is_mo:
+        st.info("Own-team preview only (TEAM-{}). Download and "
+                "manual block are Admin/THO only.".format(
+                    _rep_teams_allowed[0]))
+    _rep_view = st.radio(
+        "View", ["📄 Monthly Report", "🎯 Live Scoreboard",
+                 "🗓️ Month-wise History"],
+        horizontal=True, key="rep_view")
+    _rep_aw_logs, _rep_sch_logs, _ = get_daily_logs()
+    _rep_logs = (_rep_logs_from_frame(_rep_aw_logs, "Anganwadi")
+                 + _rep_logs_from_frame(_rep_sch_logs, "School"))
+    _rep_roster = _rep_roster_from_frames(df_aw_master,
+                                          df_all_students)
+    _rep_today = datetime.date.today()
+    if st.button("🔄 Force Sync Latest Data", key="rep_sync"):
+        clear_module_caches(menu)
+        st.session_state.pop("rep_result_cache", None)
+        st.rerun()
+    _rep_cache = st.session_state.setdefault("rep_result_cache", {})
+    _rep_cache_base = (_module_sync_generation(menu), len(_rep_logs),
+                       len(_rep_roster))
 
-    # 🚀 Force Refresh Button for the Command Center
-    col_btn1, col_btn2 = st.columns([8, 2])
-    with col_btn2:
-        if st.button("🔄 Force Sync Latest Data"):
-            clear_module_caches(menu)
-            st.toast("Data synchronized with live Google Sheets!", icon="✅")
-            import time
-            time.sleep(0.5)
-            st.rerun()
-
-    tab_form3, tab_scoreboard = st.tabs(["📄 Form III (Govt Export)", "🎯 Live Scoreboard (Target vs. Achievement)"])
-
-    # 🚀 Fetch Master Mapping globally so both tabs run lightning fast!
-    with st.spinner("Synchronizing Master Team Databases..."):
-        # Memory fix: reuse the master frames the lazy loader already
-        # fetched instead of re-downloading both sheets on every rerun.
-        master_aw = df_aw_master
-        master_sch = df_all_students
-
-        # 🚀 THE FIX: Strict Matching Priority
-        def find_m_col(df, keys):
-            # 1. Exact match (case insensitive)
-            for k in keys:
-                for c in df.columns:
-                    if k.strip().upper() == str(c).strip().upper():
-                        return c
-            # 2. Contains match
-            for k in keys:
-                for c in df.columns:
-                    if k.strip().upper() in str(c).upper():
-                        return c
-            return None
-
-        # 🧹 THE FIX: GHOST ROW PURGER 🧹
-        if not master_aw.empty:
-            aw_name_col = find_m_col(master_aw, ["BENEFICIARY NAME", "CHILD NAME", "NAME", "CHILD", "STUDENT"])
-            if aw_name_col:
-                master_aw = master_aw[master_aw[aw_name_col].astype(str).str.strip() != '']
-                
-        if not master_sch.empty:
-            sch_name_col = find_m_col(master_sch, ["STUDENT NAME", "CHILD NAME", "NAME", "CHILD", "STUDENT"])
-            if sch_name_col:
-                master_sch = master_sch[master_sch[sch_name_col].astype(str).str.strip() != '']
-
-        # Now map the clean data
-        aw_loc_key = find_m_col(master_aw, ["AWC NAME", "AWC", "INSTITUTE", "CENTER"])
-        aw_team_key = find_m_col(master_aw, ["TEAM"])
-        aw_gender_key = find_m_col(master_aw, ["GENDER", "SEX"])
-        aw_beneficiary_key = find_m_col(master_aw, ["BENEFICIARY TYPE"])
-
-        sch_loc_key = find_m_col(master_sch, ["SCHOOL NAME", "SCHOOL", "INSTITUTION"])
-        sch_team_key = find_m_col(master_sch, ["TEAM"])
-        sch_gender_key = find_m_col(master_sch, ["GENDER", "SEX"])
-
-        team_lookup = {}
-        if aw_loc_key and aw_team_key:
-            team_lookup.update(dict(zip(master_aw[aw_loc_key].astype(str).str.strip(), master_aw[aw_team_key].astype(str).str.strip())))
-        if sch_loc_key and sch_team_key:
-            team_lookup.update(dict(zip(master_sch[sch_loc_key].astype(str).str.strip(), master_sch[sch_team_key].astype(str).str.strip())))
-
-    df_aw_daily, df_sch_daily, _ = get_daily_logs()
-
-    # 🚀 THE ULTIMATE COLUMN STANDARDIZATION ENGINE 🚀
-    # This prevents Pandas from dropping School Data when joining with Anganwadi data!
-    def standardize_daily_logs(df, source_type):
-        if df.empty: return df
-        df = df.copy()
-        df['Source'] = source_type
-        
-        def get_c(keywords):
-            for k in keywords:
-                for c in df.columns:
-                    if k.lower() == str(c).strip().lower(): return c
-            for k in keywords:
-                for c in df.columns:
-                    if k.lower() in str(c).lower(): return c
-            return None
-
-        if source_type == 'Anganwadi':
-            loc_c = get_c(['institute', 'awc name', 'aw name', 'awc', 'center', 'anganwadi'])
-        else:
-            loc_c = get_c(['school name', 'school', 'institution', 'inst'])
-        df['Official_Institution'] = df[loc_c] if loc_c else "Unknown"
-
-        name_c = get_c(['child name', 'student name', 'beneficiary name', 'name', 'child', 'student'])
-        df['Official_Child_Name'] = df[name_c] if name_c else "Unknown"
-
-        dt_c = get_c(['date of screening', 'screening date', 'date'])
-        df['Official_Date'] = df[dt_c] if dt_c else pd.NaT
-
-        dob_c = get_c(['dob', 'date of birth'])
-        df['Official_DOB'] = df[dob_c] if dob_c else pd.NaT
-
-        g_c = get_c(['gender', 'sex'])
-        df['Official_Gender'] = df[g_c] if g_c else "U"
-
-        dis_c = get_c(['disease', '4d', 'defect'])
-        df['Official_Disease'] = df[dis_c] if dis_c else "None"
-
-        stat_c = get_c(['status', 'sam', 'mam'])
-        df['Official_Status'] = df[stat_c] if stat_c else "Normal"
-        
-        return df
-
-    if not df_aw_daily.empty or not df_sch_daily.empty:
-        clean_aw_daily = standardize_daily_logs(df_aw_daily, 'Anganwadi')
-        clean_sch_daily = standardize_daily_logs(df_sch_daily, 'School')
-        
-        df_combined = pd.concat([clean_aw_daily, clean_sch_daily], ignore_index=True)
-        
-        # Map Teams Globally
-        df_combined['Mapped_Team'] = df_combined['Official_Institution'].astype(str).str.strip().map(team_lookup).fillna("Unassigned")
-
-        # Parse Dates
-        df_combined['Official_Date'] = df_combined['Official_Date'].astype(str).str.strip()
-        df_combined['Official_DOB'] = df_combined['Official_DOB'].astype(str).str.strip()
-        
-        parsed_date_strict = pd.to_datetime(df_combined['Official_Date'], format='%Y-%m-%d', errors='coerce')
-        parsed_dob_strict = pd.to_datetime(df_combined['Official_DOB'], format='%Y-%m-%d', errors='coerce')
-
-        cleaned_date_str = df_combined['Official_Date'].astype(str).str.replace('/', '-').str.replace('.', '-', regex=False)
-        cleaned_dob_str = df_combined['Official_DOB'].astype(str).str.replace('/', '-').str.replace('.', '-', regex=False)
-
-        parsed_date_fallback = pd.to_datetime(cleaned_date_str, dayfirst=True, format='mixed', errors='coerce')
-        parsed_dob_fallback = pd.to_datetime(cleaned_dob_str, dayfirst=True, format='mixed', errors='coerce')
-
-        df_combined['Official_Date'] = parsed_date_strict.fillna(parsed_date_fallback)
-        df_combined['Official_DOB'] = parsed_dob_strict.fillna(parsed_dob_fallback)
-        
-        df_combined = df_combined.dropna(subset=['Official_Date'])
-    else:
-        df_combined = pd.DataFrame()
-
-    # ==========================================
-    # 📄 TAB 1: FORM III (TEAM-WISE)
-    # ==========================================
-    with tab_form3:
-        if not df_combined.empty:
-            st.write("### 🗓️ Report Timeframe")
-            
-            col_y, col_m = st.columns(2)
-            with col_y:
-                selected_year = st.selectbox("📅 Select Year", ["2024", "2025", "2026", "2027"], index=2)
-            with col_m:
-                months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
-                import datetime
-                current_month_index = datetime.datetime.now().month - 1
-                selected_month = st.selectbox("🗓️ Select Month", months, index=current_month_index)
-            
-            st.divider()
-
-            month_num = months.index(selected_month) + 1
-            report_df = df_combined[
-                (df_combined['Official_Date'].dt.year == int(selected_year)) & 
-                (df_combined['Official_Date'].dt.month == month_num)
-            ].copy()
-
-            if report_df.empty:
-                st.info(f"No screenings found for {selected_month} {selected_year}.")
+    if _rep_view == "📄 Monthly Report":
+        _rep_fy_years = list(range(_rep_today.year - 1,
+                                   _rep_today.year + 2))
+        _rep_c1, _rep_c2, _rep_c3, _rep_c4 = st.columns(4)
+        with _rep_c1:
+            _rep_fy = st.selectbox(
+                "Financial year (starts April)", _rep_fy_years,
+                index=_rep_fy_years.index(
+                    _rep_today.year if _rep_today.month >= 4
+                    else _rep_today.year - 1),
+                format_func=lambda y: "FY {}-{}".format(
+                    y, str(y + 1)[-2:]), key="rep_fy")
+        _rep_month_options = []
+        _yy, _mm = _rep_fy, 4
+        for _ in range(12):
+            _rep_month_options.append((_yy, _mm))
+            _mm += 1
+            if _mm > 12:
+                _yy, _mm = _yy + 1, 1
+        _rep_default_month = min(
+            [x for x in _rep_month_options
+             if x <= (_rep_today.year, _rep_today.month)]
+            or [_rep_month_options[0]])
+        with _rep_c2:
+            _rep_year_month = st.selectbox(
+                "Report month", _rep_month_options,
+                index=_rep_month_options.index(_rep_default_month),
+                format_func=lambda x: "{} {}".format(
+                    _calendar.month_name[x[1]], x[0]),
+                key="rep_month")
+        with _rep_c3:
+            if len(_rep_teams_allowed) == 1:
+                _rep_team_choice = "TEAM-" + _rep_teams_allowed[0]
+                st.info("Team: {} (locked)".format(_rep_team_choice))
             else:
-                report_df['Age_Years'] = (report_df['Official_Date'] - report_df['Official_DOB']).dt.days / 365.25
-                
-                def bucket_age(age):
-                    if pd.isna(age): return "Unknown"
-                    if age <= 3.0: return "0-3 Years"
-                    if age <= 6.0: return "3-6 Years"
-                    else: return "6-18 Years"
-                
-                report_df['Govt_Age_Bucket'] = report_df['Age_Years'].apply(bucket_age)
-                report_df['Clean_Gender'] = report_df['Official_Gender'].astype(str).str.upper().str[0]
+                _rep_team_choice = st.selectbox(
+                    "Team", ["Both teams", "TEAM-1240309",
+                             "TEAM-1240315"], key="rep_team")
+        with _rep_c4:
+            _rep_category = st.selectbox(
+                "Category", ["Anganwadi + School", "Anganwadi",
+                             "School"], key="rep_category")
+        _rep_teams = _rep_teams_allowed if \
+            _rep_team_choice == "Both teams" else (
+                _rep_team_choice.replace("TEAM-", ""),)
+        _rep_categories = ("Anganwadi", "School") if \
+            _rep_category == "Anganwadi + School" else (_rep_category,)
+        _rep_key = _rep_cache_base + ("monthly", _rep_year_month,
+                                      _rep_teams, _rep_categories)
+        if _rep_key not in _rep_cache:
+            _rep_cache[_rep_key] = _rep_monthly(
+                _rep_logs, _rep_roster, _rep_year_month[0],
+                _rep_year_month[1], teams=_rep_teams,
+                categories=_rep_categories)
+        _rep_result = _rep_cache[_rep_key]
+        _rep_preview_key = "rep_preview_{}_{}_{}_{}".format(
+            _rep_year_month[0], _rep_year_month[1],
+            "-".join(_rep_teams), _rep_category)
+        if not st.session_state.get(_rep_preview_key):
+            st.session_state[_rep_preview_key] = True
+            _rep_audit("report_previewed", _rep_result, "preview")
+        if (_rep_year_month[0], _rep_year_month[1]) == \
+                (_rep_today.year, _rep_today.month):
+            st.warning("Month in progress to {} — draft only, "
+                       "final report after month-end.".format(
+                           _rep_today.isoformat()))
+        _rep_m1, _rep_m2, _rep_m3, _rep_m4 = st.columns(4)
+        _rep_m1.metric("Screened (unique children)",
+                       "{:,}".format(_rep_result["screened_total"]))
+        _rep_m2.metric("Entries (workload)",
+                       "{:,}".format(_rep_result["entries"]))
+        _rep_m3.metric("Cumulative (sum of months)",
+                       "{:,}".format(_rep_result["cumulative_total"]))
+        _rep_m4.metric("FY unique children",
+                       "{:,}".format(
+                           _rep_result["fy_unique_children"]))
+        _rep_m5, _rep_m6, _rep_m7, _rep_m8 = st.columns(4)
+        _rep_m5.metric("District target (annual)",
+                       "{:,}".format(_rep_result["district_target"]))
+        _rep_m6.metric("Monthly pro-rata %",
+                       "{}%".format(
+                           _rep_result["monthly_prorata_pct"]))
+        _rep_m7.metric("FY pro-rata %",
+                       "{}%".format(_rep_result["fy_prorata_pct"]))
+        _rep_m8.metric("Conditions identified",
+                       "{:,}".format(_rep_result["conditions_total"]))
+        st.caption(
+            "Roster coverage target (separate, labelled): {:,} "
+            "children, annualised {:,}. District target above is "
+            "for pro-rata only.".format(
+                _rep_result["roster_target"]["total"],
+                _rep_result["roster_target"]["annualised"]))
+        st.subheader("Form III preview — identical to Excel "
+                     "input cells")
+        _rep_preview_rows = []
+        for _team in _rep_teams:
+            for _band in REP_BANDS:
+                _rep_preview_rows.append({
+                    "Team": "TEAM-" + _team,
+                    "Age band": REP_BAND_LABELS[_band],
+                    "Male": _rep_result["screened"].get(
+                        (_team, _band, "male"), 0),
+                    "Female": _rep_result["screened"].get(
+                        (_team, _band, "female"), 0),
+                    "Total": sum(_rep_result["screened"].get(
+                        (_team, _band, g), 0)
+                        for g in ("male", "female")),
+                    "Cumulative": sum(_rep_result["cumulative"].get(
+                        (_team, _band, g), 0)
+                        for g in ("male", "female")),
+                    "District target": sum(
+                        REP_DISTRICT_TARGETS[_team][_band][g]
+                        for g in ("male", "female")),
+                })
+        st.dataframe(pd.DataFrame(_rep_preview_rows),
+                     use_container_width=True, hide_index=True)
+        _rep_src = _rep_result["source_split"]
+        st.write(
+            "**Entry source (unique children):** Present {} · "
+            "AWW/School Record {} · Screened (source not "
+            "recorded) {} · Absent excluded {} (internal "
+            "follow-up only)".format(
+                _rep_src.get(M2_SOURCE_PRESENT, 0),
+                _rep_src.get(M2_SOURCE_AWW, 0)
+                + _rep_src.get(M2_SOURCE_SCHOOL, 0),
+                _rep_src.get(M2_SOURCE_UNKNOWN, 0),
+                _rep_result["bridge"]["absent_excluded"]))
+        with st.expander("Bridge: entries → unique → classified "
+                         "+ warnings"):
+            _b = _rep_result["bridge"]
+            st.write(
+                "Entries {} → absent excluded {} → covered rows {} "
+                "→ unassigned {} / both-team {} / unclassifiable "
+                "{} → classified rows {} → duplicate rows removed "
+                "{} → screened cells {} (unique children {})"
+                .format(_b["entries"], _b["absent_excluded"],
+                        _b["covered_rows"], _b["unassigned_rows"],
+                        _b["both_team_rows"],
+                        _b["unclassifiable_rows"],
+                        _b["classified_rows"],
+                        _b["duplicate_rows_removed"],
+                        _b["screened_cells"], _b["unique_children"]))
+            for _w in _rep_result["warnings"]:
+                st.warning(_w)
+            if _rep_result["no_row_conditions"]:
+                st.write("No district row: " + ", ".join(
+                    "{} {}".format(k, v) for k, v in
+                    _rep_result["no_row_conditions"].most_common(12)))
+        with st.expander("Condition table (district 44 rows)"):
+            _rep_cond_rows = []
+            for _row_no, _label in REP_CONDITION_ROWS.items():
+                _total = sum(
+                    v for (t, b, g, r), v in
+                    _rep_result["conditions"].items() if r == _row_no)
+                if _total:
+                    _rep_cond_rows.append(
+                        {"Row": _row_no, "Condition": _label,
+                         "Children": _total})
+            st.dataframe(pd.DataFrame(_rep_cond_rows),
+                         use_container_width=True, hide_index=True)
+        # Manual block: asked, never assumed. Admin only edits;
+        # THO downloads aggregate Excel with draft note if unverified.
+        _rep_manual = dict(st.session_state.get("rep_manual", {}))
+        if _rep_can_manual:
+            st.subheader("Manual block (Form I / II, referral, "
+                         "DEIC / spectacles)")
+            st.caption("App draft counts must be verified here. "
+                       "Zeros are accepted only when you confirm "
+                       "they are true zeros.")
+            _rep_manual_cols = st.columns(2)
+            for _i, (_key, _label) in enumerate(REP_MANUAL_FIELDS):
+                with _rep_manual_cols[_i % 2]:
+                    _rep_manual[_key] = st.number_input(
+                        _label, min_value=0, step=1,
+                        value=int(_rep_manual.get(_key, 0) or 0),
+                        key="rep_manual_" + _key)
+            _rep_manual["_verified"] = st.checkbox(
+                "Manual block verified (zeros above are true zeros)",
+                value=bool(_rep_manual.get("_verified")),
+                key="rep_manual_verified")
+            if st.button("Save manual block", key="rep_manual_save"):
+                st.session_state["rep_manual"] = _rep_manual
+                _rep_audit("report_manual_saved", _rep_result,
+                           "manual_saved")
+                st.success("Manual block saved for this session.")
+            st.session_state["rep_manual"] = _rep_manual
+        _rep_errors, _rep_warnings = _rep_validate(
+            _rep_result, _rep_manual,
+            require_manual=_rep_can_manual)
+        for _e in _rep_errors:
+            st.error(_e)
+        if _rep_can_download:
+            st.subheader("Download district Excel")
+            _rep_template_bytes = None
+            _rep_template_path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)),
+                "template_clean.xlsx")
+            if os.path.exists(_rep_template_path):
+                with open(_rep_template_path, "rb") as _fh:
+                    _rep_template_bytes = _fh.read()
+                st.caption("Using district template file beside "
+                           "the app (template_clean.xlsx).")
+            elif os.path.exists(_rep_template_path + ".b64"):
+                import base64 as _b64
+                with open(_rep_template_path + ".b64", "rb") as _fh:
+                    _rep_template_bytes = _b64.b64decode(_fh.read())
+                st.caption("Using district template beside the app "
+                           "(template_clean.xlsx.b64).")
+            _rep_uploaded = st.file_uploader(
+                "Or upload district template Excel (overrides)",
+                type=["xlsx"], key="rep_template_upload")
+            if _rep_uploaded is not None:
+                _rep_template_bytes = _rep_uploaded.getvalue()
+            if _rep_template_bytes and not _rep_errors:
+                try:
+                    _rep_xlsx = _rep_fill_excel(
+                        _rep_template_bytes, _rep_result, _rep_manual)
+                    _rep_fname = "RBSK_Monthly_Report_{}_{}.xlsx" \
+                        .format(_calendar.month_abbr[
+                            _rep_year_month[1]].upper(),
+                            _rep_year_month[0])
+                    if st.download_button(
+                            "⬇️ Download district Excel ({})".format(
+                                _rep_result["month_label"]),
+                            data=_rep_xlsx, file_name=_rep_fname,
+                            mime="application/vnd.openxmlformats-"
+                                 "officedocument.spreadsheetml.sheet",
+                            key="rep_excel_download"):
+                        _rep_audit("report_downloaded", _rep_result,
+                                   "excel")
+                except Exception as _exc:
+                    st.error("Excel generation failed: {}".format(_exc))
+            elif not _rep_template_bytes:
+                st.warning(
+                    "District template file not found beside app.py "
+                    "and none uploaded — Excel download unavailable. "
+                    "Aggregate CSV below still works.")
+            _rep_csv = pd.DataFrame(_rep_preview_rows).to_csv(
+                index=False).encode("utf-8")
+            if st.download_button(
+                    "⬇️ Download aggregate preview CSV",
+                    data=_rep_csv,
+                    file_name="RBSK_Monthly_Preview_{}_{}.csv".format(
+                        _calendar.month_abbr[_rep_year_month[1]],
+                        _rep_year_month[0]),
+                    mime="text/csv", key="rep_csv_download"):
+                _rep_audit("report_downloaded", _rep_result, "csv")
+            st.caption("No child line list in Module 12. "
+                       "Downloads are audited (month/team/total "
+                       "only).")
 
-                st.markdown(f"## 📊 Official Form III Output: **{selected_month} {selected_year}**")
-                st.write(f"Total Children Screened (Entire Block): **{len(report_df)}**")
+    elif _rep_view == "🎯 Live Scoreboard":
+        _rep_key = _rep_cache_base + ("board", _rep_today,
+                                      _rep_teams_allowed)
+        if _rep_key not in _rep_cache:
+            _rep_cache[_rep_key] = _rep_scoreboard(
+                _rep_logs, _rep_roster, on_date=_rep_today,
+                teams=_rep_teams_allowed)
+        _rep_board = _rep_cache[_rep_key]
+        st.subheader("{} — target vs achievement".format(
+            _rep_board["fy_label"]))
+        _rep_s1, _rep_s2, _rep_s3, _rep_s4 = st.columns(4)
+        _rep_s1.metric("Annualised roster target",
+                       "{:,}".format(_rep_board["total_target"]))
+        _rep_s2.metric("Achieved (unique per cycle)",
+                       "{:,}".format(_rep_board["total_achieved"]))
+        _rep_s3.metric("Coverage % (capped)",
+                       "{}%".format(
+                           _rep_board["coverage"]["capped_pct"]))
+        _rep_s4.metric("Pending / Excess", "{} / {}".format(
+            _rep_board["coverage"]["pending"],
+            _rep_board["coverage"]["excess"]))
+        st.write(
+            "Pro-rata expected by today: **{:,}** · achieved "
+            "**{}%** of pro-rata · district target {:,} (pro-rata "
+            "register) · unassigned covered rows {} (flagged, "
+            "excluded)".format(
+                _rep_board["prorata_expected"],
+                _rep_board["prorata_pct"],
+                _rep_board["district_target"],
+                _rep_board["unassigned_covered_rows"]))
+        st.progress(min(
+            _rep_board["coverage"]["capped_pct"] / 100.0, 1.0))
+        st.dataframe(pd.DataFrame(_rep_board["team_rows"]),
+                     use_container_width=True, hide_index=True)
+        _rep_s5, _rep_s6, _rep_s7, _rep_s8 = st.columns(4)
+        _rep_s5.metric("Conditions identified (FY)",
+                       "{:,}".format(_rep_board["conditions_total"]))
+        _rep_s6.metric("SAM children (FY)",
+                       "{:,}".format(_rep_board["sam_children"]))
+        _rep_s7.metric("MAM children (FY)",
+                       "{:,}".format(_rep_board["mam_children"]))
+        _rep_s8.metric("Recent rate / day",
+                       "{}".format(_rep_board["recent_daily_rate"]))
+        if _rep_board["projected_completion"]:
+            st.write("Projected completion at recent rate: "
+                     "**{}**".format(
+                         _rep_board["projected_completion"]
+                         .isoformat()))
+        if _rep_board["institution_status"]:
+            st.write("**Institutions:** " + " · ".join(
+                "{} {}".format(k, v) for k, v in sorted(
+                    _rep_board["institution_status"].items())))
+        st.subheader("Month trend")
+        st.dataframe(pd.DataFrame(_rep_board["trend"]).drop(
+            columns=["_future"], errors="ignore"),
+            use_container_width=True, hide_index=True)
+        if _rep_can_download:
+            _rep_board_csv = pd.DataFrame(
+                _rep_board["team_rows"]).to_csv(
+                    index=False).encode("utf-8")
+            if st.download_button(
+                    "⬇️ Download scoreboard CSV (aggregate)",
+                    data=_rep_board_csv,
+                    file_name="RBSK_Scoreboard.csv", mime="text/csv",
+                    key="rep_board_csv"):
+                _rep_audit("report_downloaded", None, "scoreboard")
 
-                unknown_count = len(report_df[report_df['Govt_Age_Bucket'] == 'Unknown'])
-                if unknown_count > 0:
-                    st.warning(f"⚠️ **DATA ALERT:** There are **{unknown_count} children** with a missing or invalid Date of Birth. They cannot be sorted into the age buckets.")
-
-                st.divider()
-
-                teams_to_show = ["TEAM-1240315", "TEAM-1240309", "Unassigned"]
-                
-                for team in teams_to_show:
-                    team_df = report_df[report_df['Mapped_Team'] == team]
-                    if team_df.empty and team == "Unassigned":
-                        continue # Hide Unassigned if empty
-                        
-                    st.markdown(f"### 🏥 {team}")
-                    st.write(f"Total Screened by this team: **{len(team_df)}**")
-
-                    col_0_3, col_3_6, col_6_18 = st.columns(3)
-                    
-                    def render_team_bucket(bucket_name, column_ui, t_df):
-                        b_data = t_df[t_df['Govt_Age_Bucket'] == bucket_name]
-                        boys = len(b_data[b_data['Clean_Gender'] == 'M'])
-                        girls = len(b_data[b_data['Clean_Gender'] == 'F'])
-                        with column_ui:
-                            st.info(f"**{bucket_name}**")
-                            st.metric("Total", len(b_data))
-                            st.write(f"👦 Boys: **{boys}**")
-                            st.write(f"👧 Girls: **{girls}**")
-                    
-                    render_team_bucket("0-3 Years", col_0_3, team_df)
-                    render_team_bucket("3-6 Years", col_3_6, team_df)
-                    render_team_bucket("6-18 Years", col_6_18, team_df)
-
-                    m1, m2 = st.columns(2)
-                    with m1:
-                        st.write("**Nutritional Triage**")
-                        sam_count = len(team_df[team_df['Official_Status'].astype(str).str.upper() == 'SAM'])
-                        mam_count = len(team_df[team_df['Official_Status'].astype(str).str.upper() == 'MAM'])
-                        st.error(f"🔴 SAM Cases: **{sam_count}**")
-                        st.warning(f"🟡 MAM Cases: **{mam_count}**")
-                            
-                    with m2:
-                        st.write("**4D Conditions Found**")
-                        def is_real_disease(val):
-                            clean = str(val).strip().lower()
-                            return clean not in ['', 'nan', 'none', 'no', 'null', 'na', 'false']
-                            
-                        t_diseases = team_df[team_df['Official_Disease'].apply(is_real_disease)]
-                        if not t_diseases.empty:
-                            d_counts = t_diseases.groupby(['Official_Disease', 'Govt_Age_Bucket', 'Clean_Gender']).size().reset_index(name='Count')
-                            d_counts.columns = ['Condition', 'Age Group', 'Gender', 'Count']
-                            d_counts['Gender'] = d_counts['Gender'].map({'M': 'Boys', 'F': 'Girls', 'U': 'Unknown'}).fillna('Unknown')
-                            st.dataframe(d_counts, use_container_width=True, hide_index=True)
-                        else:
-                            st.success("No 4D diseases logged by this team!")
-                                
-                    st.divider()
-
-                st.markdown("### 📥 Download Cleaned Report")
-                
-                export_df = pd.DataFrame()
-                export_df['Screening Date'] = report_df['Official_Date'].dt.strftime('%d-%m-%Y')
-                export_df['Assigned Team'] = report_df['Mapped_Team'] 
-                export_df['Source'] = report_df['Source']
-                export_df['Institution'] = report_df['Official_Institution'] 
-                export_df['Child Name'] = report_df['Official_Child_Name']   
-                export_df['DOB'] = report_df['Official_DOB'].dt.strftime('%d-%m-%Y')
-                export_df['Calculated Age (Yrs)'] = report_df['Age_Years'].round(2)
-                export_df['Govt Age Bucket'] = report_df['Govt_Age_Bucket']
-                export_df['Gender'] = report_df['Clean_Gender']
-                
-                def get_merged_col(df, keywords):
-                    matched_cols = [c for c in df.columns if any(k in str(c).lower() for k in keywords)]
-                    if not matched_cols: return None
-                    merged = df[matched_cols[0]]
-                    for c in matched_cols[1:]:
-                        merged = merged.combine_first(df[c])
-                    return merged
-
-                ht_data = get_merged_col(report_df, ['height', 'ht', 'ઊંચાઈ'])
-                wt_data = get_merged_col(report_df, ['weight', 'wt', 'વજન'])
-                hb_data = get_merged_col(report_df, ['hb', 'hemoglobin'])
-                muac_data = get_merged_col(report_df, ['muac'])
-
-                if ht_data is not None: export_df['Height'] = ht_data
-                if wt_data is not None: export_df['Weight'] = wt_data
-                if hb_data is not None: export_df['Hb (School)'] = hb_data
-                if muac_data is not None: export_df['MUAC (AW)'] = muac_data
-                
-                export_df['Nutrition (SAM/MAM)'] = report_df['Official_Status']
-                export_df['4D Condition Found'] = report_df['Official_Disease']
-
-                with st.expander("👁️ Preview Streamlined CSV Data"):
-                    unique_institutions = sorted(list(set([str(i).strip() for i in export_df['Institution'].dropna() if str(i).strip() != ""])))
-                    selected_inst = st.selectbox("🏢 Filter by Institution (Optional):", ["All Institutions"] + unique_institutions, key="preview_filter")
-                    
-                    preview_df = export_df.copy()
-                    if selected_inst != "All Institutions":
-                        preview_df = preview_df[preview_df['Institution'].astype(str).str.strip() == selected_inst]
-                        
-                    st.dataframe(preview_df, use_container_width=True, hide_index=True)
-
-                csv = export_df.to_csv(index=False).encode('utf-8-sig')
-                st.download_button(
-                    label=f"⬇️ Download Streamlined {selected_month} Data (CSV)",
-                    data=csv,
-                    file_name=f"RBSK_Form_III_{selected_month}_{selected_year}.csv",
-                    mime="text/csv",
-                )
-        else:
-            st.info("No valid daily screening data found yet to generate Form III. Start screening in Module 2!")
-
-    # ==========================================
-    # 🎯 TAB 2: LIVE SCOREBOARD (MASTER TALUKA + GRANULAR MATRIX)
-    # ==========================================
-    with tab_scoreboard:
-        st.subheader("🏆 Team-wise Performance Command Center")
-        st.markdown("**Block:** Visavadar | **District:** Junagadh")
-
-        try:
-            with st.spinner("Calculating Taluka Matrix, Cycles, and Achievements..."):
-                
-                if not df_combined.empty:
-                    df_combined['Screening_Month'] = df_combined['Official_Date'].dt.month
-                    df_combined['Cycle'] = df_combined['Screening_Month'].apply(lambda m: 'Cycle 1' if 4 <= m <= 9 else 'Cycle 2')
-                    df_combined['_age'] = (df_combined['Official_Date'] - df_combined['Official_DOB']).dt.days / 365.25
-                    df_combined['_g'] = df_combined['Official_Gender'].astype(str).str.upper().str[0]
-
-                stats = {}
-                team_ids = ["TEAM-1240315", "TEAM-1240309"]
-
-                for t_id in team_ids:
-                    stats[t_id] = {
-                        "tgt_aw_base": 0, "tgt_sch_base": 0,
-                        "tgt_aw_0_6m_M": 0, "tgt_aw_0_6m_F": 0,
-                        "tgt_aw_6m_3y_M": 0, "tgt_aw_6m_3y_F": 0,
-                        "tgt_aw_3_6y_M": 0, "tgt_aw_3_6y_F": 0,
-                        "tgt_sch_M": 0, "tgt_sch_F": 0,
-                        
-                        "ach_c1_aw": 0, "ach_c2_aw": 0, "ach_sch": 0,
-                        "ach_aw_0_6m_M": 0, "ach_aw_0_6m_F": 0,
-                        "ach_aw_6m_3y_M": 0, "ach_aw_6m_3y_F": 0,
-                        "ach_aw_3_6y_M": 0, "ach_aw_3_6y_F": 0,
-                        "ach_sch_M": 0, "ach_sch_F": 0
-                    }
-                    
-                    if aw_team_key:
-                        t_aw_df = master_aw[master_aw[aw_team_key].astype(str).str.strip() == t_id].copy()
-                        stats[t_id]["tgt_aw_base"] = len(t_aw_df)
-                        
-                        if aw_gender_key and aw_beneficiary_key:
-                            is_M = t_aw_df[aw_gender_key].astype(str).str.upper().str.startswith('M')
-                            is_F = t_aw_df[aw_gender_key].astype(str).str.upper().str.startswith('F')
-                            b_type = t_aw_df[aw_beneficiary_key].astype(str).str.lower().str.strip()
-                            
-                            stats[t_id]["tgt_aw_0_6m_M"] = len(t_aw_df[(b_type == 'children_0m_6m') & is_M]) * 2
-                            stats[t_id]["tgt_aw_0_6m_F"] = len(t_aw_df[(b_type == 'children_0m_6m') & is_F]) * 2
-                            stats[t_id]["tgt_aw_6m_3y_M"] = len(t_aw_df[(b_type == 'children_6m_3y') & is_M]) * 2
-                            stats[t_id]["tgt_aw_6m_3y_F"] = len(t_aw_df[(b_type == 'children_6m_3y') & is_F]) * 2
-                            stats[t_id]["tgt_aw_3_6y_M"] = len(t_aw_df[(b_type == 'children_3y_6y') & is_M]) * 2
-                            stats[t_id]["tgt_aw_3_6y_F"] = len(t_aw_df[(b_type == 'children_3y_6y') & is_F]) * 2
-
-                    if sch_team_key:
-                        t_sch_df = master_sch[master_sch[sch_team_key].astype(str).str.strip() == t_id].copy()
-                        stats[t_id]["tgt_sch_base"] = len(t_sch_df)
-                        
-                        if sch_gender_key:
-                            stats[t_id]["tgt_sch_M"] = len(t_sch_df[t_sch_df[sch_gender_key].astype(str).str.upper().str.startswith('M')])
-                            stats[t_id]["tgt_sch_F"] = len(t_sch_df[t_sch_df[sch_gender_key].astype(str).str.upper().str.startswith('F')])
-
-                    if not df_combined.empty:
-                        t_daily = df_combined[df_combined['Mapped_Team'] == t_id].copy()
-                        
-                        t_aw_daily = t_daily[t_daily['Source'] == 'Anganwadi']
-                        stats[t_id]["ach_c1_aw"] = len(t_aw_daily[t_aw_daily['Cycle'] == 'Cycle 1'])
-                        stats[t_id]["ach_c2_aw"] = len(t_aw_daily[t_aw_daily['Cycle'] == 'Cycle 2'])
-                        
-                        stats[t_id]["ach_aw_0_6m_M"] = len(t_aw_daily[(t_aw_daily['_age'] <= 0.5) & (t_aw_daily['_g'] == 'M')])
-                        stats[t_id]["ach_aw_0_6m_F"] = len(t_aw_daily[(t_aw_daily['_age'] <= 0.5) & (t_aw_daily['_g'] == 'F')])
-                        stats[t_id]["ach_aw_6m_3y_M"] = len(t_aw_daily[(t_aw_daily['_age'] > 0.5) & (t_aw_daily['_age'] <= 3.0) & (t_aw_daily['_g'] == 'M')])
-                        stats[t_id]["ach_aw_6m_3y_F"] = len(t_aw_daily[(t_aw_daily['_age'] > 0.5) & (t_aw_daily['_age'] <= 3.0) & (t_aw_daily['_g'] == 'F')])
-                        stats[t_id]["ach_aw_3_6y_M"] = len(t_aw_daily[(t_aw_daily['_age'] > 3.0) & (t_aw_daily['_age'] <= 6.0) & (t_aw_daily['_g'] == 'M')])
-                        stats[t_id]["ach_aw_3_6y_F"] = len(t_aw_daily[(t_aw_daily['_age'] > 3.0) & (t_aw_daily['_age'] <= 6.0) & (t_aw_daily['_g'] == 'F')])
-
-                        t_sch_daily = t_daily[(t_daily['Source'] == 'School') & (t_daily['Official_Date'] >= '2026-04-01')]
-                        stats[t_id]["ach_sch"] = len(t_sch_daily)
-                        stats[t_id]["ach_sch_M"] = len(t_sch_daily[t_sch_daily['_g'] == 'M'])
-                        stats[t_id]["ach_sch_F"] = len(t_sch_daily[t_sch_daily['_g'] == 'F'])
-
-                taluka = {k: sum(stats[t][k] for t in team_ids) for k in stats[team_ids[0]].keys()}
-                
-                def render_dashboard(title, data, is_taluka=False):
-                    total_annual_target = (data["tgt_aw_base"] * 2) + data["tgt_sch_base"]
-                    total_achieved = data["ach_c1_aw"] + data["ach_c2_aw"] + data["ach_sch"]
-                    overall_pct = (total_achieved / total_annual_target * 100) if total_annual_target > 0 else 0
-                    
-                    if is_taluka:
-                        st.markdown(f"## 🌟 {title}")
-                    else:
-                        st.divider()
-                        st.markdown(f"### 🚀 {title}")
-
-                    sc1, sc2, sc3 = st.columns(3)
-                    sc1.metric("Grand Annual Target", f"{total_annual_target:,}", help=f"AW ({data['tgt_aw_base']} x 2) + Sch ({data['tgt_sch_base']})")
-                    sc2.metric("Total Achieved", f"{total_achieved:,}", delta=f"{total_achieved - total_annual_target} Remaining")
-                    sc3.metric("Overall Completion", f"{overall_pct:.2f}%")
-                    st.progress(min(overall_pct / 100.0, 1.0))
-
-                    s1, s2, s3 = st.columns(3)
-                    s1.info(f"**🏫 Schools (1x Cycle)**\n\nTarget: **{data['tgt_sch_base']}**\n\nAchieved: **{data['ach_sch']}**")
-                    s2.success(f"**👶 AW (Cycle 1: Apr-Sep)**\n\nTarget: **{data['tgt_aw_base']}**\n\nAchieved: **{data['ach_c1_aw']}**")
-                    s3.warning(f"**👶 AW (Cycle 2: Oct-Mar)**\n\nTarget: **{data['tgt_aw_base']}**\n\nAchieved: **{data['ach_c2_aw']}**")
-
-                    with st.expander(f"📊 View Age & Gender Matrix for {title}"):
-                        matrix_data = [
-                            {"Metric": "🍼 AW: 0 - 6 Months (Boys)", "Annual Target": data["tgt_aw_0_6m_M"], "Achieved": data["ach_aw_0_6m_M"]},
-                            {"Metric": "🍼 AW: 0 - 6 Months (Girls)", "Annual Target": data["tgt_aw_0_6m_F"], "Achieved": data["ach_aw_0_6m_F"]},
-                            {"Metric": "👶 AW: 6M - 3 Years (Boys)", "Annual Target": data["tgt_aw_6m_3y_M"], "Achieved": data["ach_aw_6m_3y_M"]},
-                            {"Metric": "👶 AW: 6M - 3 Years (Girls)", "Annual Target": data["tgt_aw_6m_3y_F"], "Achieved": data["ach_aw_6m_3y_F"]},
-                            {"Metric": "🧒 AW: 3 - 6 Years (Boys)", "Annual Target": data["tgt_aw_3_6y_M"], "Achieved": data["ach_aw_3_6y_M"]},
-                            {"Metric": "🧒 AW: 3 - 6 Years (Girls)", "Annual Target": data["tgt_aw_3_6y_F"], "Achieved": data["ach_aw_3_6y_F"]},
-                            {"Metric": "🎓 Schools: 6 - 18 Years (Boys)", "Annual Target": data["tgt_sch_M"], "Achieved": data["ach_sch_M"]},
-                            {"Metric": "🎓 Schools: 6 - 18 Years (Girls)", "Annual Target": data["tgt_sch_F"], "Achieved": data["ach_sch_F"]}
-                        ]
-                        
-                        df_matrix = pd.DataFrame(matrix_data)
-                        df_matrix['% Completed'] = (df_matrix['Achieved'] / df_matrix['Annual Target'] * 100).fillna(0).round(1).astype(str) + "%"
-                        st.dataframe(df_matrix, use_container_width=True, hide_index=True)
-
-                render_dashboard("TALUKA GRAND SUMMARY (ALL TEAMS)", taluka, is_taluka=True)
-                for t_id in team_ids:
-                    render_dashboard(f"Team: {t_id}", stats[t_id])
-
-        except Exception as e:
-            st.error(f"❌ Scoreboard Error: {e}")
+    else:  # Month-wise History
+        _rep_hist_fy = st.selectbox(
+            "Financial year (starts April)",
+            list(range(_rep_today.year - 1, _rep_today.year + 2)),
+            index=1 if _rep_today.month >= 4 else 0,
+            format_func=lambda y: "FY {}-{}".format(
+                y, str(y + 1)[-2:]), key="rep_hist_fy")
+        _rep_key = _rep_cache_base + ("history", _rep_hist_fy,
+                                      _rep_teams_allowed)
+        if _rep_key not in _rep_cache:
+            _rep_cache[_rep_key] = _rep_history(
+                _rep_logs, _rep_roster, _rep_hist_fy,
+                teams=_rep_teams_allowed, today=_rep_today)
+        _rep_hist_rows = _rep_cache[_rep_key]
+        st.dataframe(pd.DataFrame(_rep_hist_rows).drop(
+            columns=["_future"], errors="ignore"),
+            use_container_width=True, hide_index=True)
+        st.caption("Cumulative = sum of monthly unique counts "
+                   "(district style). FY unique children beside it. "
+                   "Future months show zero.")
+        if _rep_can_download:
+            _rep_hist_csv = pd.DataFrame(_rep_hist_rows).drop(
+                columns=["_future"], errors="ignore").to_csv(
+                    index=False).encode("utf-8")
+            if st.download_button(
+                    "⬇️ Download month-wise history CSV",
+                    data=_rep_hist_csv,
+                    file_name="RBSK_Monthwise_History.csv",
+                    mime="text/csv", key="rep_hist_csv"):
+                _rep_audit("report_downloaded", None, "history")
 # ==========================================
 # MODULE 13: OFFLINE BATCH SYNC
 # ==========================================
