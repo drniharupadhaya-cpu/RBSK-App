@@ -700,7 +700,7 @@ AUTH_ALL_MODULES = [
     "14. TECHO Entry Queue",
     "15. Clinical & IFA Tracker",
     "16. CMTC Inpatient Tracker",
-    "17. Village-Wise Analysis",
+    "17. Facility Assessment & NQAS Readiness",
 ]
 # Preset -> modules the preset may OPEN. Write/delete/export controls
 # inside modules are enforced module-by-module in phase 2; v1 blocks
@@ -714,7 +714,7 @@ AUTH_PRESET_MODULES = {
         "8. School Directory", "9. Anganwadi Directory",
         "11. Annual FY Planner",
         "14. TECHO Entry Queue",
-        "15. Clinical & IFA Tracker", "17. Village-Wise Analysis",
+        "15. Clinical & IFA Tracker", "17. Facility Assessment & NQAS Readiness",
     ],
     "ANM": [
         "1. Daily Tour Plan", "2. Child Screening",
@@ -732,14 +732,14 @@ AUTH_PRESET_MODULES = {
         "4. Visual Analysis", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "10. Staff Directory", "12. Automated State Report",
-        "17. Village-Wise Analysis",
+        "17. Facility Assessment & NQAS Readiness",
     ],
     "Viewer": [
         "1. Daily Tour Plan", "3. 4D Defect Registry",
         "4. Visual Analysis", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "10. Staff Directory",
-        "17. Village-Wise Analysis",
+        "17. Facility Assessment & NQAS Readiness",
     ],
 }
 # Seed roster (no PINs here; temporary PINs are entered by Nihar at
@@ -3018,6 +3018,7 @@ TAB_SOURCES = {
     "df_q_loc": "Q_Location_4D",
     "df_q_demo": "Q_Demo_4D",
     "df_team_4d": "Team_4D_Report",
+    "df_facility_mapping": "facility_mapping",
 }
 
 # Which boot worksheets each module actually uses (verified by tracing
@@ -3040,7 +3041,8 @@ MODULE_TABS = {
     "14. TECHO Entry Queue": (),
     "15. Clinical & IFA Tracker": ("df_aw_master", "df_all_students"),
     "16. CMTC Inpatient Tracker": (),
-    "17. Village-Wise Analysis": ("df_aw_master", "df_all_students"),
+    "17. Facility Assessment & NQAS Readiness": ("df_aw_master", "df_all_students",
+                      "df_facility_mapping"),
     "18. User Activity (Admin)": (),
 }
 
@@ -3094,6 +3096,7 @@ current_role = _auth_legacy_role(current_user)
 df_4d = df_anemia = df_directory = df_aw_contacts = df_staff = pd.DataFrame()
 df_aw_master = df_all_students = df_q_perf = df_q_loc = pd.DataFrame()
 df_q_demo = df_team_4d = df_hbnc = pd.DataFrame()
+df_facility_mapping = pd.DataFrame()
 df_aw = df_students = df_schools = pd.DataFrame()
 selected_team = "District Admin (All Teams)"
 today_stats_placeholder = None
@@ -4912,6 +4915,580 @@ def _rep_roster_from_frames(aw_frame, school_frame):
     return roster
 
 
+
+# ==========================================
+# MODULE 17 STEP 2: FACILITY ASSESSMENT & NQAS READINESS
+# Scope = facility_mapping tab (source of truth for PHC /
+# Sub-Centre / Village / team per institution) with roster
+# geography as labelled fallback only. Counting reuses the
+# Module 12 shared engine definitions (_rep_classify_logs):
+# unique-child headline, entries beside it, absent/previous
+# excluded, record source labelled, one condition map.
+# No third counter, no Sheet writes, no TTL. Pure helpers
+# (no child/contact data in any aggregate or audit detail).
+# ==========================================
+FAC_MAPPING_TAB = "facility_mapping"
+FAC_FACILITY_TYPES = ("PHC", "Sub-Centre", "Village", "Institution")
+FAC_PERIOD_TYPES = ("Month", "FY", "Cycle 1", "Cycle 2")
+
+
+def _fac_clean(value):
+    text = str(value or "").strip()
+    return "" if text.lower() in ("nan", "none", "nat", "<na>") else text
+
+
+def _fac_category(value):
+    text = _fac_clean(value).lower()
+    return "Anganwadi" if text in ("awc", "anganwadi") or \
+        "anganwadi" in text else "School"
+
+
+def _fac_can(user, action):
+    """Module 17 permissions, enforced in code, not only by menu.
+    Super Admin: full incl. contact line list (audited).
+    THO/Viewer: aggregate view + aggregate download, both teams.
+    MO: aggregate view + download, own team locked.
+    ANM/Pharmacist/CMTC/unknown: no access (unchanged)."""
+    preset = str((user or {}).get("preset", "")).strip()
+    action = str(action or "").strip().lower()
+    if preset == "Super Admin":
+        return action in ("view", "aggregate_download", "line_list")
+    if preset in ("THO", "Viewer", "MO"):
+        return action in ("view", "aggregate_download")
+    return False
+
+
+def _fac_allowed_teams(user, choice=""):
+    """Teams this user may view. Admin/THO/Viewer: chosen team or
+    both (default both). MO/staff: own team only, whatever the
+    selector or sidebar says. Others: none."""
+    preset = str((user or {}).get("preset", "")).strip()
+    if preset in ("Super Admin", "THO", "Viewer"):
+        chosen = _m2_team_id(choice)
+        return (chosen,) if chosen else REP_TEAMS
+    if preset == "MO":
+        own = _m2_team_id((user or {}).get("team", ""))
+        return (own,) if own else ()
+    return ()
+
+
+def _fac_records(frame_or_records):
+    """DataFrame or list-of-dicts -> list of dicts (lowercase keys)."""
+    if frame_or_records is None:
+        return []
+    if hasattr(frame_or_records, "to_dict"):
+        if getattr(frame_or_records, "empty", True):
+            return []
+        rows = frame_or_records.to_dict("records")
+    else:
+        rows = list(frame_or_records or [])
+    return [{str(k).strip().lower(): v for k, v in dict(r).items()}
+            for r in rows]
+
+
+def _fac_parse_mapping(frame_or_records):
+    """facility_mapping rows -> institution dicts. Inactive rows are
+    kept here (counted in health) and excluded from scope later."""
+    out = []
+    for rec in _fac_records(frame_or_records):
+        name = _fac_clean(rec.get("institution_name", ""))
+        if not name:
+            continue
+        active_raw = _fac_clean(rec.get("active", "Yes")).lower()
+        out.append({
+            "institution_id": _fac_clean(rec.get("institution_id", "")),
+            "institution": name,
+            "category": _fac_category(rec.get("type", "")),
+            "village": _fac_clean(rec.get("village", "")),
+            "sub_centre": _fac_clean(rec.get("sub_centre", "")),
+            "phc": _fac_clean(rec.get("phc", "")),
+            "team": _m2_team_id(rec.get("team", "")),
+            "active": active_raw not in ("no", "false", "0", "inactive"),
+            "verified_date": _fac_clean(rec.get("verified_date", "")),
+            "verified_by": _fac_clean(rec.get("verified_by", "")),
+        })
+    return out
+
+
+def _fac_roster_from_frames(aw_frame, school_frame):
+    """Roster dicts with geography + institution id, for mapping
+    match/fallback. Exact known headers first via _cov_find_col."""
+    roster = []
+    for frame, cat in ((aw_frame, "Anganwadi"),
+                       (school_frame, "School")):
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        is_aw = cat == "Anganwadi"
+        inst_col = _cov_find_col(
+            frame, ["awc name"] if is_aw else ["school"])
+        if not inst_col:
+            continue
+        id_col = _cov_find_col(
+            frame, ["awc code"] if is_aw
+            else ["schoolid", "school id"])
+        village_col = _cov_find_col(frame, ["village"])
+        phc_col = _cov_find_col(frame, ["phc"])
+        sc_col = _cov_find_col(frame, [
+            "sub-center", "sub center", "sub-centre", "sub centre",
+            "subcenter", "subcentre"])
+        team_col = _cov_find_col(frame, ["team"])
+        name_col = _cov_find_col(
+            frame, ["beneficiary name"] if is_aw else ["studentname"])
+        dob_col = _cov_find_col(frame, ["dob"])
+        for _, rec in frame.iterrows():
+            roster.append({
+                "institution_id": _fac_clean(
+                    rec.get(id_col, "")) if id_col else "",
+                "institution": _fac_clean(rec.get(inst_col, "")),
+                "category": cat,
+                "village": _fac_clean(
+                    rec.get(village_col, "")) if village_col else "",
+                "sub_centre": _fac_clean(
+                    rec.get(sc_col, "")) if sc_col else "",
+                "phc": _fac_clean(rec.get(phc_col, "")) if phc_col else "",
+                "team": _m2_team_id(
+                    rec.get(team_col, "")) if team_col else "",
+                "name": _fac_clean(
+                    rec.get(name_col, "")) if name_col else "",
+                "dob": rec.get(dob_col, "") if dob_col else "",
+            })
+    return roster
+
+
+def _fac_new_institution(base, source):
+    return {
+        "key": base["key"],
+        "institution_id": base.get("institution_id", ""),
+        "institution": base.get("institution", ""),
+        "category": base.get("category", "School"),
+        "village": base.get("village", ""),
+        "sub_centre": base.get("sub_centre", ""),
+        "phc": base.get("phc", ""),
+        "team": base.get("team", ""),
+        "teams": {base["team"]} if base.get("team") else set(),
+        "target": 0, "roster_keys": set(), "source": source,
+        "unmapped": source != "facility_mapping",
+        "conflict_fields": set(), "conflict_rows": 0,
+        "verified_date": base.get("verified_date", ""),
+    }
+
+
+def _fac_build_institutions(mapping, roster):
+    """Merge mapping (truth) + roster (target + fallback).
+
+    Match order: (category, institution_id), then unique
+    (category, normalised name). Roster institutions with no
+    mapping row become labelled fallback institutions (never
+    dropped); roster geography differing from mapping is counted
+    as conflict institutions/rows (never silently merged).
+    Returns (institutions, health)."""
+    institutions, by_id, by_name = {}, {}, {}
+    health = {"mapping_rows": len(mapping or []), "inactive": 0,
+              "duplicate_mapping": 0, "mapped": 0, "unmapped": 0,
+              "conflict_institutions": 0, "conflict_rows": 0,
+              "ambiguous_name_roster_rows": 0}
+    for rec in mapping or []:
+        if not rec.get("active", True):
+            health["inactive"] += 1
+            continue
+        ident = rec.get("institution_id", "") or \
+            _sr_norm_text(rec.get("institution", ""))
+        key = (rec["category"], ident)
+        if key in institutions:
+            health["duplicate_mapping"] += 1
+            continue
+        inst = _fac_new_institution(
+            dict(rec, key=key), "facility_mapping")
+        institutions[key] = inst
+        if rec.get("institution_id"):
+            by_id[(rec["category"], rec["institution_id"])] = key
+        by_name.setdefault(
+            (rec["category"],
+             _sr_norm_text(rec.get("institution", ""))), []).append(key)
+    for rec in roster or []:
+        name = _fac_clean(rec.get("institution", ""))
+        if not name:
+            continue
+        cat = rec.get("category", "School")
+        key = None
+        if rec.get("institution_id"):
+            key = by_id.get((cat, rec["institution_id"]))
+        if key is None:
+            candidates = by_name.get((cat, _sr_norm_text(name)), [])
+            if len(candidates) == 1:
+                key = candidates[0]
+            elif len(candidates) > 1:
+                health["ambiguous_name_roster_rows"] += 1
+        if key is None:
+            ident = rec.get("institution_id", "") or "|".join([
+                _sr_norm_text(name),
+                _sr_norm_text(rec.get("village", "")),
+                _sr_norm_text(rec.get("phc", ""))])
+            key = (cat, "fallback:" + ident)
+            if key not in institutions:
+                institutions[key] = _fac_new_institution(
+                    dict(rec, key=key, institution=name),
+                    "Roster fallback (unmapped)")
+        inst = institutions[key]
+        inst["target"] += 1
+        if _fac_clean(rec.get("name", "")):
+            inst["roster_keys"].add(_cov_child_key(
+                rec.get("name", ""), rec.get("dob", ""),
+                inst["institution"]))
+        if rec.get("team"):
+            inst["teams"].add(rec["team"])
+            if not inst["team"]:
+                inst["team"] = rec["team"]
+        if not inst["unmapped"]:
+            differing = set()
+            for field in ("village", "sub_centre", "phc"):
+                roster_val = _sr_norm_text(rec.get(field, ""))
+                map_val = _sr_norm_text(inst.get(field, ""))
+                if roster_val and map_val and roster_val != map_val:
+                    differing.add(field)
+            if rec.get("team") and inst.get("team") and \
+                    rec["team"] != inst["team"]:
+                differing.add("team")
+            if differing:
+                inst["conflict_fields"] |= differing
+                inst["conflict_rows"] += 1
+    out = list(institutions.values())
+    health["mapped"] = sum(1 for i in out if not i["unmapped"])
+    health["unmapped"] = sum(1 for i in out if i["unmapped"])
+    health["conflict_institutions"] = sum(
+        1 for i in out if i["conflict_fields"])
+    health["conflict_rows"] = sum(i["conflict_rows"] for i in out)
+    return out, health
+
+
+def _fac_team_visible(inst, teams):
+    teams = tuple(teams or ())
+    if set(teams) >= set(REP_TEAMS):
+        return True
+    if not teams:
+        return False
+    return bool(set(teams) & (inst.get("teams") or set())) or \
+        inst.get("team") in teams
+
+
+def _fac_scope_field(facility_type):
+    return {"PHC": "phc", "Sub-Centre": "sub_centre",
+            "Village": "village"}.get(facility_type)
+
+
+def _fac_scope_options(institutions, facility_type, teams):
+    """Sorted facility values visible to these teams. Institution
+    options are (label, key) pairs so duplicate names stay apart."""
+    visible = [i for i in institutions or []
+               if _fac_team_visible(i, teams)]
+    if facility_type == "Institution":
+        options = []
+        for inst in sorted(visible, key=lambda i: (
+                i["institution"].lower(), i["category"],
+                i["village"].lower())):
+            label = "{} ({} · {})".format(
+                inst["institution"],
+                "AWC" if inst["category"] == "Anganwadi" else "School",
+                inst["village"] or "village not mapped")
+            if inst["institution_id"]:
+                label += " · " + inst["institution_id"]
+            options.append((label, inst["key"]))
+        return options
+    field = _fac_scope_field(facility_type) or "phc"
+    values = {_fac_clean(i.get(field, "")) for i in visible}
+    return sorted(v for v in values if v)
+
+
+def _fac_filter_scope(institutions, facility_type, facility_value,
+                      teams):
+    """Institutions in the selected facility + team scope."""
+    out = []
+    for inst in institutions or []:
+        if not _fac_team_visible(inst, teams):
+            continue
+        if facility_type == "Institution":
+            if inst["key"] != facility_value:
+                continue
+        else:
+            field = _fac_scope_field(facility_type) or "phc"
+            if _sr_norm_text(inst.get(field, "")) != \
+                    _sr_norm_text(facility_value):
+                continue
+        out.append(inst)
+    return out
+
+
+def _fac_period_window(period_type, year, month=None):
+    """(label, start, end). Month: calendar month year/month.
+    FY/Cycle 1 (Apr-Sep)/Cycle 2 (Oct-Mar): year = FY start year."""
+    year = int(year)
+    fy_label = "FY {}-{}".format(year, str(year + 1)[-2:])
+    if period_type == "Month":
+        month = int(month or 1)
+        return ("{} {}".format(_calendar.month_name[month], year),
+                datetime.date(year, month, 1),
+                datetime.date(year, month,
+                              _calendar.monthrange(year, month)[1]))
+    if period_type == "Cycle 1":
+        return ("Cycle 1 {} (Apr-Sep)".format(fy_label),
+                datetime.date(year, 4, 1),
+                datetime.date(year, 9, 30))
+    if period_type == "Cycle 2":
+        return ("Cycle 2 {} (Oct-Mar)".format(fy_label),
+                datetime.date(year, 10, 1),
+                datetime.date(year + 1, 3, 31))
+    return (fy_label, datetime.date(year, 4, 1),
+            datetime.date(year + 1, 3, 31))
+
+
+def _fac_aggregate(scope_institutions, classified, start, end,
+                   teams, all_institutions=None):
+    """Summary + pending-first institution breakdown for one scope
+    and period, from _rep_classify_logs rows (Module 12 rules:
+    absent/previous excluded, headline = unique classified
+    children, entries beside it, source split by best source).
+    Log rows match scope by (category, normalised institution
+    name) because daily logs carry no institution id; duplicate
+    names across facilities are flagged in the result."""
+    from collections import Counter as _Counter
+    scope = list(scope_institutions or [])
+    by_name = {}
+    global_name_counts = {}
+    for inst in all_institutions or scope:
+        gkey = (inst["category"],
+                _sr_norm_text(inst["institution"]))
+        global_name_counts[gkey] = \
+            global_name_counts.get(gkey, 0) + 1
+    for inst in scope:
+        by_name.setdefault(
+            (inst["category"], _sr_norm_text(inst["institution"])),
+            []).append(inst)
+    per_inst = {inst["key"]: {
+        "entries": 0, "absent_excluded": 0, "previous_excluded": 0,
+        "covered_rows": 0, "unique": set(), "matched": set(),
+        "conditions": set(), "last_visit": None, "visited": 0}
+        for inst in scope}
+    bridge = {"entries": 0, "absent_excluded": 0,
+              "previous_excluded": 0, "covered_rows": 0,
+              "unclassifiable_rows": 0, "other_team_rows": 0,
+              "duplicate_name_rows": 0}
+    unique_children, matched_children = set(), set()
+    source_best, cond_unique = {}, set()
+    no_row, unmapped_cond = _Counter(), _Counter()
+    roster_keys_all = set()
+    for inst in scope:
+        roster_keys_all |= inst.get("roster_keys") or set()
+    single_team = teams[0] if len(tuple(teams or ())) == 1 else ""
+    for row in classified or []:
+        if not row.get("date") or not (start <= row["date"] <= end):
+            continue
+        matches = by_name.get(
+            (row["category"], row["institution_key"]), [])
+        if not matches:
+            continue
+        if single_team and row.get("team") and \
+                row["team"] != single_team:
+            bridge["other_team_rows"] += 1
+            continue
+        bridge["entries"] += 1
+        if len(matches) > 1 or global_name_counts.get(
+                (row["category"], row["institution_key"]), 0) > 1:
+            bridge["duplicate_name_rows"] += 1
+        for inst in matches:
+            stats = per_inst[inst["key"]]
+            stats["entries"] += 1
+            # A visit = covered or absent attempt in period;
+            # previous-record reference rows are not a visit.
+            if row["source"] != M2_SOURCE_PREVIOUS:
+                stats["visited"] += 1
+                if stats["last_visit"] is None or \
+                        row["date"] > stats["last_visit"]:
+                    stats["last_visit"] = row["date"]
+        if row["source"] == M2_SOURCE_ABSENT:
+            bridge["absent_excluded"] += 1
+            for inst in matches:
+                per_inst[inst["key"]]["absent_excluded"] += 1
+            continue
+        if row["source"] == M2_SOURCE_PREVIOUS:
+            bridge["previous_excluded"] += 1
+            for inst in matches:
+                per_inst[inst["key"]]["previous_excluded"] += 1
+            continue
+        if not row.get("covered"):
+            continue
+        bridge["covered_rows"] += 1
+        for inst in matches:
+            per_inst[inst["key"]]["covered_rows"] += 1
+        if not row.get("band") or not row.get("gender"):
+            bridge["unclassifiable_rows"] += 1
+            continue
+        child = row["child_key"]
+        unique_children.add(child)
+        if child in roster_keys_all:
+            matched_children.add(child)
+        prev = source_best.get(child)
+        source_best[child] = _m2_best_source(
+            [prev, row["source"]] if prev else [row["source"]])
+        for inst in matches:
+            stats = per_inst[inst["key"]]
+            stats["unique"].add(child)
+            if child in (inst.get("roster_keys") or set()):
+                stats["matched"].add(child)
+            for row_no in row["condition_rows"]:
+                stats["conditions"].add((child, row_no))
+        for row_no in row["condition_rows"]:
+            cond_unique.add((child, row_no))
+        for cond in row["no_row_conditions"]:
+            no_row[cond] += 1
+        for cond in row["unmapped_conditions"]:
+            unmapped_cond[cond] += 1
+    rows = []
+    for inst in scope:
+        stats = per_inst[inst["key"]]
+        target = int(inst.get("target", 0))
+        matched = min(len(stats["matched"]), target) if target else 0
+        pending = max(0, target - matched)
+        if target == 0:
+            status = "No roster"
+        elif pending == 0:
+            status = "Complete"
+        elif stats["visited"] > 0:
+            status = "Partial"
+        else:
+            status = "Not visited"
+        rows.append({
+            "Institution": inst["institution"],
+            "Type": "AWC" if inst["category"] == "Anganwadi"
+                    else "School",
+            "Village": inst["village"] or "—",
+            "Sub-Centre": inst["sub_centre"] or "—",
+            "PHC": inst["phc"] or "—",
+            "Team": "TEAM-" + inst["team"] if inst["team"] else "—",
+            "Target": target,
+            "Screened (unique)": len(stats["unique"]),
+            "Entries": stats["entries"],
+            "Absent excluded": stats["absent_excluded"],
+            "Conditions": len(stats["conditions"]),
+            "Pending": pending,
+            "Coverage %": round(matched / target * 100, 1)
+                          if target else 0.0,
+            "Status": status,
+            "Last visit (period)": stats["last_visit"].isoformat()
+                                   if stats["last_visit"]
+                                   else "Not visited",
+            "Mapping": inst["source"],
+            "_status_order": {"Not visited": 0, "Partial": 1,
+                              "Complete": 2, "No roster": 3}[status],
+        })
+    rows.sort(key=lambda r: (r["_status_order"], -r["Pending"],
+                             r["Coverage %"],
+                             r["Institution"].lower()))
+    for row in rows:
+        row.pop("_status_order", None)
+    target_total = sum(int(i.get("target", 0)) for i in scope)
+    matched_total = min(len(matched_children), target_total) \
+        if target_total else 0
+    source_split = _Counter(source_best.values())
+    cond_counts = _Counter(row_no for _, row_no in cond_unique)
+    return {
+        "institutions": len(scope),
+        "villages": len({_sr_norm_text(i["village"]) for i in scope
+                         if i["village"]}),
+        "target": target_total,
+        "screened_unique": len(unique_children),
+        "entries": bridge["entries"],
+        "absent_excluded": bridge["absent_excluded"],
+        "previous_excluded": bridge["previous_excluded"],
+        "covered_rows": bridge["covered_rows"],
+        "unclassifiable_rows": bridge["unclassifiable_rows"],
+        "other_team_rows": bridge["other_team_rows"],
+        "duplicate_name_rows": bridge["duplicate_name_rows"],
+        "matched_unique": matched_total,
+        "pending": max(0, target_total - matched_total),
+        "coverage_pct": round(matched_total / target_total * 100, 1)
+                        if target_total else 0.0,
+        "source_split": {
+            M2_SOURCE_PRESENT: source_split.get(M2_SOURCE_PRESENT, 0),
+            M2_SOURCE_AWW: source_split.get(M2_SOURCE_AWW, 0),
+            M2_SOURCE_SCHOOL: source_split.get(M2_SOURCE_SCHOOL, 0),
+            M2_SOURCE_UNKNOWN: source_split.get(M2_SOURCE_UNKNOWN, 0),
+        },
+        "conditions_total": len(cond_unique),
+        "conditions_by_row": dict(cond_counts),
+        "no_row_conditions": no_row,
+        "unmapped_conditions": unmapped_cond,
+        "rows": rows,
+        "complete": sum(1 for r in rows if r["Status"] == "Complete"),
+        "partial": sum(1 for r in rows if r["Status"] == "Partial"),
+        "not_visited": sum(1 for r in rows
+                           if r["Status"] == "Not visited"),
+    }
+
+
+def _fac_admin_line_list(aw_frame, school_frame, scope_institutions,
+                         start, end):
+    """Affected-children line list WITH contact numbers.
+    Super Admin only: caller must check _fac_can(user,
+    'line_list') before calling and audit the download.
+    Absent/previous excluded; condition = shared 4D map."""
+    scope_names = {(i["category"], _sr_norm_text(i["institution"]))
+                   for i in scope_institutions or []}
+    out = []
+    for frame, cat in ((aw_frame, "Anganwadi"),
+                       (school_frame, "School")):
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        date_col = _cov_find_col(frame, ["screening date", "date"])
+        inst_col = _cov_find_col(frame, ["institute", "institution"])
+        name_col = _cov_find_col(
+            frame, ["child name", "student name"])
+        disease_col = _cov_find_col(
+            frame, ["diseases", "disease", "4d"])
+        status_col = _cov_find_col(frame, ["status"])
+        source_col = _cov_find_col(frame, ["entry_source"])
+        contact_col = _cov_find_col(frame, ["contact"])
+        if not date_col or not inst_col:
+            continue
+        for _, rec in frame.iterrows():
+            inst_name = _fac_clean(rec.get(inst_col, ""))
+            if (cat, _sr_norm_text(inst_name)) not in scope_names:
+                continue
+            date_obj = _rep_parse_date(rec.get(date_col, ""))
+            if not date_obj or not (start <= date_obj <= end):
+                continue
+            source = _m2_source_label(
+                rec.get(source_col, "") if source_col else "",
+                rec.get(status_col, "") if status_col else "")
+            if not _m2_source_covered(source):
+                continue
+            diseases = rec.get(disease_col, "") if disease_col else ""
+            status = _fac_clean(
+                rec.get(status_col, "")) if status_col else ""
+            canonicals = _sr_split_diseases(diseases)
+            if status.upper() in ("SAM", "MAM") and not canonicals:
+                canonicals = ["[Deficiency] {} Acute Malnutrition "
+                              "({})".format(
+                                  "Severe" if status.upper() == "SAM"
+                                  else "Moderate", status.upper())]
+            if not canonicals:
+                continue
+            out.append({
+                "Screening Date": date_obj.isoformat(),
+                "Institution Name": inst_name,
+                "Institution Type": "Anganwadi" if cat == "Anganwadi"
+                                    else "School",
+                "Child Name": _fac_clean(
+                    rec.get(name_col, "")) if name_col else "",
+                "Condition (4D)": "; ".join(canonicals),
+                "Malnutrition Status": status,
+                "Entry Source": _m2_source_display(source, cat),
+                "Contact Number": _fac_clean(
+                    rec.get(contact_col, "")) if contact_col else "",
+            })
+    out.sort(key=lambda r: (r["Screening Date"],
+                            r["Institution Name"].lower()))
+    return out
+
 _REP_SCREEN_CELLS = {"6w_3y": {"male": "C10", "female": "C11"},
                      "3_6y": {"male": "I10", "female": "I11"},
                      "6_18y": {"male": "O10", "female": "O11"}}
@@ -5315,6 +5892,7 @@ def load_module_data(menu_choice):
     global df_4d, df_directory, df_aw_contacts, df_staff
     global df_aw_master, df_all_students, df_q_perf, df_q_loc
     global df_q_demo, df_team_4d, df_aw, df_students, df_schools
+    global df_facility_mapping
     for var_name in MODULE_TABS.get(menu_choice, ()):
         tab_name = TAB_SOURCES[var_name]
         df_tab, load_error = load_tab(
@@ -11162,214 +11740,252 @@ elif menu == "15. Clinical & IFA Tracker":
 # ==========================================
 # MODULE 17: HIERARCHICAL DATA ANALYSIS
 # ==========================================
-elif menu == "17. Village-Wise Analysis":
-    render_header("Geographical Data Analysis", "Comprehensive PHC, Sub-Center & Village stats", "🗺️", "#059669")
-
-    # 1. Fetch live daily logs
-    aw_daily, sch_daily, _ = get_daily_logs()
-    # 2. Robust Column Sniffers for Master Data (FIXED "SC" BUG)
-    def get_geo_col(df, keywords):
-        return next((c for c in df.columns if any(k in str(c).upper() for k in keywords)), None)
-
-    aw_phc_col = get_geo_col(df_aw, ["PHC", "PRIMARY HEALTH"])
-    aw_sc_col = get_geo_col(df_aw, ["SUB CENTER", "SUBCENTER", "SUB-CENTER"]) # Removed 'SC' to prevent 'SCHOOL' mismatch
-    aw_vil_col = get_geo_col(df_aw, ["VILLAGE"])
-
-    sch_phc_col = get_geo_col(df_students, ["PHC", "PRIMARY HEALTH"])
-    sch_sc_col = get_geo_col(df_students, ["SUB CENTER", "SUBCENTER", "SUB-CENTER"]) # Removed 'SC' to prevent 'SCHOOL' mismatch
-    sch_vil_col = get_geo_col(df_students, ["VILLAGE"])
-
-    # 3. Build Unified Geographic Master Mapping
-    geo_data = []
-    
-    if not df_aw.empty and aw_vil_col:
-        for _, row in df_aw.iterrows():
-            geo_data.append({
-                "PHC": str(row[aw_phc_col]).strip().upper() if aw_phc_col else "UNASSIGNED PHC",
-                "SubCenter": str(row[aw_sc_col]).strip().upper() if aw_sc_col else "UNASSIGNED SC",
-                "Village": str(row[aw_vil_col]).strip().upper()
-            })
-            
-    if not df_students.empty and sch_vil_col:
-        for _, row in df_students.iterrows():
-            geo_data.append({
-                "PHC": str(row[sch_phc_col]).strip().upper() if sch_phc_col else "UNASSIGNED PHC",
-                "SubCenter": str(row[sch_sc_col]).strip().upper() if sch_sc_col else "UNASSIGNED SC",
-                "Village": str(row[sch_vil_col]).strip().upper()
-            })
-
-    df_geo = pd.DataFrame(geo_data).replace(['NAN', 'NONE', ''], 'UNKNOWN').drop_duplicates()
-
-    # 4. Cascading UI Dropdowns
-    st.markdown("### 📍 Select Geographical Level")
-    
-    all_phcs = sorted(df_geo['PHC'].unique().tolist())
-    selected_phc = st.selectbox("🏥 1. Select PHC:", ["-- Select PHC --"] + all_phcs)
-
-    selected_sc = "-- Select Sub-Center --"
-    selected_village = "-- Select Village --"
-
-    if selected_phc != "-- Select PHC --":
-        filtered_scs = sorted(df_geo[df_geo['PHC'] == selected_phc]['SubCenter'].unique().tolist())
-        selected_sc = st.selectbox("🏠 2. Select Sub-Center (Optional):", ["-- All Sub-Centers --"] + filtered_scs)
-        
-        if selected_sc != "-- All Sub-Centers --":
-            filtered_vils = sorted(df_geo[(df_geo['PHC'] == selected_phc) & (df_geo['SubCenter'] == selected_sc)]['Village'].unique().tolist())
-            selected_village = st.selectbox("🏘️ 3. Select Village (Optional):", ["-- All Villages --"] + filtered_vils)
-
-    if selected_phc != "-- Select PHC --":
-        st.divider()
-        
-        # Determine the exact scope of analysis
-        target_phc = selected_phc
-        target_sc = selected_sc if selected_sc != "-- All Sub-Centers --" else None
-        target_vil = selected_village if selected_village != "-- All Villages --" else None
-
-        scope_label = target_vil if target_vil else (target_sc if target_sc else target_phc)
-        
-        with st.spinner(f"Aggregating clinical data for {scope_label}..."):
-            
-            # --- Gather Institutions within Scope ---
-            valid_awcs = []
-            valid_schools = []
-            
-            if not df_aw.empty:
-                aw_mask = (df_aw[aw_phc_col].astype(str).str.strip().str.upper() == target_phc) if aw_phc_col else (df_aw.index == df_aw.index)
-                if target_sc and aw_sc_col: aw_mask &= (df_aw[aw_sc_col].astype(str).str.strip().str.upper() == target_sc)
-                if target_vil and aw_vil_col: aw_mask &= (df_aw[aw_vil_col].astype(str).str.strip().str.upper() == target_vil)
-                
-                if 'AWC Name' in df_aw.columns:
-                    valid_awcs = df_aw[aw_mask]['AWC Name'].dropna().astype(str).unique().tolist()
-                    
-            if not df_students.empty:
-                sch_mask = (df_students[sch_phc_col].astype(str).str.strip().str.upper() == target_phc) if sch_phc_col else (df_students.index == df_students.index)
-                if target_sc and sch_sc_col: sch_mask &= (df_students[sch_sc_col].astype(str).str.strip().str.upper() == target_sc)
-                if target_vil and sch_vil_col: sch_mask &= (df_students[sch_vil_col].astype(str).str.strip().str.upper() == target_vil)
-                
-                if 'School' in df_students.columns:
-                    valid_schools = df_students[sch_mask]['School'].dropna().astype(str).unique().tolist()
-            
-            total_inst = len(valid_awcs) + len(valid_schools)
-            st.subheader(f"📍 Institutions in {scope_label} ({total_inst} Total)")
-            
-            # --- Build Statistical Data Engine ---
-            stats_data = []
-            sick_children_data = []
-            
-            def is_sick(disease_val, status_val):
-                d = str(disease_val).strip().lower()
-                s = str(status_val).strip().lower()
-                return (d not in ['', 'nan', 'none', 'no', 'null', 'false']) or (s in ['sam', 'mam'])
-            
-            # Process Anganwadi Centers
-            for awc in valid_awcs:
-                total_reg = len(df_aw[df_aw['AWC Name'].astype(str).str.strip() == awc])
-                awc_screened_df = pd.DataFrame()
-                
-                if not aw_daily.empty:
-                    inst_col = next((c for c in aw_daily.columns if any(k in str(c).lower() for k in ['inst', 'awc', 'center'])), None)
-                    if inst_col: awc_screened_df = aw_daily[aw_daily[inst_col].astype(str).str.strip() == awc]
-                
-                total_screened, total_sick = 0, 0
-                if not awc_screened_df.empty:
-                    child_col = next((c for c in awc_screened_df.columns if 'child' in str(c).lower() or 'name' in str(c).lower()), None)
-                    if child_col:
-                        valid_screenings = awc_screened_df[~awc_screened_df.apply(lambda r: 'ABSENT' in str(r.values).upper(), axis=1)]
-                        total_screened = valid_screenings[child_col].nunique()
-                        
-                        for _, row in valid_screenings.iterrows():
-                            dis = next((row[c] for c in valid_screenings.columns if 'disease' in str(c).lower() or '4d' in str(c).lower()), 'None')
-                            stat = next((row[c] for c in valid_screenings.columns if 'status' in str(c).lower() or 'sam' in str(c).lower()), 'Normal')
-                            if is_sick(dis, stat):
-                                sick_children_data.append({
-                                    "Screening Date": str(next((row[c] for c in valid_screenings.columns if 'date' in str(c).lower()), 'Unknown')),
-                                    "Institution Name": awc, 
-                                    "Institution Type": "Anganwadi 👶", 
-                                    "Child Name": row.get(child_col, 'Unknown'),
-                                    "Height (cm)": str(next((row[c] for c in valid_screenings.columns if 'height' in str(c).lower() or 'ht' in str(c).lower() or 'ઊંચાઈ' in str(c).lower()), 'N/A')),
-                                    "Weight (kg)": str(next((row[c] for c in valid_screenings.columns if 'weight' in str(c).lower() or 'wt' in str(c).lower() or 'વજન' in str(c).lower()), 'N/A')),
-                                    "MUAC (cm)": str(next((row[c] for c in valid_screenings.columns if 'muac' in str(c).lower()), 'N/A')),
-                                    "Hb %": str(next((row[c] for c in valid_screenings.columns if 'hb' in str(c).lower() or 'hemoglobin' in str(c).lower()), 'N/A')),
-                                    "Condition (4D)": str(dis).strip(), 
-                                    "Malnutrition Status": str(stat).strip(),
-                                    "Contact Number": str(next((row[c] for c in valid_screenings.columns if 'contact' in str(c).lower()), 'N/A'))
-                                })
-                                total_sick += 1
-                                
-                stats_data.append({"Institution Name": awc, "Type": "Anganwadi 👶", "Total Registered": total_reg, "Total Screened": total_screened, "Total with Conditions": total_sick})
-                
-            # Process Schools
-            for sch in valid_schools:
-                total_reg = len(df_students[df_students['School'].astype(str).str.strip() == sch])
-                sch_screened_df = pd.DataFrame()
-                
-                if not sch_daily.empty:
-                    inst_col = next((c for c in sch_daily.columns if any(k in str(c).lower() for k in ['inst', 'school'])), None)
-                    if inst_col: sch_screened_df = sch_daily[sch_daily[inst_col].astype(str).str.strip() == sch]
-                
-                total_screened, total_sick = 0, 0
-                if not sch_screened_df.empty:
-                    student_col = next((c for c in sch_screened_df.columns if 'student' in str(c).lower() or 'name' in str(c).lower()), None)
-                    if student_col:
-                        valid_screenings = sch_screened_df[~sch_screened_df.apply(lambda r: 'ABSENT' in str(r.values).upper(), axis=1)]
-                        total_screened = valid_screenings[student_col].nunique()
-                        
-                        for _, row in valid_screenings.iterrows():
-                            dis = next((row[c] for c in valid_screenings.columns if 'disease' in str(c).lower() or '4d' in str(c).lower()), 'None')
-                            if is_sick(dis, "Normal"):
-                                sick_children_data.append({
-                                    "Screening Date": str(next((row[c] for c in valid_screenings.columns if 'date' in str(c).lower()), 'Unknown')),
-                                    "Institution Name": sch, 
-                                    "Institution Type": "School 🏫", 
-                                    "Child Name": row.get(student_col, 'Unknown'),
-                                    "Height (cm)": str(next((row[c] for c in valid_screenings.columns if 'height' in str(c).lower() or 'ht' in str(c).lower() or 'ઊંચાઈ' in str(c).lower()), 'N/A')),
-                                    "Weight (kg)": str(next((row[c] for c in valid_screenings.columns if 'weight' in str(c).lower() or 'wt' in str(c).lower() or 'વજન' in str(c).lower()), 'N/A')),
-                                    "MUAC (cm)": "N/A", # MUAC is generally for Anganwadi
-                                    "Hb %": str(next((row[c] for c in valid_screenings.columns if 'hb' in str(c).lower() or 'hemoglobin' in str(c).lower()), 'N/A')),
-                                    "Condition (4D)": str(dis).strip(), 
-                                    "Malnutrition Status": "N/A",
-                                    "Contact Number": str(next((row[c] for c in valid_screenings.columns if 'contact' in str(c).lower()), 'N/A'))
-                                })
-                                total_sick += 1
-                                
-                stats_data.append({"Institution Name": sch, "Type": "School 🏫", "Total Registered": total_reg, "Total Screened": total_screened, "Total with Conditions": total_sick})
-
-        # --- Render Statistical Outputs ---
-        if stats_data:
-            df_stats = pd.DataFrame(stats_data)
-            
-            k1, k2, k3 = st.columns(3)
-            k1.metric(f"Total Registered ({scope_label})", df_stats["Total Registered"].sum())
-            k2.metric(f"Total Screened ({scope_label})", df_stats["Total Screened"].sum())
-            k3.metric("🚨 Total Conditions Found", df_stats["Total with Conditions"].sum())
-            
-            st.markdown(f"#### 📊 Institution-Wise Breakdown for {scope_label}")
-            st.dataframe(df_stats, use_container_width=True, hide_index=True)
-            
-            import datetime
-            csv_stats = df_stats.to_csv(index=False).encode('utf-8-sig')
-            st.download_button(
-                label=f"⬇️ Download {scope_label} Summary Dashboard (CSV)",
-                data=csv_stats, file_name=f"{scope_label}_Summary_{datetime.date.today()}.csv",
-                mime="text/csv", type="secondary"
-            )
-            st.divider()
-            
-            # --- Render Affected Children Roster ---
-            st.markdown(f"### 🚨 Affected Children Roster ({len(sick_children_data)} Cases)")
-            if sick_children_data:
-                df_sick = pd.DataFrame(sick_children_data)
-                st.dataframe(df_sick, use_container_width=True, hide_index=True)
-                
-                csv_sick = df_sick.to_csv(index=False).encode('utf-8-sig')
-                st.download_button(
-                    label=f"⬇️ Download Detailed Disease Roster for {scope_label} (CSV)",
-                    data=csv_sick, file_name=f"afflicted children roster.csv",
-                    mime="text/csv", type="primary"
-                )
-            else:
-                st.success(f"🎉 Incredible! No diseases or malnutrition conditions have been identified in {scope_label} yet.")
+elif menu == "17. Facility Assessment & NQAS Readiness":
+    render_header(
+        "Facility Assessment & NQAS Readiness",
+        "PHC / Sub-Centre / Village — coverage, 4D, evidence pack",
+        "🏥", "#059669")
+    # Guard in code, not only menu hiding (presets unchanged:
+    # Super Admin / THO / Viewer / MO; ANM/Pharmacist/CMTC none).
+    if not _fac_can(current_user, "view"):
+        st.error("🚫 You do not have access to this module.")
+        st.stop()
+    _fac_preset = str(current_user.get("preset", ""))
+    _fac_today = datetime.date.today()
+    _fac_roster = _fac_roster_from_frames(
+        df_aw_master, df_all_students)
+    _fac_mapping = _fac_parse_mapping(df_facility_mapping)
+    _fac_institutions, _fac_health = _fac_build_institutions(
+        _fac_mapping, _fac_roster)
+    if not _fac_mapping:
+        st.warning(
+            "⚠️ facility_mapping tab is empty or could not be "
+            "loaded — showing roster geography as labelled "
+            "fallback only. Press 🔄 Sync to retry.")
+    # --- Scope bar: facility type -> facility -> period -> team.
+    # Team scope is this module's own selector (sidebar team does
+    # not narrow Admin/THO here): Admin/THO/Viewer default both
+    # teams, MO locked to own team in code.
+    st.markdown("### 📍 Assessment scope")
+    _fac_c1, _fac_c2, _fac_c3, _fac_c4 = st.columns(4)
+    with _fac_c1:
+        _fac_type = st.selectbox(
+            "1. Facility type", list(FAC_FACILITY_TYPES),
+            key="fac_type")
+    _fac_team_choice = ""
+    if _fac_preset in ("Super Admin", "THO", "Viewer"):
+        with _fac_c4:
+            _fac_team_choice = st.selectbox(
+                "4. Team",
+                ["Both teams", "TEAM-1240315", "TEAM-1240309"],
+                key="fac_team")
+    _fac_teams = _fac_allowed_teams(current_user, _fac_team_choice)
+    if not _fac_teams:
+        st.error("No team is assigned to your account. "
+                 "Please inform Dr Nihar.")
+        st.stop()
+    if _fac_preset == "MO":
+        with _fac_c4:
+            st.info("4. Team: TEAM-{} (locked)".format(_fac_teams[0]))
+    _fac_options = _fac_scope_options(
+        _fac_institutions, _fac_type, _fac_teams)
+    if not _fac_options:
+        st.info("No {} found for your team scope.".format(_fac_type))
+        st.stop()
+    with _fac_c2:
+        if _fac_type == "Institution":
+            _fac_labels = [label for label, _ in _fac_options]
+            _fac_label = st.selectbox(
+                "2. Institution", _fac_labels, key="fac_institution")
+            _fac_value = dict(_fac_options)[_fac_label]
+            _fac_scope_label = _fac_label
         else:
-            st.info("No institutions found matching this geographical selection.")
-            
-    
+            _fac_value = st.selectbox(
+                "2. {}".format(_fac_type), _fac_options,
+                key="fac_value")
+            _fac_scope_label = "{}: {}".format(_fac_type, _fac_value)
+    with _fac_c3:
+        _fac_period_type = st.selectbox(
+            "3. Period", list(FAC_PERIOD_TYPES), key="fac_period")
+    _fac_p1, _fac_p2 = st.columns(2)
+    if _fac_period_type == "Month":
+        _fac_months = []
+        _y, _m = _fac_today.year, _fac_today.month
+        for _ in range(13):
+            _fac_months.append((_y, _m))
+            _m -= 1
+            if _m < 1:
+                _y, _m = _y - 1, 12
+        with _fac_p1:
+            _fac_ym = st.selectbox(
+                "Month", _fac_months, key="fac_month",
+                format_func=lambda ym: "{} {}".format(
+                    _calendar.month_name[ym[1]], ym[0]))
+        _fac_period_label, _fac_start, _fac_end = _fac_period_window(
+            "Month", _fac_ym[0], _fac_ym[1])
+    else:
+        _fac_fy_now = _fac_today.year if _fac_today.month >= 4 \
+            else _fac_today.year - 1
+        with _fac_p1:
+            _fac_fy = st.selectbox(
+                "Financial year (starts April)",
+                [_fac_fy_now, _fac_fy_now - 1], key="fac_fy",
+                format_func=lambda y: "FY {}-{}".format(
+                    y, str(y + 1)[-2:]))
+        _fac_period_label, _fac_start, _fac_end = _fac_period_window(
+            _fac_period_type, _fac_fy)
+    with _fac_p2:
+        st.info("Scope: {} · {} · Team: {}".format(
+            _fac_scope_label, _fac_period_label,
+            "Both teams" if len(_fac_teams) > 1
+            else "TEAM-" + _fac_teams[0]))
+    # Mapping health: shown always, never silently dropped.
+    st.caption(
+        "Mapping health: {} mapped · {} unmapped (roster "
+        "fallback) · {} institutions with roster-vs-mapping "
+        "differences ({} roster rows) · {} inactive · {} "
+        "duplicate mapping rows. Source: facility_mapping tab; "
+        "roster geography is fallback only.".format(
+            _fac_health["mapped"], _fac_health["unmapped"],
+            _fac_health["conflict_institutions"],
+            _fac_health["conflict_rows"], _fac_health["inactive"],
+            _fac_health["duplicate_mapping"]))
+    _fac_scope = _fac_filter_scope(
+        _fac_institutions, _fac_type, _fac_value, _fac_teams)
+    if not _fac_scope:
+        st.info("No institutions in this scope.")
+        st.stop()
+    # Module 12 shared engine: same classify/definitions, then
+    # filtered to this facility scope + period.
+    _fac_aw_logs, _fac_sch_logs, _ = get_daily_logs()
+    _fac_logs = (_rep_logs_from_frame(_fac_aw_logs, "Anganwadi")
+                 + _rep_logs_from_frame(_fac_sch_logs, "School"))
+    _fac_classified = _rep_classify_logs(_fac_logs, _fac_roster)
+    _fac_result = _fac_aggregate(
+        _fac_scope, _fac_classified, _fac_start, _fac_end, _fac_teams,
+        all_institutions=_fac_institutions)
+    st.divider()
+    st.subheader("📋 Assessment Summary — {} · {}".format(
+        _fac_scope_label, _fac_period_label))
+    _k1, _k2, _k3, _k4 = st.columns(4)
+    _k1.metric("Screened (unique children)",
+               "{:,}".format(_fac_result["screened_unique"]))
+    _k2.metric("Entries (workload)",
+               "{:,}".format(_fac_result["entries"]))
+    _k3.metric("Roster target",
+               "{:,}".format(_fac_result["target"]))
+    _k4.metric("Pending (target − matched)",
+               "{:,}".format(_fac_result["pending"]))
+    _k5, _k6, _k7, _k8 = st.columns(4)
+    _k5.metric("Coverage % (matched/target)",
+               "{}%".format(_fac_result["coverage_pct"]))
+    _k6.metric("Conditions identified (unique child-condition)",
+               "{:,}".format(_fac_result["conditions_total"]))
+    _k7.metric("Institutions",
+               "{} ({} complete · {} partial · {} not visited)".format(
+                   _fac_result["institutions"],
+                   _fac_result["complete"], _fac_result["partial"],
+                   _fac_result["not_visited"]))
+    _k8.metric("Villages in scope", _fac_result["villages"])
+    _fac_src = _fac_result["source_split"]
+    st.caption(
+        "Definitions (Module 12 engine): unique-child headline "
+        "with entries beside it; absent excluded ({:,}), "
+        "previous-record excluded ({:,}); record source "
+        "labelled — Present {:,} · AWW Record {:,} · School "
+        "Record {:,} · source not recorded {:,}. Covered rows "
+        "excluded from headline for missing/out-of-range DOB or "
+        "gender: {:,}.".format(
+            _fac_result["absent_excluded"],
+            _fac_result["previous_excluded"],
+            _fac_src[M2_SOURCE_PRESENT], _fac_src[M2_SOURCE_AWW],
+            _fac_src[M2_SOURCE_SCHOOL], _fac_src[M2_SOURCE_UNKNOWN],
+            _fac_result["unclassifiable_rows"]))
+    if _fac_result["duplicate_name_rows"]:
+        st.warning(
+            "⚠️ {:,} entries matched an institution name present "
+            "more than once in facility_mapping (daily logs carry no "
+            "institution id) — verify duplicate names in "
+            "facility_mapping.".format(
+                _fac_result["duplicate_name_rows"]))
+    if _fac_result["conditions_by_row"]:
+        _fac_cond_rows = [{
+            "Condition": REP_CONDITION_ROWS.get(row_no, str(row_no)),
+            "Children": count}
+            for row_no, count in sorted(
+                _fac_result["conditions_by_row"].items(),
+                key=lambda kv: -kv[1])]
+        st.markdown("#### Conditions (4D, Module 12 map)")
+        st.dataframe(pd.DataFrame(_fac_cond_rows),
+                     use_container_width=True, hide_index=True)
+    if _fac_result["no_row_conditions"]:
+        st.caption(
+            "Conditions with no district row (shown, not lost): "
+            + ", ".join("{} {}".format(k, v) for k, v in
+                        _fac_result["no_row_conditions"]
+                        .most_common(8)))
+    if _fac_result["unmapped_conditions"]:
+        st.caption(
+            "Unmapped condition text: " + ", ".join(
+                "{} {}".format(k, v) for k, v in
+                _fac_result["unmapped_conditions"].most_common(8)))
+    st.markdown("#### 📊 Institution breakdown (pending first)")
+    _fac_df = pd.DataFrame(_fac_result["rows"])
+    st.dataframe(_fac_df, use_container_width=True, hide_index=True)
+    if _fac_can(current_user, "aggregate_download"):
+        st.download_button(
+            label="⬇️ Download aggregate breakdown (CSV, no "
+                  "child/contact data)",
+            data=_fac_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="facility_assessment_{}_{}.csv".format(
+                _fac_start.isoformat(), _fac_end.isoformat()),
+            mime="text/csv", type="secondary",
+            key="fac_aggregate_download")
+    # Contact line list: Super Admin only, opt-in, audited.
+    # Non-Admin presets never see it and it is never built for them.
+    if _fac_can(current_user, "line_list"):
+        st.divider()
+        st.markdown("#### 🔒 Affected children line list (Admin only)")
+        if st.checkbox(
+                "Show line list with contact numbers for this "
+                "scope/period (download is audited)",
+                key="fac_show_line_list"):
+            _fac_line = _fac_admin_line_list(
+                _fac_aw_logs, _fac_sch_logs, _fac_scope,
+                _fac_start, _fac_end)
+            st.caption("{} affected entries (absent/previous "
+                       "excluded).".format(len(_fac_line)))
+            if _fac_line:
+                _fac_line_df = pd.DataFrame(_fac_line)
+                st.dataframe(_fac_line_df, use_container_width=True,
+                             hide_index=True)
+
+                def _fac_audit_line_list_download():
+                    _auth_audit(
+                        "facility_line_list_downloaded",
+                        module="17. Facility Assessment & NQAS Readiness",
+                        details="scope={}; period={}..{}; "
+                                "teams={}".format(
+                                    _fac_scope_label[:80],
+                                    _fac_start.isoformat(),
+                                    _fac_end.isoformat(),
+                                    ",".join(_fac_teams))[:300])
+                    _auth_flush_audit()
+
+                st.download_button(
+                    label="⬇️ Download line list (CSV, audited)",
+                    data=_fac_line_df.to_csv(
+                        index=False).encode("utf-8-sig"),
+                    file_name="facility_line_list_{}_{}.csv".format(
+                        _fac_start.isoformat(),
+                        _fac_end.isoformat()),
+                    mime="text/csv", type="primary",
+                    key="fac_line_list_download",
+                    on_click=_fac_audit_line_list_download)
+            else:
+                st.success("No affected entries in this "
+                           "scope/period.")
+    else:
+        st.caption(
+            "Aggregate view only: child/contact line list is "
+            "Super Admin only in this module.")
