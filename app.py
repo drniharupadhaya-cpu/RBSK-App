@@ -6877,7 +6877,7 @@ elif menu == "2. Child Screening":
                                     "; {} skipped as already "
                                     "covered".format(_dupes)
                                     if _dupes else ""))
-                            get_recent_screenings.clear()
+                            clear_module_caches(menu); get_recent_screenings.clear()
                             import time
                             time.sleep(0.5)
                             st.rerun()
@@ -6977,7 +6977,7 @@ elif menu == "2. Child Screening":
                                 _cmtc_referral_guard(screening_date, selected_inst, new_name, new_dob, new_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
                             
                             st.toast(f"✅ Successfully registered and screened {new_name}!", icon="🎉")
-                            get_recent_screenings.clear() 
+                            clear_module_caches(menu); get_recent_screenings.clear() 
                             import time
                             time.sleep(0.5)
                             st.rerun()
@@ -7064,7 +7064,7 @@ elif menu == "2. Child Screening":
                                                 sheet_write_with_retry(lambda: _ws_del.delete_rows(_hits[0]), "screening delete")
                                                 _m2_audit("screening_deleted", category, selected_inst, _del_date, count=1, outcome="deleted")
                                                 st.success("Screening entry deleted.")
-                                                get_recent_screenings.clear()
+                                                clear_module_caches(menu); get_recent_screenings.clear()
                                                 st.rerun()
                                 _roster_confirm = st.checkbox("I confirm removing this child from the roster", key="m2_roster_delete_confirm")
                                 if st.button("🗑️ Delete roster entry", key="m2_delete_roster"):
@@ -7220,7 +7220,7 @@ elif menu == "2. Child Screening":
                                     if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
                                         _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, updated_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
                             
-                                get_recent_screenings.clear() 
+                                clear_module_caches(menu); get_recent_screenings.clear() 
                                 import time
                                 time.sleep(0.5) 
                                 st.rerun()
