@@ -3794,6 +3794,38 @@ def _cov_logs_from_frame(frame, category):
     return records
 
 
+@st.cache_data(max_entries=4)
+def _fetch_coverage_v2(team_key, v_category,
+                       _sync_generation=0, _cycle_start=""):
+    """Module-level so clear_module_caches can .clear() it on every
+    Module 2 save/Sync. The per-session sync generation alone is not
+    a safe cache key: st.cache_data is shared across sessions, and a
+    generation value another session already used would serve that
+    session's pre-save coverage (bulk-converted School Record rows
+    missing, institution stuck Partial). Clearing on write forces a
+    refetch of the daily log. No TTL."""
+    master_raw = (df_aw_master
+                  if v_category == "👶 Anganwadis"
+                  else df_all_students)
+    daily_sheet = ("daily_screenings_aw"
+                   if v_category == "👶 Anganwadis"
+                   else "daily_screenings_schools")
+    category = ("👶 Anganwadi"
+                if v_category == "👶 Anganwadis"
+                else "🏫 Schools")
+    allowed = (None if team_key == "BOTH"
+               else {team_key} if team_key else set())
+    try:
+        raw_daily = spreadsheet.worksheet(
+            daily_sheet).get_all_values()
+    except Exception:
+        raw_daily = []
+    return _cov_build(
+        _cov_roster_from_frame(master_raw, category),
+        _cov_logs_from_values(raw_daily, category),
+        category, allowed_teams=allowed)
+
+
 def _m2_audit_details(category="", institution="", date_value="",
                       status="", anemia_label="", count=None,
                       outcome="", source=""):
@@ -5257,6 +5289,12 @@ def clear_module_caches(menu_choice):
     _today_stats = globals().get("get_today_stats")
     if _today_stats is not None:
         _today_stats.clear()
+    if menu_choice == "2. Child Screening":
+        # Coverage cache is shared across sessions; a per-session
+        # generation bump alone can collide with another session's
+        # cached pre-save result. Clear it so the next Coverage view
+        # refetches the daily log (bulk School/AWW Record included).
+        _fetch_coverage_v2.clear()
     if menu_choice == "16. CMTC Inpatient Tracker":
         get_cmtc_referral_df.clear()
     if menu_choice == "1. Daily Tour Plan":
@@ -7259,30 +7297,6 @@ elif menu == "2. Child Screening":
                 _cov_window["label"],
                 _cov_window["start"].strftime("%d-%m-%Y"),
                 _cov_window["end"].strftime("%d-%m-%Y")))
-
-        @st.cache_data(max_entries=4)
-        def _fetch_coverage_v2(team_key, v_category,
-                               _sync_generation=0, _cycle_start=""):
-            master_raw = (df_aw_master
-                          if v_category == "👶 Anganwadis"
-                          else df_all_students)
-            daily_sheet = ("daily_screenings_aw"
-                           if v_category == "👶 Anganwadis"
-                           else "daily_screenings_schools")
-            category = ("👶 Anganwadi"
-                        if v_category == "👶 Anganwadis"
-                        else "🏫 Schools")
-            allowed = (None if team_key == "BOTH"
-                       else {team_key} if team_key else set())
-            try:
-                raw_daily = spreadsheet.worksheet(
-                    daily_sheet).get_all_values()
-            except Exception:
-                raw_daily = []
-            return _cov_build(
-                _cov_roster_from_frame(master_raw, category),
-                _cov_logs_from_values(raw_daily, category),
-                category, allowed_teams=allowed)
 
         _cov_team_key = ("BOTH" if _cov_team_choice == "Both teams"
                          else _m2_team_id(_cov_team_choice))
