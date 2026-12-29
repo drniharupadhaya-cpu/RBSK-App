@@ -6251,7 +6251,6 @@ elif menu == "2. Child Screening":
             current_cutoff_date = _cycle_window["start"]
             
             _child_sources = {}
-            _absent_last = {}
             for r in inst_records:
                 try:
                     rec_date = _m2_parse_date(r[0])
@@ -6259,18 +6258,12 @@ elif menu == "2. Child Screening":
                         c_name = str(r[2]).strip()
                         _src = _m2_row_source(r, category)
                         _child_sources.setdefault(c_name, set()).add(_src)
-                        if _src == M2_SOURCE_ABSENT:
-                            _prev = _absent_last.get(c_name)
-                            if _prev is None or rec_date > _prev:
-                                _absent_last[c_name] = rec_date
                 except Exception:
                     pass
             recent_status = {n: _m2_best_source(v)
                              for n, v in _child_sources.items()}
             screened_names = [n for n, v in recent_status.items()
                               if _m2_source_covered(v)]
-            absent_names = [n for n, v in recent_status.items()
-                            if v == M2_SOURCE_ABSENT]
             _counts = _m2_coverage_counts(actual_children,
                                           recent_status)
             _pending_count = _counts["pending"]
@@ -6296,78 +6289,6 @@ elif menu == "2. Child Screening":
                            "screened before entry source existed, "
                            "counted covered, shown separately."
                            .format(_counts["legacy_unknown"]))
-            with st.expander("🔁 Internal follow-up (absent - "
-                             "revisit planning, not official "
-                             "coverage)"):
-                if absent_names:
-                    _name_col_fu = ("Beneficiary Name" if category ==
-                                    "👶 Anganwadi" else "StudentName")
-                    _dob_col_fu = ("DoB" if category ==
-                                   "👶 Anganwadi" else "DOB")
-                    _fu_rows = []
-                    for _n in sorted(absent_names):
-                        _m = filtered_children[
-                            filtered_children[_name_col_fu].astype(
-                                str).str.strip() == _n]
-                        _dob_fu = (_m.iloc[0].get(_dob_col_fu, "")
-                                   if not _m.empty else "")
-                        _fu_rows.append({
-                            "Child": _n,
-                            "Age group": _m2_age_group(_dob_fu),
-                            "Last absent": str(
-                                _absent_last.get(_n, "")),
-                            "Revisit": ("Plan revisit / call via AWW"
-                                        if category == "👶 Anganwadi"
-                                        else "Plan revisit / call via school"),
-                        })
-                    st.dataframe(pd.DataFrame(_fu_rows),
-                                 use_container_width=True,
-                                 hide_index=True)
-                    _fu_age = {}
-                    for _r in _fu_rows:
-                        _fu_age[_r["Age group"]] = _fu_age.get(
-                            _r["Age group"], 0) + 1
-                    st.caption("Follow-up by age: " + ", ".join(
-                        "{}: {}".format(k, v)
-                        for k, v in sorted(_fu_age.items())))
-                else:
-                    st.caption("No absent follow-up this cycle.")
-
-            with st.expander("🚀 Bulk Absentee Entry"):
-                st.write("Mark multiple children absent for internal follow-up / revisit planning. Absent does not count as covered; official view shows Pending.")
-                pending_only = [n for n in actual_children if n not in screened_names and n not in absent_names]
-                absent_selection = st.multiselect("Select Absent Children:", pending_only)
-                
-                bulk_date = st.date_input("Date of Absence", key="bulk_abs_date")
-                if st.button("📤 Mark All Selected as Absent"):
-                    if absent_selection and _m2_guard(
-                            "absent_bulk", _m2_team):
-                        ws_bulk = spreadsheet.worksheet(target_sheet)
-                        rows_to_push = []
-                        for name in absent_selection:
-                            match = filtered_children[filtered_children['Beneficiary Name' if category=="👶 Anganwadi" else 'StudentName'].str.strip() == name].iloc[0]
-                            
-                            bulk_class = ""
-                            if category != "👶 Anganwadi" and class_column:
-                                bulk_class = str(match.get(class_column, ''))
-                                if bulk_class.endswith('.0'): bulk_class = bulk_class[:-2]
-                                if bulk_class == 'nan': bulk_class = ""
-
-                            if category == "👶 Anganwadi":
-                                rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DoB','')), str(match.get('Gender','')), 0, 0, 0, 0, "None", "", str(match.get('TechoID','')), "ABSENT", "Pending", bulk_class, M2_SOURCE_ABSENT])
-                            else:
-                                rows_to_push.append([str(bulk_date), selected_inst, name, str(match.get('DOB','')), str(match.get('Gender','')), 0, 0, 0, "None", str(match.get('CONTACT NUMBER','')), M2_SOURCE_ABSENT, "Pending", bulk_class])
-                        sheet_write_with_retry(lambda: ws_bulk.append_rows(rows_to_push), "bulk screening upload")
-                        _m2_audit("absent_bulk", category, selected_inst,
-                                  bulk_date, status="ABSENT",
-                                  count=len(rows_to_push),
-                                  source=M2_SOURCE_ABSENT)
-                        st.toast("Bulk absences recorded!", icon="✅")
-                        get_recent_screenings.clear() 
-                        import time
-                        time.sleep(0.5)
-                        st.rerun()
-            
             child_display = {}
             pending_list = []
             done_list = []
@@ -6381,10 +6302,7 @@ elif menu == "2. Child Screening":
                         display_str += f" [Class: {raw_class[:-2] if raw_class.endswith('.0') else raw_class}]"
                 
                 _tag = recent_status.get(name)
-                if _tag == M2_SOURCE_ABSENT:
-                    display_str += " 🔁 [ABSENT - FOLLOW-UP]"
-                    done_list.append(name)
-                elif _tag == M2_SOURCE_PRESENT:
+                if _tag == M2_SOURCE_PRESENT:
                     display_str += " ✅ [PRESENT]"
                     done_list.append(name)
                 elif _tag in M2_RECORD_SOURCES:
@@ -6546,13 +6464,11 @@ elif menu == "2. Child Screening":
                         _entry_source = st.radio(
                             "Entry source", [M2_SOURCE_PRESENT,
                                              _record_source,
-                                             M2_SOURCE_ABSENT,
                                              M2_SOURCE_PREVIOUS],
                             horizontal=True,
                             key="m2_entry_source_" + str(selected_child).replace(" ", "_"),
                             format_func=lambda v: _m2_source_display(
                                 v, category))
-                        is_absent = _entry_source == M2_SOURCE_ABSENT
                         if _entry_source == M2_SOURCE_PREVIOUS:
                             st.warning("⚠️ Previous vitals above are reference only. Copying them cannot be saved as a new screening - select Present or {} and enter today's values.".format(_m2_source_display(_record_source, category)))
                         elif _entry_source in M2_RECORD_SOURCES:
@@ -6561,26 +6477,6 @@ elif menu == "2. Child Screening":
                             else:
                                 st.info("📋 School Record: values from school record, child not physically present in school. Counts covered, labelled School Record.")
                         
-                        if is_absent:
-                            if st.button("🚩 Confirm Single Absence") and _m2_guard("absent", _m2_team):
-                                try:
-                                    ws = spreadsheet.worksheet(target_sheet)
-                                    if category == "👶 Anganwadi":
-                                        row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, 0, "None", existing_contact, str(match.get('TechoID','')), "ABSENT", "Pending", existing_class, M2_SOURCE_ABSENT]
-                                    else:
-                                        row = [today_string, selected_inst, final_child_name, str(dob), str(gender), 0, 0, 0, "None", existing_contact, M2_SOURCE_ABSENT, "Pending", existing_class]
-                                    sheet_write_with_retry(lambda: ws.append_row(row), "single absence append")
-                                    _m2_audit("absent_marked", category,
-                                              selected_inst, today_string,
-                                              status="ABSENT", count=1,
-                                              source=M2_SOURCE_ABSENT)
-                                    st.toast("Recorded absence!", icon="✅")
-                                    get_recent_screenings.clear() 
-                                    import time
-                                    time.sleep(0.5) 
-                                    st.rerun()
-                                except Exception as e: st.error(f"Error: {e}")
-
                         # Delete: Super Admin only, explicit confirmation,
                         # row re-verified immediately before deletion.
                         if _m2_can(current_user, "delete", _m2_team):
@@ -6632,7 +6528,7 @@ elif menu == "2. Child Screening":
                                             st.success("Roster entry deleted. Press Sync.")
                                             st.rerun()
 
-                        if not is_absent and _entry_source != M2_SOURCE_PREVIOUS:
+                        if _entry_source != M2_SOURCE_PREVIOUS:
                             st.divider()
                             st.subheader("🩺 Enter New Screening Vitals")
                             
@@ -6859,9 +6755,7 @@ elif menu == "2. Child Screening":
             _s8.metric("Coverage %", f"{_sum['coverage_pct']}%")
             st.caption(
                 "Source split: Present {:,} | {} {:,} | Screened "
-                "(source not recorded) {:,} | +New/Excess {:,}. "
-                "Absent is internal follow-up below, not an "
-                "official headline.".format(
+                "(source not recorded) {:,} | +New/Excess {:,}.".format(
                     _sum["present"], _sum["record_label"],
                     _sum["record"], _sum["unknown"], _sum["excess"]))
             if _cov_category == "👶 Anganwadi":
@@ -6921,14 +6815,6 @@ elif menu == "2. Child Screening":
                         outcome="exported"))
             else:
                 st.caption("Export: Admin / Medical Officer only.")
-            with st.expander("🔁 Internal absent follow-up "
-                             "(revisit planning - team view)"):
-                if _cov_result["followup"]:
-                    st.dataframe(
-                        pd.DataFrame(_cov_result["followup"]),
-                        use_container_width=True, hide_index=True)
-                else:
-                    st.caption("No absent follow-up this cycle.")
 
 # ==========================================
 # MODULE 3: 4D DEFECT REGISTRY & CASE MANAGEMENT
