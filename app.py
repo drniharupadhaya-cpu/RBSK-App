@@ -4413,6 +4413,7 @@ def _rep_classify_logs(logs, roster):
             "covered": _m2_source_covered(source),
             "child_key": child_key, "name_missing": not name,
             "name": name, "dob_raw": rec.get("dob", ""),
+            "canonicals": canonicals,
             "condition_rows": rows, "no_row_conditions": no_row,
             "unmapped_conditions": unmapped, "status": status,
         })
@@ -4946,14 +4947,25 @@ def _fac_category(value):
 def _fac_can(user, action):
     """Module 17 permissions, enforced in code, not only by menu.
     Super Admin: full incl. contact line list (audited).
-    THO/Viewer: aggregate view + aggregate download, both teams.
-    MO: aggregate view + download, own team locked.
+    THO: aggregate + NQAS pack + evidence view, both teams.
+    MO: same, own team locked. Viewer: aggregate view/download.
+    Evidence edit + mapping edit: Super Admin only.
     ANM/Pharmacist/CMTC/unknown: no access (unchanged)."""
     preset = str((user or {}).get("preset", "")).strip()
     action = str(action or "").strip().lower()
     if preset == "Super Admin":
-        return action in ("view", "aggregate_download", "line_list")
-    if preset in ("THO", "Viewer", "MO"):
+        return action in ("view", "aggregate_download", "line_list",
+                          "pack_download", "evidence_view",
+                          "evidence_edit", "mapping_health",
+                          "mapping_edit")
+    if preset in ("THO", "MO"):
+        # THO: aggregate + pack, both teams. MO: same, own team
+        # locked by _fac_allowed_teams. Neither gets line list,
+        # evidence edit or mapping edit.
+        return action in ("view", "aggregate_download",
+                          "pack_download", "evidence_view",
+                          "mapping_health")
+    if preset == "Viewer":
         return action in ("view", "aggregate_download")
     return False
 
@@ -5489,6 +5501,711 @@ def _fac_admin_line_list(aw_frame, school_frame, scope_institutions,
                             r["Institution Name"].lower()))
     return out
 
+
+# ==========================================
+# MODULE 17 STEPS 3-5: MONTHLY INDICATORS + NQAS PACK,
+# EVIDENCE CHECKLIST + ASSESSOR Q&A, MAPPING HEALTH/EDIT.
+# Aggregate only. Same Module 12 definitions via _fac_aggregate
+# (unique-child headline, entries beside it, absent/previous
+# excluded, source labelled). No TTL; manual Sync only.
+# Evidence/mapping writes are Admin-only, permission-checked in
+# code and audited; nothing is auto-created or auto-ticked.
+# ==========================================
+FAC_VIEWS = ("📋 Summary & Breakdown",
+             "📈 Monthly Indicators & NQAS Pack",
+             "🗂️ Evidence Checklist & Assessor Q&A",
+             "🗺️ Mapping Health")
+FAC_EVIDENCE_TAB = "nqas_evidence"
+FAC_EVIDENCE_HEADERS = ["facility_type", "facility_name", "item_key",
+                        "status", "owner", "date", "notes",
+                        "updated_by", "updated_at"]
+FAC_EVIDENCE_ITEMS = (
+    ("sop", "SOP available / displayed (School Health / RBSK)"),
+    ("registers", "Registers maintained (screening/referral/appraisal)"),
+    ("iec", "IEC display (4D, team details, referral facility)"),
+    ("equipment", "Equipment available (height/weight/MUAC/Hb/vision)"),
+    ("calibration", "Equipment calibration records"),
+    ("ifa_stock", "IFA stock + stock register"),
+    ("deworming_stock", "Deworming stock + distribution records"),
+    ("training", "Training records (RBSK / School Health)"),
+    ("minutes", "Review meeting minutes"),
+    ("action_taken", "Action-taken report on previous gaps"),
+)
+FAC_EVIDENCE_STATUSES = ("Not checked", "Available", "Partial",
+                         "Missing", "Not applicable")
+# Managed locally, not referred (field rule): mild/moderate
+# anaemia -> IFA; refractive error -> spectacles pathway.
+FAC_REFERRAL_EXCLUDED = ("[Deficiency] Mild Anemia",
+                         "[Deficiency] Moderate Anemia",
+                         "[Delay] Refractive error")
+FAC_DEFINITIONS = (
+    "Screened = unique children (Module 12 engine); entries "
+    "(workload) shown beside it.",
+    "Absent and previous-record entries are excluded from "
+    "screened and counted in the bridge.",
+    "Record source is labelled: Present / AWW Record / School "
+    "Record / source not recorded (best source per child).",
+    "H1 visited = institution with at least one screening visit "
+    "entry (covered or absent attempt) in the month.",
+    "H2 referred = unique children identified for referral: any "
+    "4D condition except mild/moderate anaemia (IFA locally) "
+    "and refractive error (spectacles pathway). Daily logs do "
+    "not record referral completion, so completion is not "
+    "claimed here.",
+    "Refractive detected = unique children with refractive "
+    "error (shared 4D condition map).",
+    "Conditions = unique child-condition (district rows); "
+    "conditions with no district row are listed separately.",
+    "Scope = facility_mapping tab (source of truth); roster "
+    "geography is labelled fallback only.",
+    "Aggregate only: no child names, contacts or line list in "
+    "this pack.",
+)
+
+
+def _fac_monthly_indicators(scope_institutions, classified,
+                            end_year, end_month, teams,
+                            all_institutions=None, months=12):
+    """Trailing `months` monthly NQAS indicators ending in
+    end_year/end_month, for one facility scope + team scope.
+
+    Screened/entries/conditions/visited come from
+    _fac_aggregate per month (Module 12 definitions, no third
+    counter). H2 referred / refractive detected are counted
+    from the same classified rows under the same filters
+    (scope name match, single-team guard, absent/previous
+    excluded, covered + classifiable only)."""
+    scope = list(scope_institutions or [])
+    scope_names = {(i["category"], _sr_norm_text(i["institution"]))
+                   for i in scope}
+    single_team = teams[0] if len(tuple(teams or ())) == 1 else ""
+    windows = []
+    y, m = int(end_year), int(end_month)
+    for _ in range(int(months)):
+        windows.append((y, m))
+        m -= 1
+        if m < 1:
+            y, m = y - 1, 12
+    windows.reverse()
+    rows = []
+    for (yy, mm) in windows:
+        _, start, end = _fac_period_window("Month", yy, mm)
+        agg = _fac_aggregate(scope, classified, start, end, teams,
+                             all_institutions=all_institutions)
+        visited_schools = sum(
+            1 for r in agg["rows"] if r["Type"] == "School"
+            and r["Last visit (period)"] != "Not visited")
+        visited_awc = sum(
+            1 for r in agg["rows"] if r["Type"] == "AWC"
+            and r["Last visit (period)"] != "Not visited")
+        referred, refractive = set(), set()
+        for row in classified or []:
+            if not row.get("date") or not (start <= row["date"] <= end):
+                continue
+            if (row["category"], row["institution_key"]) \
+                    not in scope_names:
+                continue
+            if single_team and row.get("team") and \
+                    row["team"] != single_team:
+                continue
+            if not row.get("covered"):
+                continue
+            if not row.get("band") or not row.get("gender"):
+                continue
+            canonicals = row.get("canonicals") or []
+            if "[Delay] Refractive error" in canonicals:
+                refractive.add(row["child_key"])
+            if any(c not in FAC_REFERRAL_EXCLUDED
+                   for c in canonicals):
+                referred.add(row["child_key"])
+        rows.append({
+            "Month": "{} {}".format(_calendar.month_abbr[mm], yy),
+            "H1 Institutions visited": visited_schools + visited_awc,
+            "H1 Schools visited": visited_schools,
+            "AWC visited": visited_awc,
+            "Screened (unique)": agg["screened_unique"],
+            "Entries": agg["entries"],
+            "Absent excluded": agg["absent_excluded"],
+            "Conditions": agg["conditions_total"],
+            "H2 Children referred*": len(referred),
+            "Refractive detected": len(refractive),
+            "_year": yy, "_month": mm,
+        })
+    totals = {k: sum(r[k] for r in rows) for k in rows[0]
+              if k not in ("Month", "_year", "_month")} if rows else {}
+    return {"rows": rows, "totals": totals,
+            "label": "{} to {}".format(rows[0]["Month"],
+                                       rows[-1]["Month"])
+            if rows else ""}
+
+
+def _fac_evidence_parse(frame_or_records, facility_type,
+                        facility_name):
+    """Evidence rows for one facility merged onto the fixed item
+    list. Unknown/missing rows stay 'Not checked' — manual ticks
+    are never auto-assumed. Returns (rows, setup_needed, reason):
+    setup_needed when the tab is missing/empty or headers differ."""
+    records = _fac_records(frame_or_records)
+    if not records:
+        return (_fac_evidence_blank_rows(), True,
+                "Tab '{}' is missing or empty (no readable header "
+                "row).".format(FAC_EVIDENCE_TAB))
+    headers = set(records[0].keys())
+    if not set(FAC_EVIDENCE_HEADERS).issubset(headers):
+        return (_fac_evidence_blank_rows(), True,
+                "Tab '{}' headers do not match the expected "
+                "headers.".format(FAC_EVIDENCE_TAB))
+    by_item = {}
+    for rec in records:
+        if _sr_norm_text(rec.get("facility_type", "")) != \
+                _sr_norm_text(facility_type):
+            continue
+        if _sr_norm_text(rec.get("facility_name", "")) != \
+                _sr_norm_text(facility_name):
+            continue
+        by_item[_fac_clean(rec.get("item_key", ""))] = rec
+    rows = []
+    for key, label in FAC_EVIDENCE_ITEMS:
+        rec = by_item.get(key, {})
+        status = _fac_clean(rec.get("status", ""))
+        if status not in FAC_EVIDENCE_STATUSES:
+            status = "Not checked"
+        rows.append({
+            "item_key": key, "Item": label, "Status": status,
+            "Owner": _fac_clean(rec.get("owner", "")),
+            "Date": _fac_clean(rec.get("date", "")),
+            "Notes": _fac_clean(rec.get("notes", "")),
+            "Updated by": _fac_clean(rec.get("updated_by", "")),
+            "Updated at": _fac_clean(rec.get("updated_at", "")),
+        })
+    return rows, False, ""
+
+
+def _fac_evidence_blank_rows():
+    return [{"item_key": key, "Item": label,
+             "Status": "Not checked", "Owner": "", "Date": "",
+             "Notes": "", "Updated by": "", "Updated at": ""}
+            for key, label in FAC_EVIDENCE_ITEMS]
+
+
+def _fac_evidence_gaps(rows):
+    """Gap list: everything not Available / Not applicable."""
+    return [r for r in rows or []
+            if r.get("Status") not in ("Available",
+                                       "Not applicable")]
+
+
+def _fac_evidence_validate(item_key, status, owner, date_str):
+    if item_key not in dict(FAC_EVIDENCE_ITEMS):
+        return "Unknown evidence item."
+    if status not in FAC_EVIDENCE_STATUSES:
+        return "Choose a valid status."
+    if status in ("Available", "Partial", "Missing") and \
+            not _fac_clean(owner):
+        return "Owner is required once an item is checked."
+    if status in ("Available", "Partial", "Missing") and \
+            not _rep_parse_date(date_str):
+        return "A valid date is required once an item is checked."
+    return ""
+
+
+def _fac_evidence_save(user, worksheet, facility_type,
+                       facility_name, item_key, status, owner,
+                       date_str, notes, updated_by, updated_at):
+    """Upsert one evidence row. Admin only, checked in code
+    before any write. Returns (ok, message). Never creates the
+    tab; a missing tab is a setup message, not a crash."""
+    if not _fac_can(user, "evidence_edit"):
+        return False, "Only Super Admin can edit evidence."
+    error = _fac_evidence_validate(item_key, status, owner, date_str)
+    if error:
+        return False, error
+    if worksheet is None:
+        return False, ("Tab '{}' not found. Complete the setup "
+                       "first.".format(FAC_EVIDENCE_TAB))
+    try:
+        values = worksheet.get_all_values()
+    except Exception as exc:
+        return False, "Could not read evidence tab: {}".format(exc)
+    if not values or [str(h).strip().lower() for h in values[0]] \
+            != FAC_EVIDENCE_HEADERS:
+        return False, ("Tab '{}' headers do not match. Complete "
+                       "the setup first.".format(FAC_EVIDENCE_TAB))
+    new_row = [facility_type, facility_name, item_key, status,
+               _fac_clean(owner), _fac_clean(date_str),
+               _fac_clean(notes), _fac_clean(updated_by),
+               _fac_clean(updated_at)]
+    try:
+        for idx, row in enumerate(values[1:], start=2):
+            padded = list(row) + [""] * (len(new_row) - len(row))
+            if _sr_norm_text(padded[0]) == \
+                    _sr_norm_text(facility_type) and \
+                    _sr_norm_text(padded[1]) == \
+                    _sr_norm_text(facility_name) and \
+                    _fac_clean(padded[2]) == item_key:
+                worksheet.update(
+                    range_name="A{}:I{}".format(idx, idx),
+                    values=[new_row])
+                return True, "Evidence saved."
+        worksheet.append_row(new_row)
+        return True, "Evidence saved."
+    except Exception as exc:
+        return False, "Evidence save failed: {}".format(exc)
+
+
+def _fac_mapping_health_rows(institutions, mapping):
+    """Detailed mapping-health lists from Step 2 institutions +
+    raw mapping rows: unmapped, conflicts, inactive, duplicate
+    institution names (log-matching risk). Institution-level
+    only; no child data."""
+    unmapped, conflicts = [], []
+    name_counts = {}
+    for inst in institutions or []:
+        key = (inst["category"], _sr_norm_text(inst["institution"]))
+        name_counts[key] = name_counts.get(key, 0) + 1
+        base = {
+            "Institution": inst["institution"],
+            "Type": "AWC" if inst["category"] == "Anganwadi"
+                    else "School",
+            "ID": inst["institution_id"] or "—",
+            "Village": inst["village"] or "—",
+            "Sub-Centre": inst["sub_centre"] or "—",
+            "PHC": inst["phc"] or "—",
+            "Team": "TEAM-" + inst["team"] if inst["team"] else "—",
+            "Target": int(inst.get("target", 0)),
+        }
+        if inst.get("unmapped"):
+            unmapped.append(base)
+        if inst.get("conflict_fields"):
+            conflicts.append(dict(
+                base,
+                **{"Differing fields": ", ".join(
+                    sorted(inst["conflict_fields"])),
+                   "Roster rows differing":
+                       int(inst.get("conflict_rows", 0))}))
+    inactive = [{
+        "Institution": r["institution"],
+        "Type": "AWC" if r["category"] == "Anganwadi" else "School",
+        "ID": r["institution_id"] or "—",
+        "Village": r["village"] or "—", "PHC": r["phc"] or "—",
+    } for r in mapping or [] if not r.get("active", True)]
+    duplicates = [{
+        "Institution": inst["institution"],
+        "Type": "AWC" if inst["category"] == "Anganwadi"
+                else "School",
+        "ID": inst["institution_id"] or "—",
+        "Village": inst["village"] or "—",
+        "PHC": inst["phc"] or "—",
+        "Same-name institutions": name_counts[
+            (inst["category"], _sr_norm_text(inst["institution"]))],
+    } for inst in institutions or []
+        if name_counts[(inst["category"],
+                        _sr_norm_text(inst["institution"]))] > 1]
+    return {"unmapped": unmapped, "conflicts": conflicts,
+            "inactive": inactive, "duplicates": duplicates}
+
+
+def _fac_mapping_validate(updates):
+    for field in ("village", "sub_centre", "phc"):
+        if field in updates and not _fac_clean(updates[field]):
+            return "{} cannot be blank.".format(
+                field.replace("_", " ").title())
+    if "team" in updates and not _m2_team_id(updates["team"]):
+        return "Team must be TEAM-1240315 or TEAM-1240309."
+    if "active" in updates and _fac_clean(
+            updates["active"]).lower() not in ("yes", "no"):
+        return "Active must be Yes or No."
+    return ""
+
+
+def _fac_mapping_update(user, worksheet, institution_id, category,
+                        updates, verified_by, verified_date):
+    """Edit one facility_mapping row in place. Admin only,
+    checked in code before any write. Row is found by
+    institution_id + type; only village/sub_centre/phc/team/
+    active/notes (+ verified stamp) may change. Returns
+    (ok, message, changed_field_names)."""
+    if not _fac_can(user, "mapping_edit"):
+        return False, "Only Super Admin can edit facility_mapping.", []
+    allowed = ("village", "sub_centre", "phc", "team", "active",
+               "notes")
+    updates = {k: _fac_clean(v) for k, v in (updates or {}).items()
+               if k in allowed}
+    error = _fac_mapping_validate(updates)
+    if error:
+        return False, error, []
+    if worksheet is None:
+        return False, "facility_mapping tab not found.", []
+    try:
+        values = worksheet.get_all_values()
+    except Exception as exc:
+        return False, "Could not read facility_mapping: {}".format(
+            exc), []
+    if not values:
+        return False, "facility_mapping tab is empty.", []
+    header = [str(h).strip().lower() for h in values[0]]
+    col = {name: i for i, name in enumerate(header)}
+    for needed in ("institution_id", "type"):
+        if needed not in col:
+            return False, ("facility_mapping is missing the '{}' "
+                           "column.".format(needed)), []
+    want_cat = _fac_category(category)
+    for idx, row in enumerate(values[1:], start=2):
+        padded = list(row) + [""] * (len(header) - len(row))
+        if _fac_clean(padded[col["institution_id"]]) != \
+                _fac_clean(institution_id):
+            continue
+        if _fac_category(padded[col["type"]]) != want_cat:
+            continue
+        new_row = list(padded[:len(header)])
+        changed = []
+        for field, value in updates.items():
+            if field not in col:
+                continue
+            if _fac_clean(new_row[col[field]]) != value:
+                changed.append(field)
+            new_row[col[field]] = value
+        if "verified_by" in col:
+            new_row[col["verified_by"]] = _fac_clean(verified_by)
+        if "verified_date" in col:
+            new_row[col["verified_date"]] = _fac_clean(verified_date)
+        try:
+            worksheet.update(
+                range_name="A{}:{}".format(
+                    idx, chr(ord("A") + len(header) - 1) + str(idx)),
+                values=[new_row])
+        except Exception as exc:
+            return False, "Mapping save failed: {}".format(exc), []
+        return True, "facility_mapping updated.", changed
+    return False, ("Institution id {} ({}) not found in "
+                   "facility_mapping.".format(institution_id,
+                                              want_cat)), []
+
+
+def _fac_qa_rows(scope_label, period_label, result, last_month,
+                 last_month_label, teams, evidence_rows,
+                 setup_needed=False):
+    """Assessor Q&A one-pager rows (Question, Answer), auto-filled
+    from aggregate results only."""
+    gaps = _fac_evidence_gaps(evidence_rows)
+    team_label = "Both teams (TEAM-1240315 + TEAM-1240309)" \
+        if len(tuple(teams or ())) > 1 else \
+        "TEAM-" + teams[0] if teams else "—"
+    return [
+        ("What does RBSK screen? (4Ds)",
+         "Defects at birth, Deficiencies, Diseases and "
+         "Developmental delays/disabilities in children "
+         "0-18 years."),
+        ("Where and how often?",
+         "Anganwadi children twice a year (Cycle 1 Apr-Sep, "
+         "Cycle 2 Oct-Mar); school children once a year; "
+         "newborns through HBNC."),
+        ("Which facility / scope is this?",
+         "{} · {} · {}".format(scope_label, period_label,
+                               team_label)),
+        ("Target / screened / pending in this period?",
+         "Target {:,} · screened (unique) {:,} · entries {:,} "
+         "· pending {:,} · coverage {}%.".format(
+             result["target"], result["screened_unique"],
+             result["entries"], result["pending"],
+             result["coverage_pct"])),
+        ("Last month ({}) numbers?".format(last_month_label),
+         "Screened (unique) {:,} · entries {:,} · conditions "
+         "{:,} · absent excluded {:,}.".format(
+             last_month["screened_unique"], last_month["entries"],
+             last_month["conditions_total"],
+             last_month["absent_excluded"])),
+        ("Where are children referred?",
+         "Major birth defects and developmental delays: DEIC "
+         "Junagadh. Other referred conditions: Sub District "
+         "Hospital. SAM: CMTC. Mild/moderate anaemia: IFA "
+         "locally. Refractive error: spectacles pathway."),
+        ("Referral facilities",
+         "DEIC Junagadh; Sub District Hospital; CMTC "
+         "(SAM/MAM). Referral completion is tracked in the "
+         "referral register, not in daily screening logs."),
+        ("Which team covers this facility?",
+         team_label + ". Institutions in scope: {:,} "
+         "({} complete, {} partial, {} not visited in "
+         "period).".format(result["institutions"],
+                           result["complete"], result["partial"],
+                           result["not_visited"])),
+        ("Evidence checklist status?",
+         ("Evidence tab setup needed; checklist not started."
+          if setup_needed else
+          "{} of {} items available; {} gap(s) open.".format(
+              sum(1 for r in evidence_rows
+                  if r["Status"] == "Available"),
+              len(evidence_rows), len(gaps)))),
+        ("How are records kept / reported?",
+         "Daily screening entries in the RBSK app (master "
+         "Sheet), monthly report from the same engine, TECHO "
+         "entry by the team. Aggregate pack only; child line "
+         "list is Admin-only and audited."),
+    ]
+
+
+def _fac_pack_data(scope_label, period_label, teams, result,
+                   indicators, evidence_rows, qa_rows,
+                   generated_on, setup_needed=False):
+    """Assemble the aggregate NQAS pack (single source for the
+    PDF and Excel renderers, so both carry identical numbers)."""
+    condition_rows = [{
+        "Condition": REP_CONDITION_ROWS.get(row_no, str(row_no)),
+        "Children": count}
+        for row_no, count in sorted(
+            result["conditions_by_row"].items(),
+            key=lambda kv: -kv[1])]
+    src = result["source_split"]
+    summary_rows = [
+        ("Facility scope", scope_label),
+        ("Period", period_label),
+        ("Team scope", "Both teams" if len(tuple(teams or ())) > 1
+         else "TEAM-" + teams[0] if teams else "—"),
+        ("Generated on", generated_on),
+        ("Institutions in scope", result["institutions"]),
+        ("Villages in scope", result["villages"]),
+        ("Roster target", result["target"]),
+        ("Screened (unique children)", result["screened_unique"]),
+        ("Entries (workload)", result["entries"]),
+        ("Absent excluded", result["absent_excluded"]),
+        ("Previous-record excluded", result["previous_excluded"]),
+        ("Pending (target - matched)", result["pending"]),
+        ("Coverage % (matched/target)", result["coverage_pct"]),
+        ("Conditions (unique child-condition)",
+         result["conditions_total"]),
+        ("Source: Present", src[M2_SOURCE_PRESENT]),
+        ("Source: AWW Record", src[M2_SOURCE_AWW]),
+        ("Source: School Record", src[M2_SOURCE_SCHOOL]),
+        ("Source: not recorded", src[M2_SOURCE_UNKNOWN]),
+        ("Institutions complete / partial / not visited",
+         "{} / {} / {}".format(result["complete"],
+                               result["partial"],
+                               result["not_visited"])),
+        ("Evidence setup needed", "Yes" if setup_needed else "No"),
+    ]
+    return {
+        "title": "NQAS Assessment Pack - {}".format(scope_label),
+        "scope_label": scope_label, "period_label": period_label,
+        "generated_on": generated_on,
+        "summary_rows": summary_rows,
+        "indicator_label": indicators["label"],
+        "indicator_rows": indicators["rows"],
+        "indicator_totals": indicators["totals"],
+        "breakdown_rows": result["rows"],
+        "condition_rows": condition_rows,
+        "no_row_conditions": [
+            "{} {}".format(k, v) for k, v in
+            result["no_row_conditions"].most_common(12)],
+        "evidence_rows": evidence_rows,
+        "evidence_gaps": _fac_evidence_gaps(evidence_rows),
+        "qa_rows": qa_rows,
+        "definitions": list(FAC_DEFINITIONS),
+    }
+
+
+def _fac_pack_excel(pack):
+    """Aggregate NQAS pack workbook (openpyxl, already used by
+    Module 12). No child/contact data in any sheet."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    bold = Font(bold=True)
+
+    def sheet(name, headers, rows, widths):
+        ws = wb.create_sheet(name) if wb.sheetnames != ["Sheet"] \
+            or name != "Summary" else wb.active
+        ws.title = name
+        ws.append(headers)
+        for cell in ws[1]:
+            cell.font = bold
+        for row in rows:
+            ws.append(row)
+        for i, width in enumerate(widths, start=1):
+            ws.column_dimensions[
+                chr(ord("A") + i - 1)].width = width
+        ws.freeze_panes = "A2"
+        return ws
+
+    sheet("Summary", ["Item", "Value"],
+          [[k, v] for k, v in pack["summary_rows"]], [46, 60])
+    ind_keys = [k for k in pack["indicator_rows"][0]
+                if not k.startswith("_")] \
+        if pack["indicator_rows"] else ["Month"]
+    ind_rows = [[r[k] for k in ind_keys]
+                for r in pack["indicator_rows"]]
+    if pack["indicator_totals"]:
+        ind_rows.append(["12-month total"] + [
+            pack["indicator_totals"].get(k, "")
+            for k in ind_keys[1:]])
+    sheet("Monthly Indicators", ind_keys, ind_rows,
+          [16] + [15] * (len(ind_keys) - 1))
+    br_keys = list(pack["breakdown_rows"][0].keys()) \
+        if pack["breakdown_rows"] else ["Institution"]
+    sheet("Institution Breakdown", br_keys,
+          [[r.get(k, "") for k in br_keys]
+           for r in pack["breakdown_rows"]],
+          [30, 10, 18, 16, 16, 16, 10, 16, 10, 14, 12, 10, 12,
+           14, 18, 24][:len(br_keys)])
+    sheet("Conditions", ["Condition", "Children"],
+          [[r["Condition"], r["Children"]]
+           for r in pack["condition_rows"]]
+          + [["No district row: " + t, ""]
+             for t in pack["no_row_conditions"]], [52, 14])
+    ev_keys = ["Item", "Status", "Owner", "Date", "Notes"]
+    sheet("Evidence Checklist", ev_keys,
+          [[r[k] for k in ev_keys] for r in pack["evidence_rows"]],
+          [56, 16, 20, 14, 40])
+    sheet("Evidence Gaps", ev_keys,
+          [[r[k] for k in ev_keys] for r in pack["evidence_gaps"]],
+          [56, 16, 20, 14, 40])
+    sheet("Assessor Q&A", ["Question", "Answer"],
+          [[q, a] for q, a in pack["qa_rows"]], [44, 96])
+    sheet("Definitions", ["Definition"],
+          [[d] for d in pack["definitions"]], [110])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _fac_pdf_text(value):
+    """Core-font safe text for fpdf (latin-1); numbers unchanged."""
+    text = str(value if value is not None else "")
+    for src, dst in (("—", "-"), ("–", "-"), ("·", "-"),
+                     ("₹", "Rs."), ("≤", "<="), ("≥", ">="),
+                     ("’", "'"), ("“", '"'), ("”", '"')):
+        text = text.replace(src, dst)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+def _fac_pack_pdf(pack):
+    """Aggregate NQAS pack PDF (fpdf2, already used elsewhere in
+    the app). Repeating table headers + page numbers; identical
+    numbers to the Excel pack (same pack dict)."""
+    from fpdf import FPDF
+
+    class _PackPdf(FPDF):
+        def footer(self):
+            self.set_y(-12)
+            self.set_font("helvetica", "I", 8)
+            self.cell(0, 8, "NQAS Assessment Pack (aggregate only)"
+                      "  |  Page {}/{{nb}}".format(self.page_no()),
+                      align="C")
+
+    pdf = _PackPdf(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_page()
+
+    def heading(text, size=13):
+        if pdf.get_y() > 248:
+            pdf.add_page()
+        pdf.set_font("helvetica", "B", size)
+        pdf.multi_cell(0, 7, _fac_pdf_text(text),
+                       new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1)
+
+    def body(text, size=10):
+        pdf.set_font("helvetica", "", size)
+        pdf.multi_cell(0, 5.5, _fac_pdf_text(text),
+                       new_x="LMARGIN", new_y="NEXT")
+
+    def table(headers, rows, widths, size=8.5):
+        def header_row():
+            pdf.set_font("helvetica", "B", size)
+            for h, w in zip(headers, widths):
+                pdf.cell(w, 6, _fac_pdf_text(h), border=1)
+            pdf.ln()
+        header_row()
+        pdf.set_font("helvetica", "", size)
+        for row in rows:
+            if pdf.get_y() > 262:
+                pdf.add_page()
+                header_row()
+                pdf.set_font("helvetica", "", size)
+            for val, w in zip(row, widths):
+                pdf.cell(w, 5.5, _fac_pdf_text(val)[:60], border=1)
+            pdf.ln()
+        pdf.ln(3)
+
+    heading(pack["title"], 15)
+    body("Period: {}  |  Generated on: {}".format(
+        pack["period_label"], pack["generated_on"]))
+    pdf.ln(2)
+    heading("Assessment Summary")
+    table(["Item", "Value"],
+          [[k, v] for k, v in pack["summary_rows"]], [95, 95])
+    heading("Monthly Indicators ({})".format(
+        pack["indicator_label"]))
+    ind_keys = [k for k in pack["indicator_rows"][0]
+                if not k.startswith("_")] \
+        if pack["indicator_rows"] else ["Month"]
+    short = {"Month": "Month",
+             "H1 Institutions visited": "H1 Inst.",
+             "H1 Schools visited": "H1 Schools",
+             "AWC visited": "AWC vis.",
+             "Screened (unique)": "Screened",
+             "Entries": "Entries",
+             "Absent excluded": "Absent ex.",
+             "Conditions": "Cond.",
+             "H2 Children referred*": "H2 Referred*",
+             "Refractive detected": "Refractive"}
+    ind_rows = [[r[k] for k in ind_keys]
+                for r in pack["indicator_rows"]]
+    if pack["indicator_totals"]:
+        ind_rows.append(["TOTAL"] + [
+            pack["indicator_totals"].get(k, "")
+            for k in ind_keys[1:]])
+    table([short.get(k, k) for k in ind_keys], ind_rows,
+          [24] + [18.4] * (len(ind_keys) - 1), size=8)
+    body("* H2 referred = identified for referral (see "
+         "Definitions). Referral completion is not recorded in "
+         "daily logs and is not claimed.", 9)
+    pdf.ln(2)
+    heading("Conditions (4D, unique child-condition)")
+    table(["Condition", "Children"],
+          [[r["Condition"], r["Children"]]
+           for r in pack["condition_rows"]]
+          + [["No district row: " + t, ""]
+             for t in pack["no_row_conditions"]], [150, 40])
+    heading("Institution Breakdown (pending first)")
+    table(["Institution", "Type", "Target", "Screened",
+           "Pending", "Cov %", "Status", "Last visit"],
+          [[r["Institution"], r["Type"], r["Target"],
+            r["Screened (unique)"], r["Pending"],
+            r["Coverage %"], r["Status"],
+            r["Last visit (period)"]]
+           for r in pack["breakdown_rows"]],
+          [62, 16, 16, 20, 18, 14, 22, 22], size=8)
+    heading("Evidence Checklist")
+    table(["Item", "Status", "Owner", "Date"],
+          [[r["Item"], r["Status"], r["Owner"] or "-",
+            r["Date"] or "-"] for r in pack["evidence_rows"]],
+          [105, 32, 30, 23], size=8.5)
+    heading("Evidence Gaps (action list)")
+    if pack["evidence_gaps"]:
+        table(["Gap item", "Status", "Owner", "Date"],
+              [[r["Item"], r["Status"], r["Owner"] or "-",
+                r["Date"] or "-"] for r in pack["evidence_gaps"]],
+              [105, 32, 30, 23], size=8.5)
+    else:
+        body("No open evidence gaps.")
+        pdf.ln(2)
+    heading("Assessor Q&A (one-pager)")
+    for question, answer in pack["qa_rows"]:
+        pdf.set_font("helvetica", "B", 10)
+        pdf.multi_cell(0, 5.5,
+                       _fac_pdf_text("Q: " + question),
+                       new_x="LMARGIN", new_y="NEXT")
+        body("A: " + answer)
+        pdf.ln(1)
+    pdf.ln(2)
+    heading("Definitions")
+    for line in pack["definitions"]:
+        body("- " + line, 9.5)
+    out = pdf.output()
+    return bytes(out)
+
+
 _REP_SCREEN_CELLS = {"6w_3y": {"male": "C10", "female": "C11"},
                      "3_6y": {"male": "I10", "female": "I11"},
                      "6_18y": {"male": "O10", "female": "O11"}}
@@ -5872,6 +6589,14 @@ def clear_module_caches(menu_choice):
         # cached pre-save result. Clear it so the next Coverage view
         # refetches the daily log (bulk School/AWW Record included).
         _fetch_coverage_v2.clear()
+    if menu_choice == "17. Facility Assessment & NQAS Readiness":
+        # Evidence tab is loaded lazily inside Module 17 (not a
+        # boot tab, so a missing tab never blocks the module);
+        # manual Sync refetches it. No TTL.
+        tab_gens = dict(st.session_state.get(
+            "_tab_sync_generations", {}))
+        tab_gens["nqas_evidence"] = tab_gens.get("nqas_evidence", 0) + 1
+        st.session_state["_tab_sync_generations"] = tab_gens
     if menu_choice == "16. CMTC Inpatient Tracker":
         get_cmtc_referral_df.clear()
     if menu_choice == "1. Daily Tour Plan":
@@ -11864,128 +12589,608 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
     _fac_result = _fac_aggregate(
         _fac_scope, _fac_classified, _fac_start, _fac_end, _fac_teams,
         all_institutions=_fac_institutions)
+    # View selector, not tabs: only the chosen heavy view runs.
     st.divider()
-    st.subheader("📋 Assessment Summary — {} · {}".format(
-        _fac_scope_label, _fac_period_label))
-    _k1, _k2, _k3, _k4 = st.columns(4)
-    _k1.metric("Screened (unique children)",
-               "{:,}".format(_fac_result["screened_unique"]))
-    _k2.metric("Entries (workload)",
-               "{:,}".format(_fac_result["entries"]))
-    _k3.metric("Roster target",
-               "{:,}".format(_fac_result["target"]))
-    _k4.metric("Pending (target − matched)",
-               "{:,}".format(_fac_result["pending"]))
-    _k5, _k6, _k7, _k8 = st.columns(4)
-    _k5.metric("Coverage % (matched/target)",
-               "{}%".format(_fac_result["coverage_pct"]))
-    _k6.metric("Conditions identified (unique child-condition)",
-               "{:,}".format(_fac_result["conditions_total"]))
-    _k7.metric("Institutions",
-               "{} ({} complete · {} partial · {} not visited)".format(
-                   _fac_result["institutions"],
-                   _fac_result["complete"], _fac_result["partial"],
-                   _fac_result["not_visited"]))
-    _k8.metric("Villages in scope", _fac_result["villages"])
-    _fac_src = _fac_result["source_split"]
-    st.caption(
-        "Definitions (Module 12 engine): unique-child headline "
-        "with entries beside it; absent excluded ({:,}), "
-        "previous-record excluded ({:,}); record source "
-        "labelled — Present {:,} · AWW Record {:,} · School "
-        "Record {:,} · source not recorded {:,}. Covered rows "
-        "excluded from headline for missing/out-of-range DOB or "
-        "gender: {:,}.".format(
-            _fac_result["absent_excluded"],
-            _fac_result["previous_excluded"],
-            _fac_src[M2_SOURCE_PRESENT], _fac_src[M2_SOURCE_AWW],
-            _fac_src[M2_SOURCE_SCHOOL], _fac_src[M2_SOURCE_UNKNOWN],
-            _fac_result["unclassifiable_rows"]))
-    if _fac_result["duplicate_name_rows"]:
-        st.warning(
-            "⚠️ {:,} entries matched an institution name present "
-            "more than once in facility_mapping (daily logs carry no "
-            "institution id) — verify duplicate names in "
-            "facility_mapping.".format(
-                _fac_result["duplicate_name_rows"]))
-    if _fac_result["conditions_by_row"]:
-        _fac_cond_rows = [{
-            "Condition": REP_CONDITION_ROWS.get(row_no, str(row_no)),
-            "Children": count}
-            for row_no, count in sorted(
-                _fac_result["conditions_by_row"].items(),
-                key=lambda kv: -kv[1])]
-        st.markdown("#### Conditions (4D, Module 12 map)")
-        st.dataframe(pd.DataFrame(_fac_cond_rows),
-                     use_container_width=True, hide_index=True)
-    if _fac_result["no_row_conditions"]:
-        st.caption(
-            "Conditions with no district row (shown, not lost): "
-            + ", ".join("{} {}".format(k, v) for k, v in
-                        _fac_result["no_row_conditions"]
-                        .most_common(8)))
-    if _fac_result["unmapped_conditions"]:
-        st.caption(
-            "Unmapped condition text: " + ", ".join(
-                "{} {}".format(k, v) for k, v in
-                _fac_result["unmapped_conditions"].most_common(8)))
-    st.markdown("#### 📊 Institution breakdown (pending first)")
-    _fac_df = pd.DataFrame(_fac_result["rows"])
-    st.dataframe(_fac_df, use_container_width=True, hide_index=True)
-    if _fac_can(current_user, "aggregate_download"):
-        st.download_button(
-            label="⬇️ Download aggregate breakdown (CSV, no "
-                  "child/contact data)",
-            data=_fac_df.to_csv(index=False).encode("utf-8-sig"),
-            file_name="facility_assessment_{}_{}.csv".format(
-                _fac_start.isoformat(), _fac_end.isoformat()),
-            mime="text/csv", type="secondary",
-            key="fac_aggregate_download")
-    # Contact line list: Super Admin only, opt-in, audited.
-    # Non-Admin presets never see it and it is never built for them.
-    if _fac_can(current_user, "line_list"):
+    _fac_view = st.radio(
+        "View", list(FAC_VIEWS), horizontal=True, key="fac_view")
+    # Evidence loads lazily only for views that need it; a
+    # missing/empty tab is a setup message, never a crash.
+    _fac_evidence_rows = _fac_evidence_blank_rows()
+    _fac_evidence_setup, _fac_evidence_reason = True, \
+        "Evidence not loaded in this view."
+    if _fac_view in (FAC_VIEWS[1], FAC_VIEWS[2]):
+        _fac_ev_frame, _fac_ev_error = load_tab(
+            FAC_EVIDENCE_TAB,
+            _sync_generation=_tab_sync_generation(FAC_EVIDENCE_TAB))
+        if _fac_ev_error:
+            _fac_evidence_rows, _fac_evidence_setup, \
+                _fac_evidence_reason = _fac_evidence_parse(
+                    None, _fac_type, _fac_scope_label)
+        else:
+            _fac_evidence_rows, _fac_evidence_setup, \
+                _fac_evidence_reason = _fac_evidence_parse(
+                    _fac_ev_frame, _fac_type, _fac_scope_label)
+    if _fac_view == FAC_VIEWS[0]:
         st.divider()
-        st.markdown("#### 🔒 Affected children line list (Admin only)")
-        if st.checkbox(
-                "Show line list with contact numbers for this "
-                "scope/period (download is audited)",
-                key="fac_show_line_list"):
-            _fac_line = _fac_admin_line_list(
-                _fac_aw_logs, _fac_sch_logs, _fac_scope,
-                _fac_start, _fac_end)
-            st.caption("{} affected entries (absent/previous "
-                       "excluded).".format(len(_fac_line)))
-            if _fac_line:
-                _fac_line_df = pd.DataFrame(_fac_line)
-                st.dataframe(_fac_line_df, use_container_width=True,
-                             hide_index=True)
+        st.subheader("📋 Assessment Summary — {} · {}".format(
+            _fac_scope_label, _fac_period_label))
+        _k1, _k2, _k3, _k4 = st.columns(4)
+        _k1.metric("Screened (unique children)",
+                   "{:,}".format(_fac_result["screened_unique"]))
+        _k2.metric("Entries (workload)",
+                   "{:,}".format(_fac_result["entries"]))
+        _k3.metric("Roster target",
+                   "{:,}".format(_fac_result["target"]))
+        _k4.metric("Pending (target − matched)",
+                   "{:,}".format(_fac_result["pending"]))
+        _k5, _k6, _k7, _k8 = st.columns(4)
+        _k5.metric("Coverage % (matched/target)",
+                   "{}%".format(_fac_result["coverage_pct"]))
+        _k6.metric("Conditions identified (unique child-condition)",
+                   "{:,}".format(_fac_result["conditions_total"]))
+        _k7.metric("Institutions",
+                   "{} ({} complete · {} partial · {} not visited)".format(
+                       _fac_result["institutions"],
+                       _fac_result["complete"], _fac_result["partial"],
+                       _fac_result["not_visited"]))
+        _k8.metric("Villages in scope", _fac_result["villages"])
+        _fac_src = _fac_result["source_split"]
+        st.caption(
+            "Definitions (Module 12 engine): unique-child headline "
+            "with entries beside it; absent excluded ({:,}), "
+            "previous-record excluded ({:,}); record source "
+            "labelled — Present {:,} · AWW Record {:,} · School "
+            "Record {:,} · source not recorded {:,}. Covered rows "
+            "excluded from headline for missing/out-of-range DOB or "
+            "gender: {:,}.".format(
+                _fac_result["absent_excluded"],
+                _fac_result["previous_excluded"],
+                _fac_src[M2_SOURCE_PRESENT], _fac_src[M2_SOURCE_AWW],
+                _fac_src[M2_SOURCE_SCHOOL], _fac_src[M2_SOURCE_UNKNOWN],
+                _fac_result["unclassifiable_rows"]))
+        if _fac_result["duplicate_name_rows"]:
+            st.warning(
+                "⚠️ {:,} entries matched an institution name present "
+                "more than once in facility_mapping (daily logs carry no "
+                "institution id) — verify duplicate names in "
+                "facility_mapping.".format(
+                    _fac_result["duplicate_name_rows"]))
+        if _fac_result["conditions_by_row"]:
+            _fac_cond_rows = [{
+                "Condition": REP_CONDITION_ROWS.get(row_no, str(row_no)),
+                "Children": count}
+                for row_no, count in sorted(
+                    _fac_result["conditions_by_row"].items(),
+                    key=lambda kv: -kv[1])]
+            st.markdown("#### Conditions (4D, Module 12 map)")
+            st.dataframe(pd.DataFrame(_fac_cond_rows),
+                         use_container_width=True, hide_index=True)
+        if _fac_result["no_row_conditions"]:
+            st.caption(
+                "Conditions with no district row (shown, not lost): "
+                + ", ".join("{} {}".format(k, v) for k, v in
+                            _fac_result["no_row_conditions"]
+                            .most_common(8)))
+        if _fac_result["unmapped_conditions"]:
+            st.caption(
+                "Unmapped condition text: " + ", ".join(
+                    "{} {}".format(k, v) for k, v in
+                    _fac_result["unmapped_conditions"].most_common(8)))
+        st.markdown("#### 📊 Institution breakdown (pending first)")
+        _fac_df = pd.DataFrame(_fac_result["rows"])
+        st.dataframe(_fac_df, use_container_width=True, hide_index=True)
+        if _fac_can(current_user, "aggregate_download"):
+            st.download_button(
+                label="⬇️ Download aggregate breakdown (CSV, no "
+                      "child/contact data)",
+                data=_fac_df.to_csv(index=False).encode("utf-8-sig"),
+                file_name="facility_assessment_{}_{}.csv".format(
+                    _fac_start.isoformat(), _fac_end.isoformat()),
+                mime="text/csv", type="secondary",
+                key="fac_aggregate_download")
+        # Contact line list: Super Admin only, opt-in, audited.
+        # Non-Admin presets never see it and it is never built for them.
+        if _fac_can(current_user, "line_list"):
+            st.divider()
+            st.markdown("#### 🔒 Affected children line list (Admin only)")
+            if st.checkbox(
+                    "Show line list with contact numbers for this "
+                    "scope/period (download is audited)",
+                    key="fac_show_line_list"):
+                _fac_line = _fac_admin_line_list(
+                    _fac_aw_logs, _fac_sch_logs, _fac_scope,
+                    _fac_start, _fac_end)
+                st.caption("{} affected entries (absent/previous "
+                           "excluded).".format(len(_fac_line)))
+                if _fac_line:
+                    _fac_line_df = pd.DataFrame(_fac_line)
+                    st.dataframe(_fac_line_df, use_container_width=True,
+                                 hide_index=True)
 
-                def _fac_audit_line_list_download():
+                    def _fac_audit_line_list_download():
+                        _auth_audit(
+                            "facility_line_list_downloaded",
+                            module="17. Facility Assessment & NQAS Readiness",
+                            details="scope={}; period={}..{}; "
+                                    "teams={}".format(
+                                        _fac_scope_label[:80],
+                                        _fac_start.isoformat(),
+                                        _fac_end.isoformat(),
+                                        ",".join(_fac_teams))[:300])
+                        _auth_flush_audit()
+
+                    st.download_button(
+                        label="⬇️ Download line list (CSV, audited)",
+                        data=_fac_line_df.to_csv(
+                            index=False).encode("utf-8-sig"),
+                        file_name="facility_line_list_{}_{}.csv".format(
+                            _fac_start.isoformat(),
+                            _fac_end.isoformat()),
+                        mime="text/csv", type="primary",
+                        key="fac_line_list_download",
+                        on_click=_fac_audit_line_list_download)
+                else:
+                    st.success("No affected entries in this "
+                               "scope/period.")
+        else:
+            st.caption(
+                "Aggregate view only: child/contact line list is "
+                "Super Admin only in this module.")
+    elif _fac_view == FAC_VIEWS[1]:
+        # --- Step 3: monthly indicators + aggregate NQAS pack ---
+        st.subheader("📈 Monthly Indicators — {} (12 months to {})"
+                     .format(_fac_scope_label,
+                             "{} {}".format(
+                                 _calendar.month_abbr[_fac_end.month],
+                                 _fac_end.year)))
+        st.caption(
+            "H1 = institutions/schools visited · H2 = children "
+            "referred* · refractive detected · screened/"
+            "conditions trend. Same Module 12 definitions: "
+            "unique-child headline, absent excluded, source "
+            "labelled. *H2 = identified for referral (any 4D "
+            "condition except mild/moderate anaemia and "
+            "refractive error); daily logs do not record "
+            "referral completion, so it is not claimed.")
+        _fac_indicators = _fac_monthly_indicators(
+            _fac_scope, _fac_classified, _fac_end.year,
+            _fac_end.month, _fac_teams,
+            all_institutions=_fac_institutions)
+        _fac_ind_df = pd.DataFrame([
+            {k: v for k, v in r.items() if not k.startswith("_")}
+            for r in _fac_indicators["rows"]])
+        st.dataframe(_fac_ind_df, use_container_width=True,
+                     hide_index=True)
+        if _fac_indicators["totals"]:
+            st.caption("12-month totals: " + " · ".join(
+                "{} {:,}".format(k, v) for k, v in
+                _fac_indicators["totals"].items()))
+        st.divider()
+        st.markdown("#### 📦 NQAS pack (PDF + Excel, aggregate only)")
+        if not _fac_can(current_user, "pack_download"):
+            st.caption("Pack download is for Super Admin / THO / "
+                       "MO (own team). Aggregate CSV is in "
+                       "Summary & Breakdown.")
+        else:
+            _fac_lm_end = _fac_start - datetime.timedelta(days=1) \
+                if _fac_period_type == "Month" else \
+                datetime.date(_fac_today.year, _fac_today.month, 1) \
+                - datetime.timedelta(days=1)
+            _, _fac_lm_start, _fac_lm_end = _fac_period_window(
+                "Month", _fac_lm_end.year, _fac_lm_end.month)
+            _fac_last_month = _fac_aggregate(
+                _fac_scope, _fac_classified, _fac_lm_start,
+                _fac_lm_end, _fac_teams,
+                all_institutions=_fac_institutions)
+            _fac_qa = _fac_qa_rows(
+                _fac_scope_label, _fac_period_label, _fac_result,
+                _fac_last_month,
+                "{} {}".format(
+                    _calendar.month_name[_fac_lm_start.month],
+                    _fac_lm_start.year),
+                _fac_teams, _fac_evidence_rows,
+                setup_needed=_fac_evidence_setup)
+            _fac_pack = _fac_pack_data(
+                _fac_scope_label, _fac_period_label, _fac_teams,
+                _fac_result, _fac_indicators, _fac_evidence_rows,
+                _fac_qa, _fac_today.isoformat(),
+                setup_needed=_fac_evidence_setup)
+            if _fac_evidence_setup:
+                st.warning(
+                    "⚠️ Evidence checklist is not set up yet "
+                    "({}) — the pack will show every item as "
+                    "'Not checked'. Set it up in Evidence "
+                    "Checklist & Assessor Q&A.".format(
+                        _fac_evidence_reason))
+            st.caption(
+                "Pack contents: summary, 12-month indicators, "
+                "conditions, institution breakdown, evidence "
+                "checklist + gap list, assessor Q&A, "
+                "definitions. No child names/contacts, no line "
+                "list. Downloads are audited (scope/period/"
+                "teams only).")
+
+            def _fac_audit_pack(kind):
+                def _cb():
                     _auth_audit(
-                        "facility_line_list_downloaded",
-                        module="17. Facility Assessment & NQAS Readiness",
-                        details="scope={}; period={}..{}; "
-                                "teams={}".format(
-                                    _fac_scope_label[:80],
+                        "facility_pack_downloaded",
+                        module="17. Facility Assessment & "
+                               "NQAS Readiness",
+                        details="kind={}; scope={}; period={}..{};"
+                                " teams={}".format(
+                                    kind, _fac_scope_label[:70],
                                     _fac_start.isoformat(),
                                     _fac_end.isoformat(),
                                     ",".join(_fac_teams))[:300])
                     _auth_flush_audit()
+                return _cb
 
-                st.download_button(
-                    label="⬇️ Download line list (CSV, audited)",
-                    data=_fac_line_df.to_csv(
-                        index=False).encode("utf-8-sig"),
-                    file_name="facility_line_list_{}_{}.csv".format(
-                        _fac_start.isoformat(),
-                        _fac_end.isoformat()),
-                    mime="text/csv", type="primary",
-                    key="fac_line_list_download",
-                    on_click=_fac_audit_line_list_download)
+            _fac_pc1, _fac_pc2 = st.columns(2)
+            try:
+                _fac_pdf_bytes = _fac_pack_pdf(_fac_pack)
+                with _fac_pc1:
+                    st.download_button(
+                        label="⬇️ Download NQAS pack (PDF, "
+                              "audited)",
+                        data=_fac_pdf_bytes,
+                        file_name="nqas_pack_{}_{}.pdf".format(
+                            _fac_start.isoformat(),
+                            _fac_end.isoformat()),
+                        mime="application/pdf", type="primary",
+                        key="fac_pack_pdf",
+                        on_click=_fac_audit_pack("pdf"))
+            except Exception as _fac_pdf_err:
+                with _fac_pc1:
+                    st.error("PDF pack could not be generated: {}"
+                             .format(_fac_pdf_err))
+            try:
+                _fac_xlsx_bytes = _fac_pack_excel(_fac_pack)
+                with _fac_pc2:
+                    st.download_button(
+                        label="⬇️ Download NQAS pack (Excel, "
+                              "audited)",
+                        data=_fac_xlsx_bytes,
+                        file_name="nqas_pack_{}_{}.xlsx".format(
+                            _fac_start.isoformat(),
+                            _fac_end.isoformat()),
+                        mime="application/vnd.openxmlformats-"
+                             "officedocument.spreadsheetml.sheet",
+                        type="secondary", key="fac_pack_xlsx",
+                        on_click=_fac_audit_pack("excel"))
+            except Exception as _fac_xlsx_err:
+                with _fac_pc2:
+                    st.error("Excel pack could not be generated: "
+                             "{}".format(_fac_xlsx_err))
+    elif _fac_view == FAC_VIEWS[2]:
+        # --- Step 4: evidence checklist + assessor Q&A ---
+        st.subheader("🗂️ Evidence Checklist — {}".format(
+            _fac_scope_label))
+        if not _fac_can(current_user, "evidence_view"):
+            st.caption("Evidence checklist is for Super Admin / "
+                       "THO / MO (own team).")
+        else:
+            if _fac_evidence_setup:
+                st.warning(
+                    "⚠️ Setup needed: {} Nothing is assumed "
+                    "checked. Create a tab named '{}' in the "
+                    "master Sheet with this header row, then "
+                    "press 🔄 Sync: {}".format(
+                        _fac_evidence_reason, FAC_EVIDENCE_TAB,
+                        ", ".join(FAC_EVIDENCE_HEADERS)))
+                if _fac_can(current_user, "evidence_edit"):
+                    st.caption(
+                        "Or use the Admin setup button below — "
+                        "it creates the tab / writes the header "
+                        "row only, no evidence rows. Take a "
+                        "Sheet backup first (nightly backup "
+                        "also runs).")
+                    _fac_setup_confirm = st.checkbox(
+                        "I understand this creates/writes the "
+                        "'{}' tab header in the master Sheet"
+                        .format(FAC_EVIDENCE_TAB),
+                        key="fac_evidence_setup_confirm")
+                    if st.button("🛠️ Create evidence tab (Admin)",
+                                 key="fac_evidence_setup_btn",
+                                 disabled=not _fac_setup_confirm):
+                        if not _fac_can(current_user,
+                                        "evidence_edit"):
+                            st.error("Only Super Admin can set "
+                                     "up the evidence tab.")
+                        else:
+                            try:
+                                try:
+                                    _fac_ws = spreadsheet.worksheet(
+                                        FAC_EVIDENCE_TAB)
+                                except Exception:
+                                    _fac_ws = spreadsheet \
+                                        .add_worksheet(
+                                            title=FAC_EVIDENCE_TAB,
+                                            rows=200, cols=9)
+                                _fac_ws.update(
+                                    range_name="A1:I1",
+                                    values=[FAC_EVIDENCE_HEADERS])
+                                _auth_audit(
+                                    "nqas_evidence_setup",
+                                    module="17. Facility "
+                                           "Assessment & NQAS "
+                                           "Readiness",
+                                    details="tab={}".format(
+                                        FAC_EVIDENCE_TAB))
+                                _auth_flush_audit()
+                                _fac_gens = dict(st.session_state
+                                    .get("_tab_sync_generations",
+                                         {}))
+                                _fac_gens[FAC_EVIDENCE_TAB] = \
+                                    _fac_gens.get(
+                                        FAC_EVIDENCE_TAB, 0) + 1
+                                st.session_state[
+                                    "_tab_sync_generations"] = \
+                                    _fac_gens
+                                st.success("Evidence tab ready. "
+                                           "Reloading…")
+                                st.rerun()
+                            except Exception as _fac_setup_err:
+                                st.error(
+                                    "Setup failed: {}".format(
+                                        _fac_setup_err))
+            _fac_ev_df = pd.DataFrame([
+                {k: r[k] for k in ("Item", "Status", "Owner",
+                                   "Date", "Notes", "Updated by",
+                                   "Updated at")}
+                for r in _fac_evidence_rows])
+            st.dataframe(_fac_ev_df, use_container_width=True,
+                         hide_index=True)
+            _fac_gaps = _fac_evidence_gaps(_fac_evidence_rows)
+            st.markdown("#### ⚠️ Evidence gaps ({} open)".format(
+                len(_fac_gaps)))
+            if _fac_gaps:
+                st.dataframe(pd.DataFrame([
+                    {k: r[k] for k in ("Item", "Status", "Owner",
+                                       "Date")}
+                    for r in _fac_gaps]),
+                    use_container_width=True, hide_index=True)
+                st.caption("Gap list is included in the NQAS "
+                           "pack (Monthly Indicators view).")
             else:
-                st.success("No affected entries in this "
-                           "scope/period.")
+                st.success("No open evidence gaps for this "
+                           "facility.")
+            if _fac_can(current_user, "evidence_edit") and \
+                    not _fac_evidence_setup:
+                st.divider()
+                st.markdown("#### ✏️ Update one item (Admin only, "
+                            "audited)")
+                _fac_item_labels = [label for _, label in
+                                    FAC_EVIDENCE_ITEMS]
+                _fac_item_label = st.selectbox(
+                    "Evidence item", _fac_item_labels,
+                    key="fac_evidence_item")
+                _fac_item_key = dict(
+                    (label, key) for key, label in
+                    FAC_EVIDENCE_ITEMS)[_fac_item_label]
+                _fac_current = [r for r in _fac_evidence_rows
+                                if r["item_key"] ==
+                                _fac_item_key][0]
+                with st.form("fac_evidence_form"):
+                    _fac_status = st.selectbox(
+                        "Status", list(FAC_EVIDENCE_STATUSES),
+                        index=list(FAC_EVIDENCE_STATUSES).index(
+                            _fac_current["Status"]))
+                    _fac_owner = st.text_input(
+                        "Owner (required once checked)",
+                        value=_fac_current["Owner"])
+                    _fac_date = st.date_input(
+                        "Date checked / due",
+                        value=_rep_parse_date(
+                            _fac_current["Date"]) or _fac_today)
+                    _fac_notes = st.text_input(
+                        "Notes (no child/health details)",
+                        value=_fac_current["Notes"])
+                    _fac_save = st.form_submit_button(
+                        "💾 Save evidence item", type="primary")
+                if _fac_save:
+                    try:
+                        _fac_ws = spreadsheet.worksheet(
+                            FAC_EVIDENCE_TAB)
+                    except Exception:
+                        _fac_ws = None
+                    _fac_ok, _fac_msg = _fac_evidence_save(
+                        current_user, _fac_ws, _fac_type,
+                        _fac_scope_label, _fac_item_key,
+                        _fac_status, _fac_owner,
+                        _fac_date.isoformat(), _fac_notes,
+                        current_user.get("username", ""),
+                        datetime.datetime.now().strftime(
+                            "%Y-%m-%d %H:%M"))
+                    if _fac_ok:
+                        _auth_audit(
+                            "nqas_evidence_updated",
+                            module="17. Facility Assessment & "
+                                   "NQAS Readiness",
+                            details="scope={}; item={}; "
+                                    "status={}".format(
+                                        _fac_scope_label[:70],
+                                        _fac_item_key,
+                                        _fac_status)[:300])
+                        _auth_flush_audit()
+                        _fac_gens = dict(st.session_state.get(
+                            "_tab_sync_generations", {}))
+                        _fac_gens[FAC_EVIDENCE_TAB] = _fac_gens.get(
+                            FAC_EVIDENCE_TAB, 0) + 1
+                        st.session_state[
+                            "_tab_sync_generations"] = _fac_gens
+                        st.success(_fac_msg + " Reloading…")
+                        st.rerun()
+                    else:
+                        st.error(_fac_msg)
+            elif _fac_can(current_user, "evidence_view"):
+                st.caption("View only: evidence editing is "
+                           "Super Admin only.")
+        st.divider()
+        st.subheader("❓ Assessor Q&A (one-pager)")
+        _fac_lm_end = _fac_start - datetime.timedelta(days=1) \
+            if _fac_period_type == "Month" else \
+            datetime.date(_fac_today.year, _fac_today.month, 1) \
+            - datetime.timedelta(days=1)
+        _, _fac_lm_start, _fac_lm_end = _fac_period_window(
+            "Month", _fac_lm_end.year, _fac_lm_end.month)
+        _fac_last_month = _fac_aggregate(
+            _fac_scope, _fac_classified, _fac_lm_start,
+            _fac_lm_end, _fac_teams,
+            all_institutions=_fac_institutions)
+        for _fac_q, _fac_a in _fac_qa_rows(
+                _fac_scope_label, _fac_period_label, _fac_result,
+                _fac_last_month,
+                "{} {}".format(
+                    _calendar.month_name[_fac_lm_start.month],
+                    _fac_lm_start.year),
+                _fac_teams, _fac_evidence_rows,
+                setup_needed=_fac_evidence_setup):
+            st.markdown("**Q: {}**".format(_fac_q))
+            st.markdown("A: {}".format(_fac_a))
     else:
+        # --- Step 5: mapping health + Admin edit-in-place ---
+        st.subheader("🗺️ Mapping Health")
         st.caption(
-            "Aggregate view only: child/contact line list is "
-            "Super Admin only in this module.")
+            "facility_mapping is the source of truth for PHC / "
+            "Sub-Centre / Village / team. Unmapped institutions "
+            "use labelled roster fallback; conflicts are roster "
+            "rows whose geography differs from mapping. Nothing "
+            "is silently dropped or auto-merged.")
+        _fac_mh = _fac_mapping_health_rows(
+            _fac_institutions, _fac_mapping)
+        _mh1, _mh2, _mh3, _mh4 = st.columns(4)
+        _mh1.metric("Mapped", _fac_health["mapped"])
+        _mh2.metric("Unmapped (fallback)", _fac_health["unmapped"])
+        _mh3.metric("Conflict institutions",
+                    _fac_health["conflict_institutions"])
+        _mh4.metric("Inactive / duplicate rows",
+                    "{} / {}".format(_fac_health["inactive"],
+                                     _fac_health[
+                                         "duplicate_mapping"]))
+        if not _fac_can(current_user, "mapping_health"):
+            st.caption("Detailed lists are for Super Admin / "
+                       "THO / MO.")
+        else:
+            for _fac_title, _fac_rows in (
+                    ("Unmapped institutions (roster fallback)",
+                     _fac_mh["unmapped"]),
+                    ("Roster-vs-mapping conflicts",
+                     _fac_mh["conflicts"]),
+                    ("Duplicate institution names (daily logs "
+                     "match by name — verify)",
+                     _fac_mh["duplicates"]),
+                    ("Inactive mapping rows", _fac_mh["inactive"])):
+                st.markdown("#### {} ({})".format(
+                    _fac_title, len(_fac_rows)))
+                if _fac_rows:
+                    st.dataframe(pd.DataFrame(_fac_rows),
+                                 use_container_width=True,
+                                 hide_index=True)
+                else:
+                    st.success("None.")
+        if _fac_can(current_user, "mapping_edit"):
+            st.divider()
+            st.markdown("#### ✏️ Edit facility_mapping row "
+                        "(Admin only, audited)")
+            st.warning(
+                "⚠️ Backup warning: this writes directly to "
+                "the live facility_mapping tab. Confirm the "
+                "nightly backup exists (or take a Sheet copy) "
+                "before saving. Only village / sub-centre / "
+                "PHC / team / active / notes change; the row "
+                "is found by institution id + type and stamped "
+                "verified by you today.")
+            _fac_editable = [r for r in _fac_mapping
+                             if r["institution_id"]]
+            if not _fac_editable:
+                st.info("No mapping rows with an institution id "
+                        "to edit. Press 🔄 Sync to reload "
+                        "facility_mapping.")
+            else:
+                _fac_edit_labels = [
+                    "{} ({} · {} · {})".format(
+                        r["institution"],
+                        "AWC" if r["category"] == "Anganwadi"
+                        else "School",
+                        r["institution_id"],
+                        r["village"] or "village not mapped")
+                    for r in _fac_editable]
+                _fac_edit_label = st.selectbox(
+                    "Institution to edit", _fac_edit_labels,
+                    key="fac_mapping_edit_select")
+                _fac_edit_row = _fac_editable[
+                    _fac_edit_labels.index(_fac_edit_label)]
+                with st.form("fac_mapping_edit_form"):
+                    _fac_new_village = st.text_input(
+                        "Village", value=_fac_edit_row["village"])
+                    _fac_new_sc = st.text_input(
+                        "Sub-Centre",
+                        value=_fac_edit_row["sub_centre"])
+                    _fac_new_phc = st.text_input(
+                        "PHC", value=_fac_edit_row["phc"])
+                    _fac_new_team = st.selectbox(
+                        "Team",
+                        ["TEAM-1240315", "TEAM-1240309"],
+                        index=0 if _fac_edit_row["team"] ==
+                        "1240315" else 1)
+                    _fac_new_active = st.selectbox(
+                        "Active", ["Yes", "No"],
+                        index=0 if _fac_edit_row["active"] else 1)
+                    _fac_new_notes = st.text_input(
+                        "Notes", value="")
+                    _fac_confirm = st.checkbox(
+                        "Backup checked — save this mapping "
+                        "change to the live Sheet")
+                    _fac_map_save = st.form_submit_button(
+                        "💾 Save mapping row", type="primary")
+                if _fac_map_save:
+                    if not _fac_confirm:
+                        st.error("Tick the backup confirmation "
+                                 "first. Nothing was saved.")
+                    else:
+                        try:
+                            _fac_ws = spreadsheet.worksheet(
+                                FAC_MAPPING_TAB)
+                        except Exception:
+                            _fac_ws = None
+                        _fac_ok, _fac_msg, _fac_changed = \
+                            _fac_mapping_update(
+                                current_user, _fac_ws,
+                                _fac_edit_row["institution_id"],
+                                _fac_edit_row["category"],
+                                {"village": _fac_new_village,
+                                 "sub_centre": _fac_new_sc,
+                                 "phc": _fac_new_phc,
+                                 "team": _fac_new_team,
+                                 "active": _fac_new_active,
+                                 "notes": _fac_new_notes},
+                                current_user.get("username", ""),
+                                _fac_today.isoformat())
+                        if _fac_ok:
+                            _auth_audit(
+                                "facility_mapping_updated",
+                                module="17. Facility Assessment "
+                                       "& NQAS Readiness",
+                                details="id={}; type={}; "
+                                        "fields={}".format(
+                                            _fac_edit_row[
+                                                "institution_id"],
+                                            _fac_edit_row[
+                                                "category"],
+                                            ",".join(_fac_changed)
+                                            or "verified-stamp"
+                                            )[:300])
+                            _auth_flush_audit()
+                            _fac_gens = dict(st.session_state.get(
+                                "_tab_sync_generations", {}))
+                            _fac_gens[FAC_MAPPING_TAB] = \
+                                _fac_gens.get(FAC_MAPPING_TAB,
+                                              0) + 1
+                            st.session_state[
+                                "_tab_sync_generations"] = _fac_gens
+                            st.success(_fac_msg + " Reloading…")
+                            st.rerun()
+                        else:
+                            st.error(_fac_msg)
+        else:
+            st.caption("Mapping edit is Super Admin only.")
