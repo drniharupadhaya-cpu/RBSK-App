@@ -714,7 +714,7 @@ AUTH_PRESET_MODULES = {
         "8. School Directory", "9. Anganwadi Directory",
         "11. Annual FY Planner",
         "14. TECHO Entry Queue",
-        "15. Clinical & IFA Tracker", "17. Facility Assessment & NQAS Readiness",
+        "15. Clinical & IFA Tracker",
     ],
     "ANM": [
         "1. Daily Tour Plan", "2. Child Screening",
@@ -732,14 +732,12 @@ AUTH_PRESET_MODULES = {
         "4. Visual Analysis", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "10. Staff Directory", "12. Automated State Report",
-        "17. Facility Assessment & NQAS Readiness",
     ],
     "Viewer": [
         "1. Daily Tour Plan", "3. 4D Defect Registry",
         "4. Visual Analysis", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "10. Staff Directory",
-        "17. Facility Assessment & NQAS Readiness",
     ],
 }
 # Seed roster (no PINs here; temporary PINs are entered by Nihar at
@@ -4945,12 +4943,9 @@ def _fac_category(value):
 
 
 def _fac_can(user, action):
-    """Module 17 permissions, enforced in code, not only by menu.
-    Super Admin: full incl. contact line list (audited).
-    THO: aggregate + NQAS pack + evidence view, both teams.
-    MO: same, own team locked. Viewer: aggregate view/download.
-    Evidence edit + mapping edit: Super Admin only.
-    ANM/Pharmacist/CMTC/unknown: no access (unchanged)."""
+    """Module 17: Super Admin only (Nihar, 30 Dec 2026).
+    No THO/MO/Viewer/staff access to view, download, evidence,
+    mapping health or edits. Enforced in code, not only menu."""
     preset = str((user or {}).get("preset", "")).strip()
     action = str(action or "").strip().lower()
     if preset == "Super Admin":
@@ -4958,29 +4953,15 @@ def _fac_can(user, action):
                           "pack_download", "evidence_view",
                           "evidence_edit", "mapping_health",
                           "mapping_edit")
-    if preset in ("THO", "MO"):
-        # THO: aggregate + pack, both teams. MO: same, own team
-        # locked by _fac_allowed_teams. Neither gets line list,
-        # evidence edit or mapping edit.
-        return action in ("view", "aggregate_download",
-                          "pack_download", "evidence_view",
-                          "mapping_health")
-    if preset == "Viewer":
-        return action in ("view", "aggregate_download")
     return False
 
 
 def _fac_allowed_teams(user, choice=""):
-    """Teams this user may view. Admin/THO/Viewer: chosen team or
-    both (default both). MO/staff: own team only, whatever the
-    selector or sidebar says. Others: none."""
+    """Super Admin only: chosen team or both. Others: none."""
     preset = str((user or {}).get("preset", "")).strip()
-    if preset in ("Super Admin", "THO", "Viewer"):
+    if preset == "Super Admin":
         chosen = _m2_team_id(choice)
         return (chosen,) if chosen else REP_TEAMS
-    if preset == "MO":
-        own = _m2_team_id((user or {}).get("team", ""))
-        return (own,) if own else ()
     return ()
 
 
@@ -12470,8 +12451,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
         "Facility Assessment & NQAS Readiness",
         "PHC / Sub-Centre / Village — coverage, 4D, evidence pack",
         "🏥", "#059669")
-    # Guard in code, not only menu hiding (presets unchanged:
-    # Super Admin / THO / Viewer / MO; ANM/Pharmacist/CMTC none).
+    # Guard in code, not only menu hiding: Super Admin only.
     if not _fac_can(current_user, "view"):
         st.error("🚫 You do not have access to this module.")
         st.stop()
@@ -12488,9 +12468,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
             "loaded — showing roster geography as labelled "
             "fallback only. Press 🔄 Sync to retry.")
     # --- Scope bar: facility type -> facility -> period -> team.
-    # Team scope is this module's own selector (sidebar team does
-    # not narrow Admin/THO here): Admin/THO/Viewer default both
-    # teams, MO locked to own team in code.
+    # Team scope: Super Admin defaults both teams.
     st.markdown("### 📍 Assessment scope")
     _fac_c1, _fac_c2, _fac_c3, _fac_c4 = st.columns(4)
     with _fac_c1:
@@ -12498,7 +12476,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
             "1. Facility type", list(FAC_FACILITY_TYPES),
             key="fac_type")
     _fac_team_choice = ""
-    if _fac_preset in ("Super Admin", "THO", "Viewer"):
+    if _fac_preset == "Super Admin":
         with _fac_c4:
             _fac_team_choice = st.selectbox(
                 "4. Team",
@@ -12509,9 +12487,6 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
         st.error("No team is assigned to your account. "
                  "Please inform Dr Nihar.")
         st.stop()
-    if _fac_preset == "MO":
-        with _fac_c4:
-            st.info("4. Team: TEAM-{} (locked)".format(_fac_teams[0]))
     _fac_options = _fac_scope_options(
         _fac_institutions, _fac_type, _fac_teams)
     if not _fac_options:
