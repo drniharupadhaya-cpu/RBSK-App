@@ -698,7 +698,7 @@ AUTH_ALL_MODULES = [
     "12. Automated State Report",
     "13. Offline Batch Sync",
     "14. TECHO Automation Control Centre",
-    "15. Clinical & IFA Tracker",
+    "15. Clinical Follow-up & IFA Command Centre",
     "16. CMTC Inpatient Tracker",
     "17. Facility Assessment & NQAS Readiness",
 ]
@@ -713,17 +713,18 @@ AUTH_PRESET_MODULES = {
         "5. HBNC Newborn Visit", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "11. Annual FY Planner",
-        "15. Clinical & IFA Tracker",
+        "15. Clinical Follow-up & IFA Command Centre",
     ],
     "ANM": [
         "1. Daily Tour Plan", "2. Child Screening",
         "5. HBNC Newborn Visit", "7. Anemia Tracker",
         "9. Anganwadi Directory",
+        "15. Clinical Follow-up & IFA Command Centre",
     ],
     "Pharmacist": [
         "1. Daily Tour Plan", "2. Child Screening",
         "7. Anemia Tracker", "8. School Directory",
-        "9. Anganwadi Directory", "15. Clinical & IFA Tracker",
+        "9. Anganwadi Directory", "15. Clinical Follow-up & IFA Command Centre",
     ],
     "CMTC": ["16. CMTC Inpatient Tracker"],
     "THO": [
@@ -3025,7 +3026,7 @@ MODULE_TABS = {
     "12. Automated State Report": ("df_aw_master", "df_all_students"),
     "13. Offline Batch Sync": (),
     "14. TECHO Automation Control Centre": ("df_facility_mapping",),
-    "15. Clinical & IFA Tracker": ("df_aw_master", "df_all_students"),
+    "15. Clinical Follow-up & IFA Command Centre": ("df_facility_mapping",),
     "16. CMTC Inpatient Tracker": (),
     "17. Facility Assessment & NQAS Readiness": ("df_aw_master", "df_all_students",
                       "df_facility_mapping", "df_directory"),
@@ -9403,6 +9404,1222 @@ def _nb_row_values(fields, rec):
     return [_nb_clean(rec.get(field, "")) for field in fields]
 
 
+# ==========================================
+# MODULE 15: CLINICAL FOLLOW-UP & IFA COMMAND CENTRE
+# Rebuilt 30 Dec 2026 (Nihar approved defaults): Today's Action
+# SAM/MAM queue (blank status = Pending, SAM due 7d / MAM due 14d),
+# IFA stock board + 12-week requirement, Gujarati visit report
+# (HarfBuzz, shared classifier/condition/pathway engines), Trends.
+# ANM own-team action + AW syrup audit; Pharmacist stock owner +
+# read-only action; MO own team incl. visit PDF with own sign;
+# death / bulk-verify / setup / contact export Super Admin only;
+# THO/CMTC/Viewer none. Radio views, per-view lazy loads, no TTL,
+# row-identity batched writes, audit counts only (no names/contacts/
+# health values). Legacy shared Admin maps to Super Admin until
+# legacy login is disabled (same caveat as Modules 12/14/17).
+# ==========================================
+CLIN_MENU = "15. Clinical Follow-up & IFA Command Centre"
+CLIN_CMTC_TAB = "cmtc_referral"
+CLIN_IFA_TAB = "ifa_inventory"
+CLIN_DUE_DAYS = {"SAM": 7, "MAM": 14}
+CLIN_OUTCOMES = ("Counselled", "Admitted", "Recovered", "Discharged",
+                 "LAMA/Refused", "Migrated", "Death", "Pending")
+CLIN_RESOLVED = {"recovered", "discharged", "migrated", "death"}
+CLIN_CMTC_EXTRA_HEADERS = ["Team", "Due Date", "Last Contact Date",
+                           "Outcome Date", "Row ID"]
+CLIN_IFA_HEADERS = ["Timestamp", "Level", "Institute Name",
+                    "Stock Quantity", "Expiry Date", "Status",
+                    "Weeks Left (Projection)", "Team", "PHC",
+                    "Sub-Centre", "Audited By", "Batch No"]
+CLIN_IFA_EXTRA_HEADERS = CLIN_IFA_HEADERS[6:]
+CLIN_BUFFER_WEEKS = 12
+# IFA syrup norm assumption (editable in UI): bottles per child per
+# month. 100 ml bottle, ~1 ml twice weekly ~= 8-9 ml/month, so one
+# bottle covers roughly 10 child-months -> 0.1. Labelled in UI.
+CLIN_SYRUP_BOTTLES_PER_CHILD_MONTH = 0.1
+
+
+def _clin_can(user, action, team=""):
+    """Single permission gate for Module 15. Pure + unit-tested.
+    Staff actions need their own team when a team is named;
+    unassigned-team rows are Super Admin only."""
+    preset = str((user or {}).get("preset", "")).strip()
+    action = str(action or "").strip().lower()
+    team_id = _m2_team_id(team)
+    if preset == "Super Admin":
+        return action in ("view_action", "outcome", "death",
+                          "bulk_close", "setup", "ifa_view",
+                          "ifa_audit_aw", "ifa_audit_school",
+                          "requirement", "visit_pdf", "trends",
+                          "export_contacts")
+    own = _m2_team_id((user or {}).get("team", ""))
+    if preset not in ("MO", "ANM", "Pharmacist") or not own:
+        return False
+    if team_id and team_id != own:
+        return False
+    if action in ("death", "bulk_close", "setup", "export_contacts"):
+        return False
+    if preset == "MO":
+        return action in ("view_action", "outcome", "ifa_view",
+                          "ifa_audit_aw", "ifa_audit_school",
+                          "requirement", "visit_pdf", "trends")
+    if preset == "ANM":
+        # Field follow-up + Anganwadi syrup audit only.
+        return action in ("view_action", "outcome", "ifa_view",
+                          "ifa_audit_aw")
+    # Pharmacist: stock owner, action queue read-only.
+    return action in ("view_action", "ifa_view", "ifa_audit_aw",
+                      "ifa_audit_school", "requirement")
+
+
+def _clin_allowed_teams(user, selected_team=""):
+    """Teams visible in Module 15. Admin: selected or both.
+    Staff: own only. Others: none."""
+    preset = str((user or {}).get("preset", "")).strip()
+    if preset == "Super Admin":
+        chosen = _m2_team_id(selected_team)
+        return {chosen} if chosen else {"1240315", "1240309"}
+    if preset in ("MO", "ANM", "Pharmacist"):
+        own = _m2_team_id((user or {}).get("team", ""))
+        return {own} if own else set()
+    return set()
+
+
+def _clin_clean(value):
+    text = str(value if value is not None else "").strip()
+    return "" if text.lower() in ("nan", "none", "nat", "<na>") \
+        else text
+
+
+def _clin_num(value):
+    try:
+        text = _clin_clean(value).replace(",", "")
+        if not text:
+            return None
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clin_institution_index(mapping_frame):
+    """Normalised institution name -> mapping dict. A name mapped
+    to two teams keeps team='' (unassigned, never last-wins)."""
+    index = {}
+    for rec in _fac_parse_mapping(mapping_frame):
+        if not rec.get("active", True):
+            continue
+        key = _sr_norm_text(rec["institution"])
+        if not key:
+            continue
+        if key in index:
+            if index[key]["team"] != rec["team"]:
+                index[key] = dict(index[key], team="",
+                                  conflict=True)
+            continue
+        index[key] = dict(rec, conflict=False)
+    return index
+
+
+def _clin_col_map(header, aliases, positional):
+    headers = [_sr_norm_text(h) for h in list(header or [])]
+    out = {}
+    for field, names in aliases.items():
+        idx = -1
+        for name in names:
+            if name in headers:
+                idx = headers.index(name)
+                break
+        if idx < 0:
+            idx = positional.get(field, -1)
+        out[field] = idx
+    return out
+
+
+_CLIN_CMTC_ALIASES = {
+    "date": ("date", "referral date", "screening date"),
+    "institution": ("institute", "institution", "anganwadi",
+                    "awc name", "school"),
+    "name": ("child name", "name", "student name"),
+    "dob": ("dob", "date of birth"),
+    "contact": ("contact", "contact number", "mobile"),
+    "height": ("height", "height (cm)"),
+    "weight": ("weight", "weight (kg)"),
+    "muac": ("muac", "muac (cm)"),
+    "nutrition": ("status", "nutrition status", "diagnosis"),
+    "referral_status": ("referral status",),
+    "current_status": ("current status",),
+    "admission_date": ("admission date",),
+    "remarks": ("follow up remarks", "follow-up remarks",
+                "remarks"),
+    "team": ("team",),
+    "due_date": ("due date",),
+    "last_contact": ("last contact date",),
+    "outcome_date": ("outcome date",),
+    "row_id": ("row id",),
+}
+# Positional fallback matches Module 2 / Offline Sync writer:
+# [Date, Institute, Child, DOB, Contact, Height, Weight, MUAC,
+#  Status, Referral Status, Current Status, Admission, Remarks]
+_CLIN_CMTC_POS = {"date": 0, "institution": 1, "name": 2, "dob": 3,
+                  "contact": 4, "height": 5, "weight": 6, "muac": 7,
+                  "nutrition": 8, "referral_status": 9,
+                  "current_status": 10, "admission_date": 11,
+                  "remarks": 12, "team": -1, "due_date": -1,
+                  "last_contact": -1, "outcome_date": -1,
+                  "row_id": -1}
+
+
+def _clin_status_label(value):
+    """Blank Current Status = Pending (316 legacy rows). Display
+    only; the Sheet cell is never rewritten by viewing."""
+    text = _clin_clean(value)
+    if not text:
+        return "Pending"
+    low = text.lower()
+    for label in CLIN_OUTCOMES:
+        if low == label.lower():
+            return label
+    if low in ("lama", "refused", "lama refused"):
+        return "LAMA/Refused"
+    if low in ("admitted in cmtc", "in cmtc"):
+        return "Admitted"
+    return text
+
+
+def _clin_due_date(rec, today=None):
+    """Next follow-up due date. Stored Due Date wins; else last
+    contact / referral date + SAM 7d / MAM 14d (Admitted +14d
+    discharge check). Resolved children have no due date."""
+    status = _clin_status_label(rec.get("current_status", ""))
+    if status.lower() in CLIN_RESOLVED:
+        return None
+    stored = rec.get("due_obj")
+    if stored:
+        return stored
+    interval = CLIN_DUE_DAYS.get(
+        str(rec.get("nutrition", "")).strip().upper(), 14)
+    if status == "Admitted":
+        interval = 14
+    base = rec.get("last_contact_obj") or rec.get("date_obj")
+    if not base:
+        return None
+    return base + datetime.timedelta(days=interval)
+
+
+def _clin_parse_cmtc(values, inst_index=None, today=None):
+    """cmtc_referral values (header + rows) -> record dicts with
+    Sheet row identity, team via Team column else facility
+    mapping, due/overdue, duplicate flag. Pure."""
+    today = today or datetime.date.today()
+    values = [list(r or []) for r in (values or [])]
+    if not values:
+        return [], []
+    header = [_clin_clean(h) for h in values[0]]
+    col = _clin_col_map(header, _CLIN_CMTC_ALIASES, _CLIN_CMTC_POS)
+    inst_index = inst_index or {}
+    records = []
+    for pos, row in enumerate(values[1:]):
+        if not any(_clin_clean(c) for c in row):
+            continue
+
+        def _get(field, row=row):
+            idx = col.get(field, -1)
+            return _clin_clean(row[idx]) \
+                if 0 <= idx < len(row) else ""
+
+        institution = _get("institution")
+        mapped = inst_index.get(_sr_norm_text(institution), {})
+        team = _m2_team_id(_get("team")) or mapped.get("team", "")
+        rec = {
+            "row": pos + 2,
+            "date": _get("date"),
+            "date_obj": _techo_parse_date(_get("date")),
+            "institution": institution,
+            "category": mapped.get("category", "Anganwadi"),
+            "village": mapped.get("village", ""),
+            "phc": mapped.get("phc", ""),
+            "sub_centre": mapped.get("sub_centre", ""),
+            "team": team,
+            "name": _get("name"),
+            "dob": _get("dob"),
+            "dob_obj": _techo_parse_date(_get("dob")),
+            "contact": _get("contact"),
+            "height": _get("height"), "weight": _get("weight"),
+            "muac": _get("muac"),
+            "nutrition": _get("nutrition").upper(),
+            "referral_status": _get("referral_status"),
+            "current_status_raw": _get("current_status"),
+            "current_status": _clin_status_label(
+                _get("current_status")),
+            "admission_date": _get("admission_date"),
+            "admission_obj": _techo_parse_date(
+                _get("admission_date")),
+            "remarks": _get("remarks"),
+            "due_obj": _techo_parse_date(_get("due_date")),
+            "last_contact_obj": _techo_parse_date(
+                _get("last_contact")),
+            "outcome_obj": _techo_parse_date(_get("outcome_date")),
+            "row_id": _get("row_id"),
+        }
+        rec["age_months"] = _age_months(rec["dob_obj"], today) \
+            if rec["dob_obj"] else None
+        rec["due"] = _clin_due_date(rec, today)
+        rec["overdue_days"] = (today - rec["due"]).days \
+            if rec["due"] else None
+        rec["resolved"] = rec["current_status"].lower() \
+            in CLIN_RESOLVED
+        rec["key"] = _cov_child_key(rec["name"], rec["dob"],
+                                     institution)
+        records.append(rec)
+    counts = {}
+    for rec in records:
+        counts[rec["key"]] = counts.get(rec["key"], 0) + 1
+    for rec in records:
+        rec["duplicate"] = counts.get(rec["key"], 0) > 1
+    return header, records
+
+
+def _clin_queue(records, teams, include_unassigned=False):
+    """Action queue: unresolved SAM/MAM (other nutrition labels
+    kept visible at the end), team-locked, SAM + most overdue
+    first. Unassigned-team rows only when asked (Admin)."""
+    teams = set(teams or ())
+    out = []
+    for rec in records or []:
+        if rec.get("resolved"):
+            continue
+        if rec.get("team"):
+            if rec["team"] not in teams:
+                continue
+        elif not include_unassigned:
+            continue
+        out.append(rec)
+
+    def _sort_key(rec):
+        nutrition_rank = {"SAM": 0, "MAM": 1}.get(
+            rec.get("nutrition", ""), 2)
+        overdue = rec.get("overdue_days")
+        return (nutrition_rank,
+                -(overdue if overdue is not None else -9999),
+                rec.get("due") or datetime.date.max,
+                rec.get("institution", ""), rec.get("name", ""))
+
+    return sorted(out, key=_sort_key)
+
+
+def _clin_action_summary(records, teams, today=None,
+                         include_unassigned=False):
+    today = today or datetime.date.today()
+    queue = _clin_queue(records, teams, include_unassigned)
+    visible = [r for r in (records or [])
+               if (r.get("team") in set(teams or ()))
+               or (include_unassigned and not r.get("team"))]
+    return {
+        "queue": len(queue),
+        "sam": sum(1 for r in queue if r["nutrition"] == "SAM"),
+        "mam": sum(1 for r in queue if r["nutrition"] == "MAM"),
+        "pending": sum(1 for r in queue
+                       if r["current_status"] == "Pending"),
+        "blank_pending": sum(
+            1 for r in queue
+            if not r.get("current_status_raw")),
+        "counselled": sum(1 for r in queue
+                          if r["current_status"] == "Counselled"),
+        "admitted": sum(1 for r in queue
+                        if r["current_status"] == "Admitted"),
+        "overdue": sum(1 for r in queue
+                       if (r.get("overdue_days") or -1) > 0),
+        "due_today": sum(1 for r in queue
+                         if r.get("overdue_days") == 0),
+        "resolved": sum(1 for r in visible if r.get("resolved")),
+        "unassigned": sum(1 for r in (records or [])
+                          if not r.get("team")
+                          and not r.get("resolved")),
+        "duplicates": sum(1 for r in queue if r.get("duplicate")),
+    }
+
+
+def _clin_outcome_updates(rec, outcome, outcome_date,
+                          remarks="", admission_date=None):
+    """Header -> value cells for one outcome save. Next due is
+    auto-set (Counselled SAM+7/MAM+14, Admitted/LAMA +14,
+    resolved blank). Remarks append, never overwrite history."""
+    outcome = _clin_status_label(outcome)
+    interval = CLIN_DUE_DAYS.get(
+        str(rec.get("nutrition", "")).strip().upper(), 14)
+    if outcome == "Counselled":
+        due = outcome_date + datetime.timedelta(days=interval)
+    elif outcome in ("Admitted", "LAMA/Refused"):
+        due = outcome_date + datetime.timedelta(days=14)
+    elif outcome == "Pending":
+        base = rec.get("date_obj") or outcome_date
+        due = base + datetime.timedelta(days=interval)
+    else:
+        due = None
+    note = _clin_clean(remarks)
+    old = _clin_clean(rec.get("remarks", ""))
+    stamped = "[{} {}] {}".format(
+        outcome_date.isoformat(), outcome, note).strip()
+    merged = (old + " | " + stamped).strip(" |") if old else stamped
+    updates = {
+        "Current Status": outcome,
+        "Follow-up Remarks": merged[:900],
+        "Due Date": due.isoformat() if due else "",
+        "Last Contact Date": outcome_date.isoformat(),
+        "Outcome Date": outcome_date.isoformat()
+        if outcome.lower() in CLIN_RESOLVED
+        or outcome in ("Admitted", "LAMA/Refused") else
+        _clin_clean(rec.get("outcome_obj").isoformat()
+                    if rec.get("outcome_obj") else ""),
+        "Team": rec.get("team", ""),
+    }
+    if admission_date:
+        updates["Admission Date"] = admission_date.isoformat()
+    elif outcome == "Admitted" and not rec.get("admission_obj"):
+        updates["Admission Date"] = outcome_date.isoformat()
+    return updates
+
+
+def _clin_bulk_close_preview(records, cutoff, teams,
+                             verify_date=None):
+    """Admin bulk-verify preview: blank/Pending SAM/MAM referred
+    strictly before cutoff were physically checked, counselled
+    and referred (Nihar, 30 Dec 2026) but never updated. They
+    become Counselled with next due from the verify date --
+    outcome is NOT invented. Recent/resolved/undated held."""
+    verify_date = verify_date or datetime.date.today()
+    teams = set(teams or ())
+    close, held = [], {"recent": 0, "resolved_or_outcome": 0,
+                       "undated": 0, "out_of_scope": 0}
+    for rec in records or []:
+        if rec.get("team") and rec["team"] not in teams:
+            held["out_of_scope"] += 1
+            continue
+        if rec.get("resolved") or rec["current_status"] not in (
+                "Pending",):
+            held["resolved_or_outcome"] += 1
+            continue
+        if not rec.get("date_obj"):
+            held["undated"] += 1
+            continue
+        if rec["date_obj"] >= cutoff:
+            held["recent"] += 1
+            continue
+        close.append(rec)
+
+    def _count(rows, key_fn):
+        out = {}
+        for r in rows:
+            key = key_fn(r) or "Unassigned"
+            out[key] = out.get(key, 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+    return {
+        "close": close, "held": held,
+        "by_team": _count(close, lambda r: r.get("team")),
+        "by_nutrition": _count(close,
+                               lambda r: r.get("nutrition")),
+        "by_month": _count(
+            close, lambda r: r["date_obj"].strftime("%Y-%m")),
+        "verify_date": verify_date, "cutoff": cutoff,
+    }
+
+
+def _clin_bulk_close_updates(rec, verify_date):
+    return _clin_outcome_updates(
+        rec, "Counselled", verify_date,
+        remarks="Bulk verified: checked, counselled and referred "
+                "to CMTC; outcome not recorded")
+
+
+# ---------- IFA stock board + requirement ----------
+def _clin_ifa_level(value):
+    """Normalise the 5 legacy level-label variants display-side."""
+    text = _clin_clean(value).lower()
+    if "syrup" in text or "anganwadi" in text:
+        return "Anganwadi Syrup"
+    if "small" in text or "pink" in text or "junior" in text:
+        return "School Small IFA (Pink)"
+    if "large" in text or "blue" in text or "senior" in text:
+        return "School Large IFA (Blue)"
+    return _clin_clean(value) or "Unknown level"
+
+
+_CLIN_IFA_ALIASES = {
+    "timestamp": ("timestamp", "date", "audit date"),
+    "level": ("level",),
+    "institution": ("institute name", "institution",
+                    "institute", "school", "awc name"),
+    "stock": ("stock quantity", "stock", "quantity"),
+    "expiry": ("expiry date", "expiry"),
+    "status": ("status",),
+    "weeks": ("weeks left (projection)", "weeks left"),
+    "team": ("team",), "phc": ("phc",),
+    "sub_centre": ("sub centre", "sub-centre", "sub center"),
+    "audited_by": ("audited by",),
+    "batch": ("batch no", "batch"),
+}
+_CLIN_IFA_POS = {"timestamp": 0, "level": 1, "institution": 2,
+                 "stock": 3, "expiry": 4, "status": 5, "weeks": 6,
+                 "team": -1, "phc": -1, "sub_centre": -1,
+                 "audited_by": -1, "batch": -1}
+
+
+def _clin_parse_ifa(values, inst_index=None):
+    """ifa_inventory values -> audit record dicts (all snapshots)."""
+    values = [list(r or []) for r in (values or [])]
+    if not values:
+        return [], []
+    header = [_clin_clean(h) for h in values[0]]
+    col = _clin_col_map(header, _CLIN_IFA_ALIASES, _CLIN_IFA_POS)
+    inst_index = inst_index or {}
+    records = []
+    for pos, row in enumerate(values[1:]):
+        if not any(_clin_clean(c) for c in row):
+            continue
+
+        def _get(field, row=row):
+            idx = col.get(field, -1)
+            return _clin_clean(row[idx]) \
+                if 0 <= idx < len(row) else ""
+
+        institution = _get("institution")
+        mapped = inst_index.get(_sr_norm_text(institution), {})
+        stamp = _get("timestamp")
+        stamp_date = _techo_parse_date(stamp)
+        weeks_raw = _get("weeks")
+        records.append({
+            "row": pos + 2, "timestamp": stamp,
+            "audit_date": stamp_date,
+            "level": _clin_ifa_level(_get("level")),
+            "level_raw": _get("level"),
+            "institution": institution,
+            "category": mapped.get(
+                "category",
+                "Anganwadi" if "Syrup" in _clin_ifa_level(
+                    _get("level")) else "School"),
+            "village": mapped.get("village", ""),
+            "stock": _clin_num(_get("stock")),
+            "expiry": _get("expiry"),
+            "expiry_obj": _techo_parse_date(_get("expiry")),
+            "status_raw": _get("status"),
+            "weeks_stored": _clin_num(
+                weeks_raw.replace("Weeks", "").replace(
+                    "weeks", "")),
+            "team": _m2_team_id(_get("team"))
+            or mapped.get("team", ""),
+            "phc": _get("phc") or mapped.get("phc", ""),
+            "sub_centre": _get("sub_centre")
+            or mapped.get("sub_centre", ""),
+            "audited_by": _get("audited_by"),
+            "batch": _get("batch"),
+        })
+    return header, records
+
+
+def _clin_demand_from_frames(aw_frame, school_frame):
+    """Roster demand aggregates per normalised institution:
+    school Std 1-5 small / 6-12 large (1 tablet/week each),
+    Anganwadi children for syrup norm. Counts only."""
+    demand = {}
+
+    def _entry(name):
+        return demand.setdefault(_sr_norm_text(name), {
+            "institution": _clin_clean(name), "small": 0,
+            "large": 0, "aw_children": 0})
+
+    if school_frame is not None and not getattr(
+            school_frame, "empty", True):
+        inst_col = _cov_find_col(school_frame,
+                                 ["school", "institution"])
+        std_col = _cov_find_col(
+            school_frame, ["std", "class", "standard"])
+        if inst_col and std_col:
+            grouped = school_frame.groupby(
+                [inst_col, std_col]).size()
+            for (inst, std), count in grouped.items():
+                match = _re.search(r"\d+", str(std))
+                if not match:
+                    continue
+                std_no = int(match.group())
+                entry = _entry(inst)
+                if 1 <= std_no <= 5:
+                    entry["small"] += int(count)
+                elif 6 <= std_no <= 12:
+                    entry["large"] += int(count)
+    if aw_frame is not None and not getattr(aw_frame, "empty", True):
+        inst_col = _cov_find_col(aw_frame,
+                                 ["awc name", "institute",
+                                  "institution"])
+        if inst_col:
+            for inst, count in aw_frame.groupby(
+                    inst_col).size().items():
+                _entry(inst)["aw_children"] += int(count)
+    return demand
+
+
+def _clin_weekly_demand(level, demand_entry,
+                        syrup_norm=CLIN_SYRUP_BOTTLES_PER_CHILD_MONTH):
+    entry = demand_entry or {}
+    if level == "School Small IFA (Pink)":
+        return float(entry.get("small", 0))
+    if level == "School Large IFA (Blue)":
+        return float(entry.get("large", 0))
+    if level == "Anganwadi Syrup":
+        # bottles/month -> bottles/week
+        return float(entry.get("aw_children", 0)) \
+            * float(syrup_norm) / 4.33
+    return 0.0
+
+
+def _clin_ifa_board(records, demand=None, teams=None, today=None,
+                    buffer_weeks=CLIN_BUFFER_WEEKS,
+                    syrup_norm=CLIN_SYRUP_BOTTLES_PER_CHILD_MONTH,
+                    include_unassigned=False):
+    """Latest audit per institution+level with computed weeks
+    left, expiry/audit-age flags and buffer requirement.
+    Expired stock is unusable (requirement counts it as zero);
+    history is never invented."""
+    today = today or datetime.date.today()
+    demand = demand or {}
+    teams = set(teams or ())
+    latest = {}
+    for rec in records or []:
+        if rec.get("team"):
+            if teams and rec["team"] not in teams:
+                continue
+        elif not include_unassigned:
+            continue
+        key = (_sr_norm_text(rec["institution"]), rec["level"])
+        current = latest.get(key)
+        stamp = (rec.get("audit_date") or datetime.date.min,
+                 rec.get("row", 0))
+        if current is None or stamp >= (
+                current.get("audit_date") or datetime.date.min,
+                current.get("row", 0)):
+            latest[key] = rec
+    board = []
+    for rec in latest.values():
+        entry = demand.get(_sr_norm_text(rec["institution"]), {})
+        weekly = _clin_weekly_demand(rec["level"], entry,
+                                     syrup_norm)
+        stock = rec.get("stock")
+        expired = bool(rec.get("expiry_obj")
+                       and rec["expiry_obj"] < today)
+        usable = 0.0 if expired or stock is None else float(stock)
+        weeks = (usable / weekly) if weekly > 0 else \
+            rec.get("weeks_stored")
+        if expired:
+            status = "Expired stock"
+        elif stock is None:
+            status = "Stock not recorded"
+        elif stock <= 0:
+            status = "Stock Out"
+        elif weeks is not None and weeks < 4:
+            status = "Critical (<4 weeks)"
+        elif weeks is not None and weeks < 8:
+            status = "Low (<8 weeks)"
+        elif weeks is not None:
+            status = "Sufficient"
+        else:
+            status = _clin_clean(rec.get("status_raw")) \
+                or "Demand unknown"
+        requirement = None
+        if weekly > 0:
+            requirement = max(
+                0, int(-(-(weekly * float(buffer_weeks)
+                           - usable) // 1)))
+        audit_age = (today - rec["audit_date"]).days \
+            if rec.get("audit_date") else None
+        board.append(dict(
+            rec, weekly_demand=round(weekly, 2),
+            usable_stock=usable,
+            weeks_left=round(weeks, 1) if weeks is not None
+            else None,
+            status=status, expired=expired,
+            expiry_soon=bool(rec.get("expiry_obj")
+                             and today <= rec["expiry_obj"]
+                             <= today + datetime.timedelta(
+                                 days=90)),
+            audit_age_days=audit_age,
+            audit_overdue=bool(audit_age is not None
+                               and audit_age > 45),
+            requirement=requirement,
+            demand_children=int(entry.get("small", 0)
+                                + entry.get("large", 0)
+                                + entry.get("aw_children", 0)),
+        ))
+    rank = {"Stock Out": 0, "Expired stock": 1,
+            "Critical (<4 weeks)": 2, "Low (<8 weeks)": 3}
+    board.sort(key=lambda r: (
+        rank.get(r["status"], 4),
+        r["weeks_left"] if r["weeks_left"] is not None else 999,
+        r["institution"], r["level"]))
+    return board
+
+
+def _clin_requirement_rows(board):
+    """Indent rows: only combos needing stock for the buffer."""
+    rows = []
+    for rec in board or []:
+        if not rec.get("requirement"):
+            continue
+        rows.append({
+            "PHC": rec.get("phc", ""),
+            "Sub-Centre": rec.get("sub_centre", ""),
+            "Institution": rec["institution"],
+            "Level": rec["level"], "Team": rec.get("team", ""),
+            "Stock in Hand (usable)": rec.get("usable_stock", 0),
+            "Weeks Left": rec.get("weeks_left"),
+            "Status": rec["status"],
+            "Requirement (buffer)": rec["requirement"],
+            "Expiry": rec.get("expiry", ""),
+            "Last Audit": rec["audit_date"].isoformat()
+            if rec.get("audit_date") else "",
+        })
+    rows.sort(key=lambda r: (r["PHC"], r["Institution"],
+                             r["Level"]))
+    return rows
+
+
+def _clin_requirement_excel(rows, title, generated_on):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "IFA Requirement"
+    ws.merge_cells("A1:K1")
+    ws["A1"] = title
+    ws["A1"].font = Font(bold=True, size=13)
+    ws.merge_cells("A2:K2")
+    ws["A2"] = "Generated {} - requirement = buffer demand " \
+               "minus usable (unexpired) stock".format(
+                   generated_on.isoformat())
+    headers = ["PHC", "Sub-Centre", "Institution", "Level",
+               "Team", "Stock in Hand (usable)", "Weeks Left",
+               "Status", "Requirement (buffer)", "Expiry",
+               "Last Audit"]
+    ws.append([])
+    ws.append(headers)
+    for cell in ws[4]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="D9E2F3")
+        cell.alignment = Alignment(wrap_text=True)
+    for row in rows or []:
+        ws.append([row.get(h, "") for h in headers])
+    widths = [18, 18, 34, 24, 10, 14, 11, 20, 16, 12, 12]
+    for idx, width in enumerate(widths, start=1):
+        from openpyxl.utils import get_column_letter
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = "A4:K{}".format(4 + len(rows or []))
+    ws.print_title_rows = "1:4"
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+# ---------- Visit report pack (shared engines) ----------
+def _clin_visit_pack(records, institution, category, visit_date,
+                     enrolled=0, village="", std_min="",
+                     std_max="", team="", ifa_latest=None):
+    """One pack dict for preview + Gujarati PDF (identical
+    numbers). Unique children, Present vs record-based honest
+    split, Hb via classify_anemia, conditions via canonical
+    map, referrals via locked pathway (_fac_condition_action:
+    mild/moderate anaemia IFA, refractive spectacles, worms
+    albendazole -- none referred; SAM CMTC; defect/delay DEIC;
+    rest SDH)."""
+    rows = [r for r in (records or [])
+            if _sr_norm_text(r.get("institution", ""))
+            == _sr_norm_text(institution)
+            and r.get("date_obj") == visit_date]
+    by_child = {}
+    absent = 0
+    source_rank = {M2_SOURCE_PRESENT: 3, M2_SOURCE_UNKNOWN: 2,
+                   M2_SOURCE_AWW: 1, M2_SOURCE_SCHOOL: 1}
+    for rec in rows:
+        source = rec.get("source", M2_SOURCE_UNKNOWN)
+        if source in (M2_SOURCE_ABSENT, M2_SOURCE_PREVIOUS):
+            absent += 1
+            continue
+        key = _cov_child_key(rec.get("name", ""),
+                             rec.get("dob", ""), institution)
+        current = by_child.get(key)
+        if current is None or source_rank.get(source, 0) \
+                >= source_rank.get(current.get("source", ""), 0):
+            by_child[key] = rec
+    children = list(by_child.values())
+    present = sum(1 for r in children
+                  if r.get("source") == M2_SOURCE_PRESENT)
+    record_based = sum(1 for r in children
+                       if r.get("source") in M2_RECORD_SOURCES)
+    unknown = sum(1 for r in children
+                  if r.get("source") == M2_SOURCE_UNKNOWN)
+    hb = {"screened": 0, "normal": 0, "mild": 0, "moderate": 0,
+          "severe": 0, "not_done": 0}
+    condition_children = {}
+    referral_children = {"DEIC Junagadh": set(), "CMTC": set(),
+                         "Sub District Hospital": set()}
+    for rec in children:
+        key = _cov_child_key(rec.get("name", ""),
+                             rec.get("dob", ""), institution)
+        age_months = _age_months(rec.get("dob_obj"), visit_date) \
+            if rec.get("dob_obj") else None
+        anemia = classify_anemia(age_months, rec.get("gender", ""),
+                                 rec.get("hb", ""))
+        label = anemia["label"]
+        if label == "Normal":
+            hb["screened"] += 1
+            hb["normal"] += 1
+        elif label in ("Mild Anemia", "Moderate Anemia",
+                       "Severe Anemia"):
+            hb["screened"] += 1
+            hb[label.split()[0].lower()] += 1
+        else:
+            hb["not_done"] += 1
+        canonicals = _sr_split_diseases(rec.get("disease", ""))
+        status = _clin_clean(rec.get("status", "")).upper()
+        # Daily-log disease text may carry the SAM/MAM + anaemia
+        # labels already; add from status/Hb only if missing.
+        if status == "SAM" and not any(
+                "Severe Acute Malnutrition" in c
+                for c in canonicals):
+            canonicals.append(
+                "[Deficiency] Severe Acute Malnutrition (SAM)")
+        if status == "MAM" and not any(
+                "Moderate Acute Malnutrition" in c
+                for c in canonicals):
+            canonicals.append(
+                "[Deficiency] Moderate Acute Malnutrition (MAM)")
+        if label in ("Mild Anemia", "Moderate Anemia",
+                     "Severe Anemia") and not any(
+                "Anemia" in c or "Anaemia" in c
+                for c in canonicals):
+            canonicals.append("[Deficiency] " + label)
+        for cond in canonicals:
+            condition_children.setdefault(cond, set()).add(key)
+            _action, referred_to, _fu = _fac_condition_action(cond)
+            if referred_to in referral_children:
+                referral_children[referred_to].add(key)
+    counts = {cond: len(keys)
+              for cond, keys in condition_children.items()}
+
+    def _bucket(pred):
+        return len(set().union(*[keys for cond, keys
+                                 in condition_children.items()
+                                 if pred(cond)])) \
+            if any(pred(c) for c in condition_children) else 0
+
+    referred_keys = set().union(*referral_children.values()) \
+        if referral_children else set()
+    pack = {
+        "institution": institution, "category": category,
+        "visit_date": visit_date, "village": village,
+        "enrolled": int(enrolled or 0),
+        "std_min": std_min, "std_max": std_max, "team": team,
+        "screened": len(children), "present": present,
+        "record_based": record_based, "source_unknown": unknown,
+        "absent_excluded": absent, "hb": hb,
+        "birth_defects": _bucket(
+            lambda c: c.startswith("[Defect]")),
+        "deficiency": _bucket(
+            lambda c: c.startswith("[Deficiency]")
+            and "Anemia" not in c and "Anaemia" not in c),
+        "delays": _bucket(
+            lambda c: c.startswith("[Delay]")
+            and "Refractive" not in c and "Worms" not in c),
+        "vision": _bucket(lambda c: "Refractive" in c),
+        "anemia": hb["mild"] + hb["moderate"] + hb["severe"]
+        + _bucket(lambda c: "Anemia (grade" in c),
+        "dental": _bucket(lambda c: "Dental" in c),
+        "skin": _bucket(lambda c: "Skin" in c),
+        "ear": _bucket(lambda c: "Otitis" in c),
+        "worms": _bucket(lambda c: "Worms" in c),
+        "other": _bucket(
+            lambda c: not any(k in c for k in (
+                "[Defect]", "[Deficiency]", "[Delay]",
+                "Dental", "Skin", "Otitis"))),
+        "conditions": dict(sorted(counts.items(),
+                                  key=lambda kv: -kv[1])),
+        "referred_total": len(referred_keys),
+        "referred_deic": len(referral_children["DEIC Junagadh"]),
+        "referred_cmtc": len(referral_children["CMTC"]),
+        "referred_sdh": len(
+            referral_children["Sub District Hospital"]),
+        "ifa_latest": ifa_latest or {},
+    }
+    return pack
+
+
+def _clin_visit_pdf(pack, staff_name="", designation="",
+                    team_label="", remarks="", ifa_checked=True,
+                    phc_ref_override=None, deic_ref_override=None,
+                    font_path=None, sign_path=None,
+                    seal_path=None):
+    """Official Gujarati visit report PDF bytes. HarfBuzz
+    shaping (Module 1 diary pattern), wrapped text inside the
+    ruled lines, honest Present/record split, pathway referral
+    counts (manual override labelled), no hardcoded MHT-1.
+    Sign/seal images only when caller passes them (Admin)."""
+    from fpdf import FPDF
+    pdf = FPDF(unit="pt", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=36)
+    try:
+        pdf.set_text_shaping(True)
+    except Exception:
+        pass
+    pdf.add_page()
+    font = "Helvetica"
+    if font_path and os.path.exists(font_path):
+        pdf.add_font("Gujarati", "", font_path)
+        font = "Gujarati"
+    pdf.set_line_width(1)
+    pdf.rect(15, 15, 595.27 - 30, 841.89 - 30)
+
+    def _text(size, value, align="L", height=16):
+        pdf.set_font(font, "", size)
+        pdf.set_x(30)
+        pdf.multi_cell(535, height, str(value), align=align)
+        pdf.set_x(30)
+
+    _text(14, "રાષ્ટ્રીય બાળ સ્વાસ્થ્ય કાર્યક્રમ (RBSK) - આરોગ્ય વિભાગ",
+          align="C", height=20)
+    title = "શાળા આરોગ્ય સ્ક્રિનિંગ કામગીરી અહેવાલ" \
+        if pack["category"] == "School" \
+        else "આંગણવાડી સ્ક્રિનિંગ કામગીરી અહેવાલ"
+    _text(12, title, align="C", height=18)
+    pdf.line(180, pdf.get_y() + 2, 415, pdf.get_y() + 2)
+    pdf.ln(10)
+    pdf.set_font(font, "", 11)
+    pdf.set_x(30)
+    pdf.cell(260, 16, "તાલુકો : VISAVADAR")
+    pdf.cell(275, 16, "મુલાકાત તારીખ : {}".format(
+        pack["visit_date"].strftime("%d-%m-%Y")), align="R",
+        ln=True)
+    pdf.ln(6)
+    inst_word = "શાળાની" if pack["category"] == "School" \
+        else "આંગણવાડીની"
+    if pack["category"] == "School" and pack.get("std_min"):
+        std_text = "જેમાં ધોરણ {} થી ધોરણ {} સુધીના".format(
+            pack["std_min"], pack["std_max"])
+    elif pack["category"] == "School":
+        std_text = "જેમાં શાળાના"
+    else:
+        std_text = "જેમાં ૦ થી ૬ વર્ષના"
+    village_part = "{} ગામની ".format(pack["village"]) \
+        if pack.get("village") else ""
+    intro = (
+        "આજ રોજ VISAVADAR તાલુકાની RBSK ટીમ {} દ્વારા {}{} {} "
+        "મુલાકાત લેવામાં આવી હતી. {} બાળકોની ૪D (Defects at Birth, "
+        "Deficiency, Diseases, Development Delays) મુજબ આરોગ્ય "
+        "તપાસ કરવામાં આવી હતી. જેમાં કુલ {} બાળકોમાંથી {} "
+        "બાળકોની પ્રાથમિક આરોગ્ય તપાસ (જેવીકે વજન, ઊંચાઈ, "
+        "આંખના નંબર અને HB) કરવામાં આવી હતી.").format(
+            team_label or pack.get("team", ""), village_part,
+            pack["institution"], inst_word, std_text,
+            pack["enrolled"], pack["screened"])
+    if pack["record_based"]:
+        intro += (
+            " તેમાંથી હાજર {} બાળકોની તપાસ સ્થળ પર કરવામાં આવી "
+            "હતી અને {} બાળકોની વિગત રેકોર્ડ મુજબ લેવામાં આવી "
+            "હતી.").format(pack["present"], pack["record_based"])
+    elif pack["present"]:
+        intro += " હાજર {} બાળકોની તપાસ સ્થળ પર કરવામાં " \
+                 "આવી હતી.".format(pack["present"])
+    intro += " જેમાંથી ૪D તપાસ મુજબ મળેલ બાળકોની સંખ્યા " \
+             "નીચે મુજબ છે:"
+    _text(11, intro, align="J", height=17)
+    pdf.ln(6)
+
+    rows = [
+        (1, "જન્મજાત ખામી", "(Birth Defects)",
+         pack["birth_defects"],
+         6, "દાંતનો સડો", "(Dental Caries)", pack["dental"]),
+        (2, "પોષણની ખામી", "(Deficiency)", pack["deficiency"],
+         7, "ચામડીના રોગો", "(Skin Diseases)", pack["skin"]),
+        (3, "વિકાસમાં વિલંબ", "(Developmental Delays)",
+         pack["delays"],
+         8, "કાનની તકલીફ", "(Otitis Media)", pack["ear"]),
+        (4, "દ્રષ્ટિની ખામી", "(Refractive Error)",
+         pack["vision"],
+         9, "અન્ય ગંભીર બીમારી", "(Other Illness)",
+         pack["other"]),
+        (5, "પાંડુરોગ / એનીમિયા", "(Anemia)", pack["anemia"],
+         10, "કુલ રીફર કરેલ બાળકો", "(Total Referred)",
+         pack["referred_total"]),
+    ]
+    widths = [40, 160, 50, 40, 160, 50]
+    x0 = 30
+
+    def _draw(values, size=10, fill=False):
+        pdf.set_font(font, "", size)
+        heights = []
+        for value, width in zip(values, widths):
+            lines = pdf.multi_cell(width, 12, str(value),
+                                   dry_run=True, output="LINES")
+            heights.append(max(len(lines), 1) * 12 + 6)
+        height = max(heights)
+        if pdf.get_y() + height > pdf.h - 48:
+            pdf.add_page()
+        y0 = pdf.get_y()
+        if fill:
+            pdf.set_fill_color(220, 220, 220)
+        x = x0
+        for value, width in zip(values, widths):
+            pdf.rect(x, y0, width, height,
+                     style="DF" if fill else "D")
+            pdf.set_xy(x, y0 + 3)
+            pdf.multi_cell(width, 12, str(value), align="C")
+            x += width
+        pdf.set_xy(x0, y0 + height)
+
+    _draw(["ક્રમ", "આરોગ્ય સ્થિતિ (IDENTIFY CHILD)",
+           "બાળકોની સંખ્યા", "ક્રમ",
+           "આરોગ્ય સ્થિતિ (IDENTIFY CHILD)", "બાળકોની સંખ્યા"],
+          fill=True)
+    for num1, t1, s1, v1, num2, t2, s2, v2 in rows:
+        _draw([num1, "{}\n{}".format(t1, s1), v1,
+               num2, "{}\n{}".format(t2, s2), v2])
+    pdf.ln(12)
+    hb = pack["hb"]
+    _text(11, "HB (હિમોગ્લોબિન) તપાસની વિગત:")
+    _text(10, "કુલ HB તપાસેલ બાળકો: {} | નોર્મલ: {} | માઈલ્ડ: "
+              "{} | મોડરેટ: {} | સિવિયર: {}".format(
+                  hb["screened"], hb["normal"], hb["mild"],
+                  hb["moderate"], hb["severe"]))
+    pdf.line(30, pdf.get_y() + 2, 565, pdf.get_y() + 2)
+    pdf.ln(10)
+    deic = pack["referred_deic"] if deic_ref_override is None \
+        else deic_ref_override
+    phc = pack["referred_sdh"] if phc_ref_override is None \
+        else phc_ref_override
+    _text(11, "આ સાથે {} બાળકને Sub District Hospital / PHC "
+              "ખાતે, {} બાળકને CMTC ખાતે તેમજ ગંભીર બીમારી "
+              "ધરાવતા {} બાળકને જૂનાગઢ DEIC (District Early "
+              "Intervention Centre) ખાતે સંદર્ભ કાર્ડ ભરી વધુ "
+              "સારવાર માટે મોકલવામાં આવેલ હતું.".format(
+                  phc, pack["referred_cmtc"], deic),
+          align="J", height=17)
+    pdf.ln(4)
+    if ifa_checked:
+        _text(11, "તેમજ અઠવાડિયે આપતી IRON-FOLIC ACID (IFA) "
+                  "ગોળી/સીરપ નિયમિત આપવામાં આવે છે જેની "
+                  "ચકાસણી કરેલ હતી.", align="J", height=17)
+    else:
+        _text(11, "IRON-FOLIC ACID (IFA) ગોળી/સીરપની ચકાસણી "
+                  "આ મુલાકાતમાં થઈ શકેલ નથી.",
+              align="J", height=17)
+    pdf.ln(8)
+    _text(11, "REMARKS (વિશેષ નોંધ):")
+    remark_y = pdf.get_y()
+    if _clin_clean(remarks):
+        _text(11, _clin_clean(remarks), align="J", height=17)
+    for offset in (18, 38):
+        line_y = max(pdf.get_y(), remark_y) + offset \
+            if not _clin_clean(remarks) else pdf.get_y() + 6
+        pdf.line(30, line_y, 565, line_y)
+        if _clin_clean(remarks):
+            break
+    pdf.ln(56)
+    y = pdf.get_y()
+    if seal_path and os.path.exists(seal_path):
+        pdf.image(seal_path, x=90, y=y - 48, w=45)
+    if sign_path and os.path.exists(sign_path):
+        pdf.image(sign_path, x=400, y=y - 48, w=80)
+    pdf.set_font(font, "", 10)
+    pdf.text(30, y + 14, "RBSK TEAM SIGN & STAMP")
+    pdf.text(380, y + 14, "INSTITUTION HEAD SIGN & STAMP")
+    signer = " ".join(p for p in (staff_name, designation) if p)
+    if signer:
+        pdf.text(380, y + 30, signer[:60])
+    if team_label:
+        pdf.text(30, y + 30, team_label[:60])
+    return bytes(pdf.output())
+
+
+# ---------- Trends (button-gated) ----------
+def _clin_trends(cmtc_records, teams, today=None,
+                 include_unassigned=False):
+    """Monthly SAM/MAM funnel + median days. Pure aggregates."""
+    today = today or datetime.date.today()
+    visible = [r for r in (cmtc_records or [])
+               if r.get("team") in set(teams or ())
+               or (include_unassigned and not r.get("team"))]
+    months = {}
+    admission_days, outcome_days = [], []
+    for rec in visible:
+        if not rec.get("date_obj"):
+            continue
+        key = rec["date_obj"].strftime("%Y-%m")
+        entry = months.setdefault(key, {
+            "month": key, "detected": 0, "sam": 0, "mam": 0,
+            "counselled": 0, "admitted": 0, "resolved": 0,
+            "pending": 0})
+        entry["detected"] += 1
+        if rec["nutrition"] == "SAM":
+            entry["sam"] += 1
+        elif rec["nutrition"] == "MAM":
+            entry["mam"] += 1
+        if rec["current_status"] == "Counselled":
+            entry["counselled"] += 1
+        elif rec["current_status"] == "Admitted":
+            entry["admitted"] += 1
+        elif rec.get("resolved"):
+            entry["resolved"] += 1
+        else:
+            entry["pending"] += 1
+        if rec.get("admission_obj"):
+            admission_days.append(
+                (rec["admission_obj"] - rec["date_obj"]).days)
+        if rec.get("outcome_obj"):
+            outcome_days.append(
+                (rec["outcome_obj"] - rec["date_obj"]).days)
+
+    def _median(values):
+        vals = sorted(v for v in values if v >= 0)
+        if not vals:
+            return None
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 else \
+            (vals[mid - 1] + vals[mid]) / 2
+
+    return {
+        "months": [months[k] for k in sorted(months)][-12:],
+        "median_days_to_admission": _median(admission_days),
+        "median_days_to_outcome": _median(outcome_days),
+        "admission_dates_recorded": len(admission_days),
+        "outcome_dates_recorded": len(outcome_days),
+    }
+
+
+# ---------- Sheet IO (shared cache, row-identity writes) ----------
+@st.cache_data(max_entries=4)
+def _clin_load_tab(tab_name):
+    """Module 15 tab values with its OWN shared cache (Module
+    5/14 pattern): a save by one login clears it for every
+    session. No TTL; refresh on write or manual Sync only."""
+    try:
+        values = get_spreadsheet().worksheet(
+            tab_name).get_all_values()
+        return values, None
+    except Exception as e:
+        return [], str(e)
+
+
+def _clin_audit(event, details=""):
+    """Audit counts/outcome only -- never names, contacts or
+    health values. Never blocks the save it describes."""
+    try:
+        _auth_audit(event, module=CLIN_MENU,
+                    details=str(details or "")[:300])
+        _auth_flush_audit()
+    except Exception:
+        pass
+
+
+def _clin_cell_ref(row, col_idx):
+    letters = ""
+    col = col_idx + 1
+    while col:
+        col, rem = divmod(col - 1, 26)
+        letters = chr(65 + rem) + letters
+    return "{}{}".format(letters, row)
+
+
+def _clin_write_cells(tab_name, header, row_updates):
+    """Batched cell writes by Sheet row identity. row_updates:
+    [(sheet_row, {header_name: value})]. Headers not present in
+    the Sheet are skipped and reported (setup adds them), never
+    guessed positionally. Returns (cells_written, skipped)."""
+    header_index = {}
+    for idx, name in enumerate(header or []):
+        key = _sr_norm_text(name)
+        if key and key not in header_index:
+            header_index[key] = idx
+    cells, skipped = [], set()
+    for sheet_row, updates in row_updates or []:
+        for name, value in (updates or {}).items():
+            idx = header_index.get(_sr_norm_text(name))
+            if idx is None:
+                skipped.add(name)
+                continue
+            cells.append({
+                "range": _clin_cell_ref(sheet_row, idx),
+                "values": [[value]]})
+    if cells:
+        ws = get_spreadsheet().worksheet(tab_name)
+        for start in range(0, len(cells), 500):
+            chunk = cells[start:start + 500]
+            sheet_write_with_retry(
+                lambda chunk=chunk: ws.batch_update(
+                    chunk, value_input_option="RAW"),
+                "Module 15 {} save".format(tab_name))
+    return len(cells), sorted(skipped)
+
+
+def _clin_setup_headers():
+    """Admin setup: append missing Module 15 headers (additive
+    only, existing columns/rows untouched), create ifa_inventory
+    if missing, read-back verify. Caller gates backup confirm."""
+    sheet = get_spreadsheet()
+    done = []
+    ws = sheet.worksheet(CLIN_CMTC_TAB)
+    header = [_clin_clean(h) for h in ws.row_values(1)]
+    missing = [h for h in CLIN_CMTC_EXTRA_HEADERS
+               if _sr_norm_text(h) not in
+               {_sr_norm_text(x) for x in header}]
+    if missing:
+        start = len(header) + 1
+        ws.update(range_name=_clin_cell_ref(1, start - 1),
+                  values=[missing], value_input_option="RAW")
+        done.append("{}: +{}".format(CLIN_CMTC_TAB,
+                                     ", ".join(missing)))
+    try:
+        iws = sheet.worksheet(CLIN_IFA_TAB)
+    except Exception:
+        iws = sheet.add_worksheet(title=CLIN_IFA_TAB, rows=1000,
+                                  cols=len(CLIN_IFA_HEADERS))
+        iws.update(range_name="A1", values=[CLIN_IFA_HEADERS],
+                   value_input_option="RAW")
+        done.append("{}: created".format(CLIN_IFA_TAB))
+    else:
+        iheader = [_clin_clean(h) for h in iws.row_values(1)]
+        # Head the unheaded Weeks column G first if it is blank.
+        if len(iheader) < 7 or not iheader[6]:
+            while len(iheader) < 7:
+                iheader.append("")
+            iheader[6] = "Weeks Left (Projection)"
+            iws.update(range_name="G1",
+                       values=[["Weeks Left (Projection)"]],
+                       value_input_option="RAW")
+            done.append("{}: Weeks column headed".format(
+                CLIN_IFA_TAB))
+        imissing = [h for h in CLIN_IFA_EXTRA_HEADERS[1:]
+                    if _sr_norm_text(h) not in
+                    {_sr_norm_text(x) for x in iheader}]
+        if imissing:
+            start = len(iheader) + 1
+            iws.update(range_name=_clin_cell_ref(1, start - 1),
+                       values=[imissing],
+                       value_input_option="RAW")
+            done.append("{}: +{}".format(CLIN_IFA_TAB,
+                                         ", ".join(imissing)))
+    # Read-back verification: setup must never look like a no-op.
+    for tab, wanted in ((CLIN_CMTC_TAB, CLIN_CMTC_EXTRA_HEADERS),
+                        (CLIN_IFA_TAB, CLIN_IFA_EXTRA_HEADERS)):
+        got = {_sr_norm_text(h) for h in
+               sheet.worksheet(tab).row_values(1)}
+        absent = [h for h in wanted
+                  if _sr_norm_text(h) not in got]
+        if absent:
+            raise RuntimeError(
+                "{} header verification failed: {}".format(
+                    tab, ", ".join(absent)))
+    _clin_load_tab.clear()
+    get_cmtc_referral_df.clear()
+    return done
+
 def clear_module_caches(menu_choice):
     """Targeted Sync: refetch only the current module's data.
 
@@ -9452,6 +10669,12 @@ def clear_module_caches(menu_choice):
                         "hbnc_telephonic"):
             tab_gens[_nb_tab] = tab_gens.get(_nb_tab, 0) + 1
         st.session_state["_tab_sync_generations"] = tab_gens
+    if menu_choice == CLIN_MENU:
+        # Module 15 tabs load lazily inside the module; manual
+        # Sync and every Module 15 save clear the SHARED cache
+        # so other logins refetch. No TTL.
+        _clin_load_tab.clear()
+        get_cmtc_referral_df.clear()
     if menu_choice == "16. CMTC Inpatient Tracker":
         get_cmtc_referral_df.clear()
     if menu_choice == "1. Daily Tour Plan":
@@ -15872,625 +17095,995 @@ elif menu == TECHO_MENU:
 # ==========================================
 # MODULE 15: 🏥 CLINICAL OPERATIONS, IFA & VISIT LOG
 # ==========================================
-elif menu == "15. Clinical & IFA Tracker":
-    import gspread
-    import textwrap
-    import os
-    import datetime
-    import base64
-    from io import BytesIO
-    import pandas as pd
-    from fpdf import FPDF
-    
-    render_header("Clinical Operations", "Referrals, Inventory & Monitoring", "🏥", "#0ea5e9")
-    
-    # --- CACHING FUNCTIONS ---
-    def get_master_lists():
-        # Memory fix: these are the same sheets the lazy loader already
-        # fetched ("aw new data" / "1240315 ALL STUDENTS NAMES"); caching
-        # them again here held a second full copy of both master tables.
-        return df_aw_master, df_all_students
+elif menu == CLIN_MENU:
+    render_header("Clinical Follow-up & IFA Command Centre",
+                  "SAM/MAM action queue, IFA stock & requirement, "
+                  "visit report", "🏥", "#0ea5e9")
+    _clin_today = datetime.date.today()
+    _clin_teams = _clin_allowed_teams(current_user, selected_team)
+    _clin_is_admin = current_user.get("preset") == "Super Admin"
+    if not _clin_can(current_user, "view_action") \
+            and not _clin_can(current_user, "ifa_view"):
+        st.error("🚫 This module is not assigned to your role. "
+                 "Please inform Dr Nihar.")
+        st.stop()
+    if not _clin_teams:
+        st.error("🚫 No team is assigned to your account. "
+                 "Please inform Dr Nihar.")
+        st.stop()
+    _clin_index = _clin_institution_index(df_facility_mapping)
+    _clin_views = ["🚨 Today's Action", "💊 IFA Stock & Requirement"]
+    if _clin_can(current_user, "visit_pdf"):
+        _clin_views.append("🏫 Visit Report (Gujarati PDF)")
+    if _clin_can(current_user, "trends"):
+        _clin_views.append("📈 Trends")
+    _clin_view = st.radio("View", _clin_views, horizontal=True,
+                          key="clin_view")
+    st.caption(
+        "Team scope: {} · SAM follow-up due in 7 days, MAM in "
+        "14 days · blank status counts as Pending".format(
+            ", ".join(sorted(_clin_teams))))
 
-    @st.cache_data(ttl=600, max_entries=1)
-    def get_cmtc_data(_sync_generation=0):
-        try:
-            return spreadsheet.worksheet("cmtc_referral").get_all_records(), None
-        except Exception as e:
-            return [], str(e)
-
-    @st.cache_data(ttl=600, max_entries=1)
-    def get_ifa_data(_sync_generation=0):
-        try:
-            return pd.DataFrame(spreadsheet.worksheet("ifa_inventory").get_all_records()), None
-        except Exception as e:
-            return pd.DataFrame(), str(e)
-
-    # --- FETCH INSTITUTE LISTS ROBUSTLY ---
-    master_aw_data, master_sch_data = get_master_lists()
-    df_aw_daily, df_sch_daily, _ = get_daily_logs()
-
-    def get_inst_list(df, keywords):
-        if df.empty: return []
-        col = next((c for c in df.columns if any(k in str(c).upper() for k in keywords)), None)
-        target_col = col if col else df.columns[0]
-        raw_list = df[target_col].astype(str).unique().tolist()
-        return sorted([x.strip() for x in raw_list if x.strip().lower() not in ['nan', 'none', '']])
-
-    aw_list = get_inst_list(master_aw_data, ["INSTITUTE", "AWC", "AWC Name"])
-    school_list = get_inst_list(master_sch_data, ["INSTITUTION", "SCHOOL", "NAME"])
-
-    # --- INTEGRATED TABS ---
-    tab_cmtc, tab_ifa, tab_visits = st.tabs(["🔴 CMTC Follow-up", "💊 IFA Stock Tracker", "🏫 Institution Visit Report"])
-    
-    # ==========================================
-    # --- 3. VISIT REPORT (GUJARATI PDF) ---
-    # ==========================================
-    with tab_visits:
-        st.subheader("🏫 Institution Visit PDF Generator")
-        st.info("Generates the official 'શાળા / આંગણવાડી આરોગ્ય સ્ક્રિનિંગ કામગીરી અહેવાલ' with dynamic tracking.")
-        
-        if "report_ready" not in st.session_state:
-            st.session_state.report_ready = False
-            
-        with st.form("visit_report_form"):
-            v_level = st.radio("Institution Level:", ["Anganwadi", "School"], horizontal=True)
-            inst_options = aw_list if v_level == "Anganwadi" else school_list
-            
-            c1, c2 = st.columns(2)
-            with c1: v_name = st.selectbox("Select Institution:", ["-- Select --"] + inst_options)
-            with c2: v_date = st.date_input("Select Visit Date:")
-            
-            st.write("### ✍️ Additional Output Parameters")
-            remarks_text = st.text_area("Remarks (વિશેષ નોંધ)", placeholder="E.g. Staff cooperation was good. IFA consumption verified.")
-            
-            c3, c4, c5 = st.columns(3)
-            with c3: gen_phc = st.number_input("Children Referred to PHC/CHC", min_value=0)
-            with c4: gen_deic = st.number_input("Children Referred to DEIC", min_value=0)
-            with c5:
-                st.markdown("IFA Verification Status")
-                ifa_check = st.checkbox("IFA Checked? (ગોળી નિયમિત આપવામાં આવે છે)", value=True)
-            
-            submitted = st.form_submit_button("📄 Prepare Official PDF Report")
-            
-            if submitted:
-                if v_name != "-- Select --":
-                    st.session_state.report_data = {
-                        "level": v_level,
-                        "name": v_name, 
-                        "date": v_date,
-                        "phc_ref": gen_phc,
-                        "deic_ref": gen_deic,
-                        "ifa_check": ifa_check,
-                        "remarks": remarks_text
-                    }
-                    st.session_state.report_ready = True
-                else:
-                    st.warning("Please select an institution.")
-                    st.session_state.report_ready = False
-
-        if st.session_state.report_ready:
-            try:
-                # 1. Fetch Demographics based on Level
-                r_level = st.session_state.report_data['level']
-                r_name = st.session_state.report_data['name']
-                
-                master_df = master_aw_data if r_level == "Anganwadi" else master_sch_data
-                logs_df = df_aw_daily if r_level == "Anganwadi" else df_sch_daily
-                
-                inst_col_master = next((c for c in master_df.columns if any(k in str(c).upper() for k in ["INSTITUTE", "AWC", "CENTER", "SCHOOL", "INSTITUTION"])), master_df.columns[0])
-                target_inst_df = master_df[master_df[inst_col_master].astype(str).str.strip() == r_name]
-                
-                village_name = ""
-                min_std, max_std = "", ""
-                total_enrolled = len(target_inst_df)
-                
-                if not target_inst_df.empty:
-                    v_col = next((c for c in target_inst_df.columns if any(k in str(c).upper() for k in ["VILLAGE", "CITY", "SECTOR"])), None)
-                    if v_col: village_name = str(target_inst_df.iloc[0][v_col]).strip()
-                    
-                    if r_level == "School":
-                        std_col = next((c for c in target_inst_df.columns if any(k in str(c).upper() for k in ['STD', 'CLASS', 'STANDARD', 'ધોરણ'])), None)
-                        if std_col:
-                            import re
-                            classes_found = []
-                            for val in target_inst_df[std_col].astype(str):
-                                nums = re.findall(r'\d+', val)
-                                if nums: classes_found.append(int(nums[0]))
-                            if classes_found:
-                                min_std, max_std = str(min(classes_found)), str(max(classes_found))
-
-                # 2. Daily Log Aggregation & Bulletproof Math Engine
-                total_screened_today = 0
-                d_counts = {
-                    "birth_defects": 0, "deficiency": 0, "delays": 0,
-                    "vision": 0, "anemia": 0, "clinical_anemia": 0, "dental": 0,
-                    "skin": 0, "ear": 0, "other": 0, "total_ref": 0,
-                    "hb_screened": 0, "hb_normal": 0, "hb_mild": 0, "hb_moderate": 0, "hb_severe": 0
-                }
-                
-                if not logs_df.empty:
-                    inst_col_logs = next((c for c in logs_df.columns if any(k in c.lower() for k in ['inst', 'school', 'awc', 'anganwadi', 'center'])), None)
-                    date_col = next((c for c in logs_df.columns if any(k in c.lower() for k in ['date'])), None)
-                    disease_col = next((c for c in logs_df.columns if c.lower() in ['disease', 'diseases', '4d']), None)
-                    status_col = next((c for c in logs_df.columns if c.lower() in ['status', 'sam', 'mam']), None)
-                    hb_col = next((c for c in logs_df.columns if c.lower() in ['hb', 'hemoglobin']), None)
-                    
-                    if inst_col_logs:
-                        target_logs = logs_df[logs_df[inst_col_logs].astype(str).str.strip() == r_name].copy()
-                        
-                        if date_col:
-                            # 🚀 BULLETPROOF DATE PARSER (Fixes the "0 Screened" bug)
-                            strict_dates = pd.to_datetime(target_logs[date_col], format='%Y-%m-%d', errors='coerce')
-                            fallback_dates = pd.to_datetime(target_logs[date_col], dayfirst=True, format='mixed', errors='coerce')
-                            target_logs['Parsed_Date'] = strict_dates.fillna(fallback_dates).dt.date
-                            target_logs = target_logs[target_logs['Parsed_Date'] == st.session_state.report_data['date']]
-                            
-                        if status_col:
-                            screened_logs = target_logs[target_logs[status_col].astype(str).str.strip().str.upper() != "ABSENT"]
-                        else:
-                            screened_logs = target_logs
-                            
-                        total_screened_today = len(screened_logs)
-
-                        for _, row in screened_logs.iterrows():
-                            # 🚀 UNIQUE CHILD REFERRAL LOCK (Fixes the Double Count bug)
-                            is_referred = False
-                            
-                            # Safely extract HB value
-                            try:
-                                clean_hb = ''.join(c for c in str(row[hb_col]) if c.isdigit() or c == '.')
-                                hb_val = float(clean_hb) if clean_hb else 0.0
-                            except:
-                                hb_val = 0.0
-
-                            # HB Screening Logic
-                            if hb_val > 0:
-                                d_counts["hb_screened"] += 1
-                                if r_level == "Anganwadi":
-                                    if hb_val < 7.0: d_counts["hb_severe"] += 1; is_referred = True
-                                    elif hb_val < 10.0: d_counts["hb_moderate"] += 1; is_referred = True
-                                    elif hb_val < 11.0: d_counts["hb_mild"] += 1; is_referred = True
-                                    else: d_counts["hb_normal"] += 1
-                                else:
-                                    if hb_val < 8.0: d_counts["hb_severe"] += 1; is_referred = True
-                                    elif hb_val < 11.0: d_counts["hb_moderate"] += 1; is_referred = True
-                                    elif hb_val < 11.5: d_counts["hb_mild"] += 1; is_referred = True
-                                    else: d_counts["hb_normal"] += 1
-
-                            # SAM/MAM Logic
-                            status_val = str(row[status_col]).strip().upper() if status_col else ""
-                            if status_val in ["SAM", "MAM"]:
-                                d_counts["deficiency"] += 1
-                                is_referred = True
-                                
-                            # 4D / Disease Logic
-                            disease_val = str(row[disease_col]).upper().strip() if disease_col else ""
-                            if disease_val not in ['', 'NAN', 'NONE', 'NO', 'NULL', 'NA', 'FALSE', 'NORMAL']:
-                                is_referred = True
-                                if any(x in disease_val for x in ['CLEFT', 'CLUB', 'CHD', 'NEURAL', 'DOWN']):
-                                    d_counts["birth_defects"] += 1
-                                elif any(x in disease_val for x in ['VISION', 'REFRACTIVE']):
-                                    d_counts["vision"] += 1
-                                elif any(x in disease_val for x in ['CARIES', 'TOOTH', 'DENTAL']):
-                                    d_counts["dental"] += 1
-                                elif any(x in disease_val for x in ['SCABIES', 'SKIN']):
-                                    d_counts["skin"] += 1
-                                elif any(x in disease_val for x in ['EAR', 'OTITIS']):
-                                    d_counts["ear"] += 1
-                                elif any(x in disease_val for x in ['DELAY', 'AUTISM', 'SPEECH', 'MOTOR', 'HEARING']):
-                                    d_counts["delays"] += 1
-                                elif "ANEMIA" in disease_val:
-                                    if hb_val <= 0:  # Only count clinical anemia if no HB value was recorded to prevent double counting
-                                        d_counts["clinical_anemia"] += 1
-                                else:
-                                    d_counts["other"] += 1
-                                    
-                            # Increment total referrals ONLY ONCE per child
-                            if is_referred:
-                                d_counts["total_ref"] += 1
-
-                # Calculate True Total Anemia
-                d_counts["anemia"] = d_counts["hb_severe"] + d_counts["hb_moderate"] + d_counts["hb_mild"] + d_counts["clinical_anemia"]
-
-                # 3. Quick UI Preview before PDF Generation
-                st.markdown("### 📊 Verification Preview")
-                c_prev1, c_prev2, c_prev3 = st.columns(3)
-                c_prev1.metric("Total Enrolled", total_enrolled)
-                c_prev2.metric("Screened Today", total_screened_today)
-                if r_level == "School":
-                    c_prev3.metric("Standards", f"{min_std} to {max_std}" if min_std else "Unknown")
-                else:
-                    c_prev3.metric("Category", "Anganwadi Center")
-
-                # 4. Generate the PDF
-                if not os.path.exists("NotoSansGujarati-Regular.ttf"):
-                    st.error("🚨 CRITICAL: 'NotoSansGujarati-Regular.ttf' Font Missing from your directory!")
+    if _clin_is_admin:
+        with st.expander("🛠️ Admin setup (additive headers only)"):
+            st.caption(
+                "Adds Team / Due Date / Last Contact / Outcome "
+                "Date / Row ID to cmtc_referral and Weeks / Team / "
+                "PHC / Sub-Centre / Audited By / Batch No to "
+                "ifa_inventory. Existing columns and rows are "
+                "never moved or deleted. Take/confirm a backup "
+                "first (nightly RBSK backup runs ~11:22pm).")
+            _clin_backup_ok = st.checkbox(
+                "Backup confirmed — add missing headers",
+                key="clin_setup_backup")
+            if st.button("Run Module 15 setup",
+                         disabled=not _clin_backup_ok,
+                         key="clin_setup_run"):
+                if not _clin_can(current_user, "setup"):
+                    st.error("🚫 Admin only.")
                 else:
                     try:
-                        def generate_gujarati_report(data, stats, enr, scr, std_min, std_max, vil):
-                            pdf = FPDF(unit='pt', format='A4')
-                            pdf.add_page()
-                            pdf.add_font('Gujarati', '', 'NotoSansGujarati-Regular.ttf')
-                            
-                            pdf.set_line_width(1)
-                            pdf.rect(15, 15, 595.27 - 30, 841.89 - 30)
-                            
-                            pdf.set_font('Gujarati', '', 14)
-                            pdf.set_xy(0, 40)
-                            pdf.cell(595.27, 10, "રાષ્ટ્રીય બાળ સ્વાસ્થ્ય કાર્યક્રમ (RBSK) - આરોગ્ય વિભાગ", align='C')
-                            
-                            pdf.set_font('Gujarati', '', 12)
-                            pdf.set_xy(0, 65)
-                            report_title = "શાળા આરોગ્ય સ્ક્રિનિંગ કામગીરી અહેવાલ" if data['level'] == "School" else "આંગણવાડી સ્ક્રિનિંગ કામગીરી અહેવાલ"
-                            pdf.cell(595.27, 10, report_title, align='C')
-                            
-                            pdf.line(180, 80, 415, 80)
-                            
-                            y = 100
-                            pdf.set_font('Gujarati', '', 11)
-                            pdf.text(30, y, "તાલુકો : VISAVADAR")
-                            pdf.text(400, y, f"મુલાકાત તારીખ : {data['date'].strftime('%d-%m-%Y')}")
-                            
-                            y += 30
-                            inst_word = "શાળાની" if data['level'] == "School" else "આંગણવાડીની"
-                            std_text = f"જેમાં ધોરણ {std_min} થી ધોરણ {std_max} સુધીના" if data['level'] == "School" else "જેમાં ૦ થી ૬ વર્ષના"
-                            
-                            intro_text = f"             આજ રોજ VISAVADAR તાલુકાની RBSK ટીમ નં. MHT-1 દ્વારા {vil} ગામની {data['name']} {inst_word} મુલાકાત લેવામાં આવી હતી. {std_text} બાળકોની ૪D (Defects at Birth, Deficiency, Diseases, Development Delays) મુજબ આરોગ્ય તપાસ કરવામાં આવી હતી. જેમાં કુલ {enr} બાળકોમાંથી હાજર {scr} બાળકોની પ્રાથમિક આરોગ્ય તપાસ (જેવીકે વજન,ઊંચાઈ,આંખના નંબર અને HB) કરવામાં આવી હતી. જેમાંથી ૪D તપાસ મુજબ મળેલ બાળકોની સંખ્યા નીચે મુજબ છે:"
-                            
-                            wrapped_intro = textwrap.wrap(intro_text, width=80)
-                            for line in wrapped_intro:
-                                pdf.text(30, y, line)
-                                y += 18
-                                
-                            y += 10
-                            pdf.set_font('Gujarati', '', 10)
-                            
-                            def draw_table_header(start_y):
-                                pdf.set_fill_color(220, 220, 220)
-                                pdf.rect(30, start_y, 40, 30, 'DF')
-                                pdf.rect(70, start_y, 160, 30, 'DF')
-                                pdf.rect(230, start_y, 50, 30, 'DF')
-                                pdf.text(35, start_y + 12, "ક્રમ")
-                                pdf.text(35, start_y + 22, "(No.)")
-                                pdf.text(90, start_y + 12, "આરોગ્ય સ્થિત")
-                                pdf.text(90, start_y + 22, "(IDENTIFY CHILD)")
-                                pdf.text(235, start_y + 12, "બાળકોની")
-                                pdf.text(235, start_y + 22, "સંખ્યા")
-                                
-                                pdf.rect(280, start_y, 40, 30, 'DF')
-                                pdf.rect(320, start_y, 160, 30, 'DF')
-                                pdf.rect(480, start_y, 50, 30, 'DF')
-                                pdf.text(285, start_y + 12, "ક્રમ")
-                                pdf.text(285, start_y + 22, "(No.)")
-                                pdf.text(340, start_y + 12, "આરોગ્ય સ્થિત")
-                                pdf.text(340, start_y + 22, "(IDENTIFY CHILD)")
-                                pdf.text(485, start_y + 12, "બાળકોની")
-                                pdf.text(485, start_y + 22, "સંખ્યા")
-                                
-                            def draw_table_row(start_y, num1, title1, sub1, val1, num2, title2, sub2, val2):
-                                pdf.rect(30, start_y, 40, 25)
-                                pdf.rect(70, start_y, 160, 25)
-                                pdf.rect(230, start_y, 50, 25)
-                                pdf.text(45, start_y + 15, str(num1))
-                                pdf.text(75, start_y + 12, title1)
-                                pdf.text(75, start_y + 22, sub1)
-                                pdf.text(250, start_y + 15, str(val1))
-                                
-                                pdf.rect(280, start_y, 40, 25)
-                                pdf.rect(320, start_y, 160, 25)
-                                pdf.rect(480, start_y, 50, 25)
-                                pdf.text(295, start_y + 15, str(num2))
-                                pdf.text(325, start_y + 12, title2)
-                                pdf.text(325, start_y + 22, sub2)
-                                pdf.text(500, start_y + 15, str(val2))
-                            
-                            draw_table_header(y)
-                            y += 30
-                            draw_table_row(y, 1, "જન્મજાત ખામી", "(Birth Defects)", stats["birth_defects"], 6, "દાંતનો સડો", "(Dental Caries)", stats["dental"])
-                            y += 25
-                            draw_table_row(y, 2, "પોષણની ખામી", "(Deficiency)", stats["deficiency"], 7, "ચામડીના રોગો", "(Skin Diseases)", stats["skin"])
-                            y += 25
-                            draw_table_row(y, 3, "વિકાસમાં વિલંબ", "(Developmental Delays)", stats["delays"], 8, "કાનની તકલીફ", "(Otitis Media)", stats["ear"])
-                            y += 25
-                            draw_table_row(y, 4, "દ્રષ્ટિની ખામી", "(Refractive Error)", stats["vision"], 9, "અન્ય ગંભીર બીમારી", "(Other Illness)", stats["other"])
-                            y += 25
-                            draw_table_row(y, 5, "પાંડુરોગ / એનીમિયા", "(Anemia)", stats["anemia"], 10, "કુલ રીફર કરેલ બાળકો", "(Total Referred)", stats["total_ref"])
-                            
-                            # 🚀 NEW HB BREAKDOWN BLOCK
-                            y += 40
-                            pdf.set_font('Gujarati', '', 11)
-                            pdf.text(30, y, "HB (હિમોગ્લોબિન) તપાસની વિગત:")
-                            y += 18
-                            pdf.set_font('Gujarati', '', 10)
-                            hb_str = f"કુલ HB તપાસેલ બાળકો: {stats['hb_screened']} | નોર્મલ: {stats['hb_normal']} | માઈલ્ડ: {stats['hb_mild']} | મોડરેટ: {stats['hb_moderate']} | સિવિયર: {stats['hb_severe']}"
-                            pdf.text(30, y, hb_str)
-                            pdf.line(30, y+5, 550, y+5)
+                        _done = _clin_setup_headers()
+                        _clin_audit(
+                            "clin_setup",
+                            "changes={}".format(len(_done)))
+                        st.success("✅ Setup done: " + (
+                            "; ".join(_done) or
+                            "all headers already present"))
+                        st.rerun()
+                    except Exception as _e:
+                        st.error("Setup failed: {}".format(_e))
 
-                            y += 25
-                            pdf.set_font('Gujarati', '', 11)
-                            pdf.text(30, y, f"આ સાથે સમાન્ય બીમારી ધરાવતા {data['phc_ref']} બાળકને PHC/CHC ખાતે તેમજ ગંભીર બીમારી ધરાવતા {data['deic_ref']} બાળકને")
-                            y += 18
-                            pdf.text(30, y, "અને જૂનાગઢ DEIC (District Early Intervention Centre) ખાતે સંદર્ભ કાર્ડ ભરી વધુ સારવાર માટે મોકલવામાં આવેલ હતું.")
-                            
-                            y += 25
-                            pdf.text(30, y, "તેમજ અઠવાડિયે આપતી IRON-FOLIC ACID (IFA) ગોળી/સીરપ નિયમિત આપવામાં આવે છે જેની ચકાસણી કરેલ હતી.")
-                            if not data['ifa_check']:
-                                pdf.line(30, y+2, 530, y+2)
-                                
-                            y += 30
-                            pdf.text(30, y, "REMARKS (વિશેષ નોંધ): ")
-                            pdf.text(140, y, f"{data['remarks']}")
-                            
-                            y += 10
-                            pdf.line(30, y, 550, y)
-                            pdf.line(30, y+20, 550, y+20)
-                            
-                            y += 80
-                            pdf.text(30, y, "RBSK TEAM SIGN & STAMP")
-                            pdf.text(380, y, "INSTITUTION HEAD SIGN & STAMP")
-                            
-                            sign_path = "sign.jpg"
-                            if os.path.exists(sign_path):
-                                pdf.image(sign_path, x=40, y=y - 60, w=80, h=50)
-                            
-                            seal_path = "SEAL.jpeg"
-                            if os.path.exists(seal_path):
-                                pdf.image(seal_path, x=120, y=y - 65, w=45, h=45)
-                            
-                            return bytes(pdf.output())
-                            
-                        pdf_bytes = generate_gujarati_report(
-                            st.session_state.report_data, 
-                            d_counts, 
-                            total_enrolled, 
-                            total_screened_today, 
-                            min_std, 
-                            max_std, 
-                            village_name
-                        )
-                        
-                        import base64
-                        b64 = base64.b64encode(pdf_bytes).decode()
-                        st.markdown(f'<a href="data:application/pdf;base64,{b64}" download="RBSK_Report_{st.session_state.report_data["name"]}.pdf" style="display:block;padding:12px;background:#2563eb;color:white;text-align:center;font-weight:bold;border-radius:6px;text-decoration:none;">📄 Download Official PDF Report</a>', unsafe_allow_html=True)
+    def _clin_load_cmtc():
+        values, error = _clin_load_tab(CLIN_CMTC_TAB)
+        if error:
+            st.error("⚠️ CMTC referral table could not load: "
+                     "{}".format(error))
+            return [], []
+        return _clin_parse_cmtc(values, _clin_index, _clin_today)
 
-                    except ImportError:
-                        st.error("🚨 Missing System Packages! Please add 'fpdf' or 'fpdf2' to your requirements.txt file and let Streamlit reboot.")
-                    except Exception as e:
-                        st.error(f"Error generating PDF. Details: {e}")
-            except Exception as e:
-                st.error(f"Error in data processing: {e}")
+    def _clin_save_outcomes(pairs, outcome_label):
+        """pairs: [(rec, updates)] verified by row identity
+        against a fresh read before writing."""
+        ws = get_spreadsheet().worksheet(CLIN_CMTC_TAB)
+        fresh = ws.get_all_values()
+        header = [_clin_clean(h) for h in fresh[0]] if fresh \
+            else []
+        _h, fresh_recs = _clin_parse_cmtc(
+            fresh, _clin_index, _clin_today)
+        by_row = {r["row"]: r for r in fresh_recs}
+        row_updates, skipped_rows = [], 0
+        for rec, updates in pairs:
+            current = by_row.get(rec["row"])
+            if current is None or current["key"] != rec["key"] \
+                    or current["date"] != rec["date"]:
+                skipped_rows += 1
+                continue
+            if not _clin_can(current_user, "outcome",
+                             current.get("team", "")) \
+                    and not _clin_is_admin:
+                skipped_rows += 1
+                continue
+            row_updates.append((rec["row"], updates))
+        cells, skipped_headers = _clin_write_cells(
+            CLIN_CMTC_TAB, header, row_updates)
+        _clin_load_tab.clear()
+        get_cmtc_referral_df.clear()
+        _clin_audit("clin_outcome_saved",
+                    "outcome={}; children={}; cells={}".format(
+                        outcome_label, len(row_updates), cells))
+        return len(row_updates), skipped_rows, skipped_headers
 
-    # ==========================================
-    # --- 1. CMTC FOLLOW-UP (SMART ENGINE) ---
-    # ==========================================
-    with tab_cmtc:
-        st.subheader("📝 SAM/MAM Treatment Progress")
-        
-        try:
-            raw_data, _load_err = get_cmtc_data(_module_sync_generation(menu))
-            _report_load_error("cmtc_referral_m15", "CMTC referral table", _load_err)
-            
-            if raw_data:
-                # 1. LOAD & PURGE GHOST COLUMNS (Removes 'Unnamed: 9' etc.)
-                ref_data = pd.DataFrame(raw_data)
-                ref_data = ref_data.loc[:, ~ref_data.columns.str.contains('^Unnamed')]
-                
-                # 2. STRING CLEANUP (Excluding Admission Date)
-                for col in ref_data.columns:
-                    if col != 'Admission Date':
-                        ref_data[col] = ref_data[col].fillna("").astype(str).replace(['nan', 'NaN', 'NaT', 'None', '<NA>'], "")
+    # ================= Today's Action =================
+    if _clin_view.startswith("🚨"):
+        _clin_header, _clin_recs = _clin_load_cmtc()
+        _clin_sum = _clin_action_summary(
+            _clin_recs, _clin_teams, _clin_today,
+            include_unassigned=_clin_is_admin)
+        _m = st.columns(6)
+        _m[0].metric("Action queue", _clin_sum["queue"])
+        _m[1].metric("SAM", _clin_sum["sam"])
+        _m[2].metric("MAM", _clin_sum["mam"])
+        _m[3].metric("Overdue", _clin_sum["overdue"])
+        _m[4].metric("Counselled", _clin_sum["counselled"])
+        _m[5].metric("Resolved", _clin_sum["resolved"])
+        if _clin_sum["blank_pending"]:
+            st.info(
+                "ℹ️ {} children have blank status in the Sheet — "
+                "counted as Pending here (display only). Use "
+                "Admin bulk-verify below for old counselled/"
+                "referred children nobody updated.".format(
+                    _clin_sum["blank_pending"]))
+        if _clin_is_admin and _clin_sum["unassigned"]:
+            st.warning(
+                "⚠️ {} unresolved children have no team "
+                "(institution not in facility_mapping or mapped "
+                "to both teams). Only you see them; fix the "
+                "mapping in Module 17.".format(
+                    _clin_sum["unassigned"]))
+        _clin_queue_all = _clin_queue(
+            _clin_recs, _clin_teams,
+            include_unassigned=_clin_is_admin)
+        _f1, _f2, _f3 = st.columns(3)
+        with _f1:
+            _clin_f_status = st.multiselect(
+                "Status", ["Pending", "Counselled", "Admitted",
+                           "LAMA/Refused"],
+                default=["Pending", "Counselled", "Admitted",
+                         "LAMA/Refused"], key="clin_f_status")
+        with _f2:
+            _clin_f_nutrition = st.multiselect(
+                "SAM / MAM", ["SAM", "MAM"],
+                default=["SAM", "MAM"], key="clin_f_nutrition")
+        with _f3:
+            _clin_f_search = st.text_input(
+                "Search child / institution", key="clin_f_search")
+        _clin_filtered = [
+            r for r in _clin_queue_all
+            if r["current_status"] in _clin_f_status
+            and (r["nutrition"] in _clin_f_nutrition
+                 or r["nutrition"] not in ("SAM", "MAM"))
+            and (_sr_norm_text(_clin_f_search) in
+                 _sr_norm_text(r["name"] + " " + r["institution"])
+                 if _clin_f_search else True)]
+        st.caption("{} children in queue after filters · SAM "
+                   "first, most overdue first".format(
+                       len(_clin_filtered)))
+        _clin_page_size = 50
+        _clin_pages = max(
+            1, -(-len(_clin_filtered) // _clin_page_size))
+        _clin_page = st.number_input(
+            "Page ({} pages)".format(_clin_pages), min_value=1,
+            max_value=_clin_pages, value=1, key="clin_page")
+        _clin_page_rows = _clin_filtered[
+            (_clin_page - 1) * _clin_page_size:
+            _clin_page * _clin_page_size]
+        if _clin_page_rows:
+            st.dataframe(pd.DataFrame([{
+                "Child": r["name"], "SAM/MAM": r["nutrition"],
+                "Institution": r["institution"],
+                "Team": r["team"] or "Unassigned",
+                "Referred": r["date"],
+                "Status": r["current_status"],
+                "Due": r["due"].isoformat() if r["due"] else "—",
+                "Overdue days": r["overdue_days"]
+                if r["overdue_days"] is not None else "—",
+                "MUAC": r["muac"], "Weight": r["weight"],
+                "Duplicate?": "⚠️ check" if r["duplicate"]
+                else "",
+            } for r in _clin_page_rows]),
+                hide_index=True, use_container_width=True)
+        else:
+            st.success("🎉 No children match — queue clear for "
+                       "this filter.")
 
-                # 3. ENSURE REQUIRED COLUMNS EXIST
-                if "Current Status" not in ref_data.columns: ref_data["Current Status"] = "Pending"
-                if "Follow-up Remarks" not in ref_data.columns: ref_data["Follow-up Remarks"] = ""
-                if "Admission Date" not in ref_data.columns: ref_data["Admission Date"] = None
-
-                # 4. 🚨 THE DATE COLUMN FIX 🚨
-                ref_data['Admission Date'] = pd.to_datetime(
-                    ref_data['Admission Date'].astype(str).str.replace('/', '-'), 
-                    dayfirst=True, errors='coerce'
-                ).dt.date
-                ref_data['Admission Date'] = ref_data['Admission Date'].replace({pd.NaT: None})
-
-                # 5. 🚨 THE ACTION BOARD (METRICS)
-                st.markdown("##### 🚨 Live Action Board")
-                m1, m2, m3 = st.columns(3)
-                pending_count = len(ref_data[ref_data['Current Status'] == 'Pending'])
-                counselled_count = len(ref_data[ref_data['Current Status'] == 'Counselled'])
-                resolved_count = len(ref_data[ref_data['Current Status'].isin(['Recovered', 'Discharged'])])
-                
-                m1.error(f"🔴 Pending Action: **{pending_count}**")
-                m2.warning(f"🟡 Counselled/Waiting: **{counselled_count}**")
-                m3.success(f"🟢 Resolved/Recovered: **{resolved_count}**")
-                st.divider()
-
-                # 6. 🎯 THE DUAL-FILTER SYSTEM
-                f1, f2 = st.columns(2)
-                with f1:
-                    aw_col = next((c for c in ref_data.columns if any(k in str(c).upper() for k in ["INSTITUTE", "AW", "CENTER", "ANGANWADI"])), "Anganwadi")
-                    unique_aws = sorted([str(x).strip() for x in ref_data[aw_col].unique() if str(x).strip() != ""])
-                    selected_aw = st.selectbox("🏢 Filter by Anganwadi:", ["All Anganwadis"] + unique_aws)
-                
-                with f2:
-                    if "Status" in ref_data.columns:
-                        unique_nut_statuses = sorted([str(x).strip() for x in ref_data['Status'].unique() if str(x).strip() != ""])
-                        default_nut = [s for s in unique_nut_statuses if s in ["SAM", "MAM"]]
-                        selected_status = st.multiselect("🚦 Filter by SAM/MAM Status:", unique_nut_statuses, default=default_nut)
-                    else:
-                        selected_status = []
-
-                # APPLY FILTERS
-                display_df = ref_data.copy()
-                if selected_aw != "All Anganwadis":
-                    display_df = display_df[display_df[aw_col].astype(str).str.strip() == selected_aw]
-                if selected_status and "Status" in display_df.columns:
-                    display_df = display_df[display_df['Status'].isin(selected_status)]
-
-                # 7. SMART SORT
-                sort_order = {"Pending": 1, "Counselled": 2, "Admitted": 3, "Discharged": 4, "Recovered": 5, "LAMA/Refused": 6}
-                display_df['_sort'] = display_df['Current Status'].map(sort_order).fillna(99)
-                display_df = display_df.sort_values(by='_sort').drop(columns=['_sort'])
-
-                # 8. RENDER THE FOCUSED EDITOR
-                status_list = ["Pending", "Counselled", "Admitted", "Discharged", "Recovered", "LAMA/Refused"]
-                read_only_cols = ["Child Name", "Institute", "Anganwadi", "DOB", "Gender", "Referral Date", "Date", "Height", "Weight", "MUAC", "Status", "Contact"]
-                
-                if display_df.empty:
-                    st.info("No children match your current filters. Great job! 🎉")
+        _clin_can_outcome = _clin_can(current_user, "outcome")
+        if _clin_page_rows and _clin_can_outcome:
+            st.markdown("#### ✅ Record outcome")
+            _clin_labels = {
+                "{} — {} — {} — due {}".format(
+                    r["name"], r["institution"], r["nutrition"],
+                    r["due"].isoformat() if r["due"] else "—"):
+                r for r in _clin_page_rows}
+            _clin_pick = st.selectbox(
+                "Child", list(_clin_labels), key="clin_pick")
+            _clin_rec = _clin_labels[_clin_pick]
+            if current_user.get("preset") != "Pharmacist":
+                st.caption("Contact: {} · DOB: {} · Referred: "
+                           "{} · Remarks: {}".format(
+                               _clin_rec["contact"] or "—",
+                               _clin_rec["dob"] or "—",
+                               _clin_rec["date"],
+                               _clin_rec["remarks"] or "—"))
+            _clin_outcome_options = [
+                o for o in CLIN_OUTCOMES
+                if o != "Death" or _clin_can(current_user,
+                                              "death")]
+            _o1, _o2, _o3 = st.columns(3)
+            with _o1:
+                _clin_outcome = st.selectbox(
+                    "Outcome", _clin_outcome_options,
+                    key="clin_outcome")
+            with _o2:
+                _clin_outcome_date = st.date_input(
+                    "Outcome / contact date", value=_clin_today,
+                    key="clin_outcome_date")
+            with _o3:
+                _clin_adm_date = st.date_input(
+                    "Admission date (if admitted)", value=None,
+                    key="clin_adm_date")
+            _clin_remarks = st.text_input(
+                "Remarks", key="clin_remarks")
+            if st.button("💾 Save outcome", type="primary",
+                         key="clin_save_outcome"):
+                if _clin_outcome == "Death" and not _clin_can(
+                        current_user, "death"):
+                    st.error("🚫 Death outcome is Admin only.")
+                elif not _clin_can(current_user, "outcome",
+                                   _clin_rec.get("team", "")) \
+                        and not _clin_is_admin:
+                    st.error("🚫 Own-team children only.")
                 else:
-                    updated_display_df = st.data_editor(
-                        display_df,
-                        column_config={
-                            "Current Status": st.column_config.SelectboxColumn("Follow-Up Action", options=status_list, width="medium"),
-                            "Admission Date": st.column_config.DateColumn("Adm Date"),
-                            "Follow-up Remarks": st.column_config.TextColumn("Remarks", width="large"),
-                        },
-                        disabled=read_only_cols,
-                        hide_index=True,
-                        use_container_width=True
-                    )
+                    _updates = _clin_outcome_updates(
+                        _clin_rec, _clin_outcome,
+                        _clin_outcome_date, _clin_remarks,
+                        _clin_adm_date)
+                    _saved, _skipped, _skipped_h = \
+                        _clin_save_outcomes(
+                            [(_clin_rec, _updates)],
+                            _clin_outcome)
+                    if _saved:
+                        st.success(
+                            "✅ Outcome saved. Next due: {}".format(
+                                _updates["Due Date"] or "—"))
+                        if _skipped_h:
+                            st.info(
+                                "ℹ️ Columns not in Sheet yet "
+                                "({}) — run Admin setup to "
+                                "store due/contact dates.".format(
+                                    ", ".join(_skipped_h)))
+                        st.rerun()
+                    else:
+                        st.error("⚠️ Row changed since load — "
+                                 "Sync and try again.")
+            with st.expander("Bulk outcome (tick children on "
+                             "this page)"):
+                _clin_bulk_labels = st.multiselect(
+                    "Children", list(_clin_labels),
+                    key="clin_bulk_pick")
+                _b1, _b2 = st.columns(2)
+                with _b1:
+                    _clin_bulk_outcome = st.selectbox(
+                        "Bulk outcome",
+                        [o for o in _clin_outcome_options
+                         if o != "Death"],
+                        key="clin_bulk_outcome")
+                with _b2:
+                    _clin_bulk_date = st.date_input(
+                        "Bulk date", value=_clin_today,
+                        key="clin_bulk_date")
+                _clin_bulk_remarks = st.text_input(
+                    "Bulk remarks", key="clin_bulk_remarks")
+                _clin_bulk_confirm = st.checkbox(
+                    "Confirm bulk outcome for {} children".format(
+                        len(_clin_bulk_labels)),
+                    key="clin_bulk_confirm")
+                if st.button("💾 Save bulk outcome",
+                             disabled=not (
+                                 _clin_bulk_labels
+                                 and _clin_bulk_confirm),
+                             key="clin_bulk_save"):
+                    _pairs = []
+                    for _label in _clin_bulk_labels:
+                        _r = _clin_labels[_label]
+                        _pairs.append((_r, _clin_outcome_updates(
+                            _r, _clin_bulk_outcome,
+                            _clin_bulk_date,
+                            _clin_bulk_remarks)))
+                    _saved, _skipped, _skipped_h = \
+                        _clin_save_outcomes(
+                            _pairs, _clin_bulk_outcome)
+                    st.success("✅ Bulk outcome saved for {} "
+                               "children ({} skipped).".format(
+                                   _saved, _skipped))
+                    st.rerun()
+        elif _clin_page_rows:
+            st.info("ℹ️ Your role can view the queue; outcome "
+                    "entry is MO / ANM / Admin.")
 
-                    # 9. 💾 SAFE MERGE & SAVE LOGIC
-                    if st.button("💾 Save Follow-up Progress", type="primary"):
-                        with st.spinner("Merging your specific updates into the Master Database..."):
-                            ref_data.update(updated_display_df)
-                            
-                            if "Admission Date" in ref_data.columns:
-                                ref_data['Admission Date'] = ref_data['Admission Date'].apply(
-                                    lambda x: x.strftime('%d-%m-%Y') if pd.notnull(x) and hasattr(x, 'strftime') else ""
-                                )
+        if _clin_is_admin:
+            with st.expander("🧹 Admin bulk-verify old pending "
+                             "(checked / counselled / referred)"):
+                st.caption(
+                    "For SAM/MAM children physically checked, "
+                    "counselled and referred to CMTC but never "
+                    "updated in the module. They become "
+                    "Counselled with next due SAM +7 / MAM +14 "
+                    "days from today — recovery/admission is "
+                    "NOT invented.")
+                _clin_cutoff = st.date_input(
+                    "Referred before (cutoff)",
+                    value=_clin_today
+                    - datetime.timedelta(days=14),
+                    key="clin_bulk_cutoff")
+                _clin_preview = _clin_bulk_close_preview(
+                    _clin_recs, _clin_cutoff, _clin_teams,
+                    verify_date=_clin_today)
+                st.write(
+                    "**{} children will become Counselled.** "
+                    "Held: {} recent, {} already have an "
+                    "outcome, {} undated, {} out of scope.".format(
+                        len(_clin_preview["close"]),
+                        _clin_preview["held"]["recent"],
+                        _clin_preview["held"]
+                        ["resolved_or_outcome"],
+                        _clin_preview["held"]["undated"],
+                        _clin_preview["held"]["out_of_scope"]))
+                st.caption("By team: {} · By SAM/MAM: {} · "
+                           "By month: {}".format(
+                               _clin_preview["by_team"],
+                               _clin_preview["by_nutrition"],
+                               _clin_preview["by_month"]))
+                _clin_bulk_ok = st.checkbox(
+                    "Confirm bulk-verify {} children referred "
+                    "before {}".format(
+                        len(_clin_preview["close"]),
+                        _clin_cutoff.isoformat()),
+                    key="clin_bulk_verify_ok")
+                if st.button(
+                        "Bulk-verify old pending",
+                        disabled=not (
+                            _clin_bulk_ok
+                            and _clin_preview["close"]),
+                        key="clin_bulk_verify_run"):
+                    if not _clin_can(current_user, "bulk_close"):
+                        st.error("🚫 Admin only.")
+                    else:
+                        _pairs = [
+                            (r, _clin_bulk_close_updates(
+                                r, _clin_today))
+                            for r in _clin_preview["close"]]
+                        _saved, _skipped, _skipped_h = \
+                            _clin_save_outcomes(
+                                _pairs, "bulk_verify_counselled")
+                        st.success(
+                            "✅ {} children marked Counselled "
+                            "({} skipped). Queue now shows "
+                            "recent + due follow-ups.".format(
+                                _saved, _skipped))
+                        if _skipped_h:
+                            st.info(
+                                "ℹ️ Run Admin setup so due "
+                                "dates are stored ({}).".format(
+                                    ", ".join(_skipped_h)))
+                        st.rerun()
 
-                            raw_data_list = ref_data.values.tolist()
-                            cleaned_list = []
-                            for row in raw_data_list:
-                                clean_row = []
-                                for cell in row:
-                                    if pd.isna(cell): clean_row.append("")
-                                    else:
-                                        str_cell = str(cell).strip()
-                                        clean_row.append("" if str_cell.lower() in ['nan', 'nat', 'none', '<na>'] else str_cell)
-                                cleaned_list.append(clean_row)
+        with st.expander("🔍 Re-screened Normal? (recovery "
+                         "suggestion, confirm manually)"):
+            st.caption(
+                "Loads Anganwadi daily log only when clicked. "
+                "Children in the queue whose latest screening "
+                "after referral is Normal are suggested — "
+                "never auto-closed.")
+            if st.button("Check re-screened Normal",
+                         key="clin_recovered_check"):
+                _values, _error = _clin_load_tab(
+                    "daily_screenings_aw")
+                if _error:
+                    st.error("⚠️ Daily log could not load: "
+                             "{}".format(_error))
+                else:
+                    _frame = pd.DataFrame(
+                        _values[1:], columns=_values[0]) \
+                        if len(_values) > 1 else pd.DataFrame()
+                    _logs = _techo_records(_frame, "Anganwadi")
+                    _latest = {}
+                    for _log in _logs:
+                        if not _log.get("date_obj"):
+                            continue
+                        _key = _cov_child_key(
+                            _log["name"], _log["dob"],
+                            _log["institution"])
+                        if _key not in _latest or \
+                                _log["date_obj"] >= \
+                                _latest[_key]["date_obj"]:
+                            _latest[_key] = _log
+                    _suggestions = []
+                    for _r in _clin_queue_all:
+                        _log = _latest.get(_r["key"])
+                        if _log and _r.get("date_obj") and \
+                                _log["date_obj"] > \
+                                _r["date_obj"] and \
+                                _clin_clean(
+                                    _log.get("status", "")
+                                ).upper() == "NORMAL":
+                            _suggestions.append({
+                                "Child": _r["name"],
+                                "Institution":
+                                    _r["institution"],
+                                "SAM/MAM": _r["nutrition"],
+                                "Referred": _r["date"],
+                                "Re-screened Normal":
+                                    _log["date"],
+                            })
+                    st.session_state["clin_recovered"] = \
+                        _suggestions
+                    _clin_audit(
+                        "clin_recovered_checked",
+                        "suggestions={}".format(
+                            len(_suggestions)))
+            for _row in st.session_state.get(
+                    "clin_recovered", []):
+                st.write("• {} — {} — {} → Normal on {}".format(
+                    _row["Child"], _row["Institution"],
+                    _row["SAM/MAM"],
+                    _row["Re-screened Normal"]))
+            if st.session_state.get("clin_recovered"):
+                st.caption("Confirm each child above with the "
+                           "outcome form (Recovered) after "
+                           "verifying.")
 
-                            data_to_save = [ref_data.columns.values.tolist()] + cleaned_list
-                            sheet_write_with_retry(lambda: spreadsheet.worksheet("cmtc_referral").update(data_to_save), "CMTC referral save")
-                            get_cmtc_data.clear() 
-                            
-                            st.toast("Referral status safely merged and updated!", icon="✅")
-                            import time
-                            time.sleep(0.5)
-                            st.rerun()
+    # ================= IFA =================
+    elif _clin_view.startswith("💊"):
+        _clin_ifa_values, _clin_ifa_error = _clin_load_tab(
+            CLIN_IFA_TAB)
+        if _clin_ifa_error:
+            st.error(
+                "⚠️ IFA inventory tab could not load ({}). "
+                "Admin: run Module 15 setup to create it.".format(
+                    _clin_ifa_error))
+            _clin_ifa_header, _clin_ifa_recs = [], []
+        else:
+            _clin_ifa_header, _clin_ifa_recs = _clin_parse_ifa(
+                _clin_ifa_values, _clin_index)
+        # Roster demand aggregates: loaded only in this view.
+        _aw_frame, _aw_err = load_tab(
+            "aw new data",
+            _sync_generation=_tab_sync_generation("aw new data"))
+        _sch_frame, _sch_err = load_tab(
+            "1240315 ALL STUDENTS NAMES",
+            _sync_generation=_tab_sync_generation(
+                "1240315 ALL STUDENTS NAMES"))
+        _clin_demand = _clin_demand_from_frames(
+            _aw_frame, _sch_frame)
+        _r1, _r2 = st.columns(2)
+        with _r1:
+            _clin_buffer = st.number_input(
+                "Requirement buffer (weeks)", min_value=1,
+                max_value=52, value=CLIN_BUFFER_WEEKS,
+                key="clin_buffer")
+        with _r2:
+            _clin_syrup_norm = st.number_input(
+                "Syrup norm (bottles / child / month, "
+                "assumption)", min_value=0.01, max_value=1.0,
+                value=float(CLIN_SYRUP_BOTTLES_PER_CHILD_MONTH),
+                step=0.01, key="clin_syrup_norm")
+        _clin_board = _clin_ifa_board(
+            _clin_ifa_recs, _clin_demand, _clin_teams,
+            _clin_today, buffer_weeks=_clin_buffer,
+            syrup_norm=_clin_syrup_norm,
+            include_unassigned=_clin_is_admin)
+        _bm = st.columns(6)
+        _bm[0].metric("Institution-levels", len(_clin_board))
+        _bm[1].metric("Stock Out", sum(
+            1 for r in _clin_board
+            if r["status"] == "Stock Out"))
+        _bm[2].metric("Critical", sum(
+            1 for r in _clin_board
+            if r["status"].startswith("Critical")))
+        _bm[3].metric("Low", sum(
+            1 for r in _clin_board
+            if r["status"].startswith("Low")))
+        _bm[4].metric("Expired", sum(
+            1 for r in _clin_board if r["expired"]))
+        _bm[5].metric("Audit overdue >45d", sum(
+            1 for r in _clin_board if r["audit_overdue"]))
+        _bf1, _bf2 = st.columns(2)
+        with _bf1:
+            _clin_board_status = st.multiselect(
+                "Status filter",
+                sorted({r["status"] for r in _clin_board}),
+                default=sorted({r["status"]
+                                for r in _clin_board}),
+                key="clin_board_status")
+        with _bf2:
+            _clin_board_search = st.text_input(
+                "Search institution / PHC",
+                key="clin_board_search")
+        _clin_board_rows = [
+            r for r in _clin_board
+            if r["status"] in _clin_board_status
+            and (_sr_norm_text(_clin_board_search) in
+                 _sr_norm_text(r["institution"] + " "
+                               + r.get("phc", ""))
+                 if _clin_board_search else True)]
+        if _clin_board_rows:
+            st.dataframe(pd.DataFrame([{
+                "Institution": r["institution"],
+                "Level": r["level"], "Team": r["team"] or "—",
+                "PHC": r["phc"], "Stock": r["stock"],
+                "Weeks left": r["weeks_left"],
+                "Status": r["status"],
+                "Requirement": r["requirement"],
+                "Expiry": r["expiry"]
+                + (" ⚠️ expired" if r["expired"]
+                   else " ⚠️ ≤90d" if r["expiry_soon"] else ""),
+                "Last audit": r["audit_date"].isoformat()
+                if r["audit_date"] else "—",
+                "Audit age days": r["audit_age_days"],
+            } for r in _clin_board_rows[:200]]),
+                hide_index=True, use_container_width=True)
+            if len(_clin_board_rows) > 200:
+                st.caption("Showing first 200 — filter to "
+                           "narrow.")
+        else:
+            st.info("No IFA audits yet for this scope. Log the "
+                    "first audit below.")
+        _clin_req_rows = _clin_requirement_rows(_clin_board)
+        if _clin_can(current_user, "requirement") \
+                and _clin_req_rows:
+            st.markdown("#### 📋 Requirement list ({} "
+                        "institution-levels)".format(
+                            len(_clin_req_rows)))
+            _clin_req_excel = _clin_requirement_excel(
+                _clin_req_rows,
+                "IFA Requirement — {} week buffer".format(
+                    _clin_buffer), _clin_today)
+            st.download_button(
+                "⬇️ Download requirement Excel",
+                data=_clin_req_excel,
+                file_name="ifa_requirement_{}.xlsx".format(
+                    _clin_today.isoformat()),
+                mime="application/vnd.openxmlformats-"
+                     "officedocument.spreadsheetml.sheet",
+                key="clin_req_download",
+                on_click=lambda: _clin_audit(
+                    "clin_requirement_downloaded",
+                    "rows={}; buffer_weeks={}".format(
+                        len(_clin_req_rows), _clin_buffer)))
+        elif _clin_can(current_user, "requirement"):
+            st.success("🎉 No requirement — every audited "
+                       "institution covers the buffer.")
+
+        st.divider()
+        st.markdown("#### 📝 Log stock audit")
+        _clin_inst_options = sorted(
+            [rec for rec in _clin_index.values()
+             if rec.get("team") in _clin_teams
+             or (_clin_is_admin and not rec.get("team"))],
+            key=lambda r: (r["category"], r["institution"]))
+        _clin_inst_labels = {
+            "{} ({})".format(r["institution"], r["category"]): r
+            for r in _clin_inst_options}
+        if not _clin_inst_labels:
+            st.warning("No institutions mapped for your team.")
+        else:
+            _clin_inst_pick = st.selectbox(
+                "Institution", list(_clin_inst_labels),
+                key="clin_ifa_inst")
+            _clin_inst = _clin_inst_labels[_clin_inst_pick]
+            _clin_levels = (
+                ["Anganwadi Syrup"]
+                if _clin_inst["category"] == "Anganwadi"
+                else ["School Small IFA (Pink)",
+                      "School Large IFA (Blue)"])
+            _clin_levels = [
+                lv for lv in _clin_levels
+                if _clin_can(
+                    current_user,
+                    "ifa_audit_aw" if "Syrup" in lv
+                    else "ifa_audit_school",
+                    _clin_inst.get("team", ""))]
+            if not _clin_levels:
+                st.info("ℹ️ Your role cannot audit this "
+                        "institution level.")
             else:
-                st.success("🎉 No SAM/MAM referrals currently pending!")
-        
-        except Exception as e:
-            st.error(f"CMTC Logic Error: {e}")
-
-    # ==========================================
-    # --- 2. IFA STOCK TRACKER ---
-    # ==========================================
-    with tab_ifa:
-        st.subheader("💊 IFA Inventory & Projection Engine")
-        ifa_level = st.radio("Select Level:", ["👶 Anganwadi (Syrups)", "🏫 School (Tablets)"], horizontal=True)
-        current_options = aw_list if "Anganwadi" in ifa_level else school_list
-
-        try:
-            try: 
-                inventory_sheet = spreadsheet.worksheet("ifa_inventory")
-            except gspread.exceptions.WorksheetNotFound: 
-                inventory_sheet = spreadsheet.add_worksheet(title="ifa_inventory", rows="1000", cols="10")
-                inventory_sheet.append_row(["Timestamp", "Level", "Institute Name", "Stock Quantity", "Expiry Date", "Status", "Weeks Left (Projection)"])
-            except Exception as conn_err:
-                st.warning(f"Temporary connection glitch: {conn_err}. Retrying usually fixes this.")
-                st.stop()
-                
-            selected_inst = st.selectbox("Select Institute Name:", ["-- Select --"] + current_options)
-
-            # --- 🚀 ADVANCED CALCULATION ENGINE ---
-            small_demand, large_demand = 0, 0
-            
-            if "School" in ifa_level and selected_inst != "-- Select --" and not master_sch_data.empty:
-                sch_col = next((c for c in master_sch_data.columns if any(k in str(c).upper() for k in ["INSTITUTION", "SCHOOL", "NAME"])), master_sch_data.columns[0])
-                school_df = master_sch_data[master_sch_data[sch_col].astype(str).str.strip() == selected_inst]
-                std_col = next((c for c in school_df.columns if any(k in str(c).upper() for k in ['STD', 'CLASS', 'STANDARD', 'ધોરણ'])), None)
-                
-                if std_col:
-                    import re
-                    for val in school_df[std_col].astype(str):
-                        nums = re.findall(r'\d+', val)
-                        if nums:
-                            std = int(nums[0])
-                            if 1 <= std <= 5: small_demand += 1
-                            elif 6 <= std <= 12: large_demand += 1
-                
-                st.info(f"📊 **Auto-Detected Enrollment for {selected_inst}:** {small_demand} students in Stds 1-5 | {large_demand} students in Stds 6-12")
-
-            with st.form("ifa_stock_form", clear_on_submit=False):
-                st.write("### 📝 Log Stock Audit & Projections")
-                import datetime
-                
-                if "Anganwadi" in ifa_level:
-                    c1, c2 = st.columns(2)
-                    with c1: stock_qty = st.number_input("Current Syrup Bottles", min_value=0)
-                    with c2:
-                        expiry_date = st.date_input("Batch Expiry Date")
-                        stock_status = st.selectbox("Stock Status:", ["Sufficient", "Low (<25%)", "Critical (<10%)", "Stock Out"])
-                else:
-                    st.write("#### 🌸 Small IFA (WIFS Junior - Stds 1-5)")
-                    s1, s2, s3 = st.columns(3)
-                    with s1: small_qty = st.number_input("Small IFA Stock (Tablets)", min_value=0)
-                    with s2: small_expiry = st.date_input("Small IFA Expiry", key="s_exp")
-                    with s3: 
-                        small_weeks = round(small_qty / small_demand) if small_demand > 0 else 0
-                        st.metric("Will last for (Weeks):", small_weeks)
-                        small_status = "Stock Out" if small_qty == 0 else "Critical (< 4 Weeks)" if small_weeks < 4 else "Low (< 8 Weeks)" if small_weeks < 8 else "Sufficient"
-                        st.caption(f"Status: **{small_status}**")
-
-                    st.divider()
-                    st.write("#### 🔵 Large IFA (WIFS Senior - Stds 6-12)")
-                    l1, l2, l3 = st.columns(3)
-                    with l1: large_qty = st.number_input("Large IFA Stock (Tablets)", min_value=0)
-                    with l2: large_expiry = st.date_input("Large IFA Expiry", key="l_exp")
-                    with l3:
-                        large_weeks = round(large_qty / large_demand) if large_demand > 0 else 0
-                        st.metric("Will last for (Weeks):", large_weeks)
-                        large_status = "Stock Out" if large_qty == 0 else "Critical (< 4 Weeks)" if large_weeks < 4 else "Low (< 8 Weeks)" if large_weeks < 8 else "Sufficient"
-                        st.caption(f"Status: **{large_status}**")
-
-                if st.form_submit_button("🚀 Submit Inventory Report", type="primary"):
-                    if selected_inst != "-- Select --":
-                        timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-                        
-                        if "Anganwadi" in ifa_level:
-                            inventory_sheet.append_row([timestamp, "Anganwadi (Syrup)", selected_inst, stock_qty, str(expiry_date), stock_status, "N/A"])
-                        else:
-                            updates = []
-                            if small_demand > 0 or small_qty > 0:
-                                updates.append([timestamp, "School (Small IFA/Pink)", selected_inst, small_qty, str(small_expiry), small_status, f"{small_weeks} Weeks"])
-                            if large_demand > 0 or large_qty > 0:
-                                updates.append([timestamp, "School (Large IFA/Blue)", selected_inst, large_qty, str(large_expiry), large_status, f"{large_weeks} Weeks"])
-                            
-                            for row in updates:
-                                inventory_sheet.append_row(row)
-                                import time
-                                time.sleep(0.5) 
-                                
-                        get_ifa_data.clear() 
-                        st.success(f"✅ Advanced Stock Projections for {selected_inst} saved securely!")
+                _clin_latest_pick = [
+                    r for r in _clin_board
+                    if _sr_norm_text(r["institution"]) ==
+                    _sr_norm_text(_clin_inst["institution"])]
+                for _r in _clin_latest_pick:
+                    st.caption(
+                        "Last audit {}: {} stock {}, expiry {}, "
+                        "{}".format(
+                            _r["audit_date"], _r["level"],
+                            _r["stock"], _r["expiry"],
+                            _r["status"]))
+                with st.form("clin_ifa_form"):
+                    _clin_level = st.selectbox(
+                        "Level", _clin_levels,
+                        key="clin_ifa_level")
+                    _i1, _i2, _i3 = st.columns(3)
+                    with _i1:
+                        _clin_stock = st.number_input(
+                            "Stock in hand", min_value=0,
+                            key="clin_ifa_stock")
+                    with _i2:
+                        _clin_expiry = st.date_input(
+                            "Batch expiry date", value=None,
+                            key="clin_ifa_expiry")
+                    with _i3:
+                        _clin_batch = st.text_input(
+                            "Batch no (optional)",
+                            key="clin_ifa_batch")
+                    _clin_ifa_submit = st.form_submit_button(
+                        "🚀 Save stock audit", type="primary")
+                if _clin_ifa_submit:
+                    _action = "ifa_audit_aw" \
+                        if "Syrup" in _clin_level \
+                        else "ifa_audit_school"
+                    if not _clin_can(current_user, _action,
+                                     _clin_inst.get("team", "")):
+                        st.error("🚫 Not allowed for your "
+                                 "role/team.")
+                    elif _clin_expiry is None:
+                        st.error("⚠️ Expiry date is required — "
+                                 "no default is assumed.")
+                    elif _clin_ifa_error:
+                        st.error("⚠️ IFA tab missing — Admin "
+                                 "setup first.")
                     else:
-                        st.warning("Please select a valid Institute Name first.")
+                        _entry = _clin_demand.get(
+                            _sr_norm_text(
+                                _clin_inst["institution"]), {})
+                        _weekly = _clin_weekly_demand(
+                            _clin_level, _entry,
+                            _clin_syrup_norm)
+                        _weeks = round(_clin_stock / _weekly, 1) \
+                            if _weekly > 0 else ""
+                        _status = (
+                            "Stock Out" if _clin_stock <= 0
+                            else "Critical (<4 weeks)"
+                            if _weeks != "" and _weeks < 4
+                            else "Low (<8 weeks)"
+                            if _weeks != "" and _weeks < 8
+                            else "Sufficient" if _weeks != ""
+                            else "Demand unknown")
+                        _values_by_header = {
+                            "Timestamp": datetime.datetime.now(
+                                _AUTH_IST).strftime(
+                                    "%Y-%m-%d %H:%M"),
+                            "Level": _clin_level,
+                            "Institute Name":
+                                _clin_inst["institution"],
+                            "Stock Quantity": _clin_stock,
+                            "Expiry Date":
+                                _clin_expiry.isoformat(),
+                            "Status": _status,
+                            "Weeks Left (Projection)": _weeks,
+                            "Team": _clin_inst.get("team", ""),
+                            "PHC": _clin_inst.get("phc", ""),
+                            "Sub-Centre":
+                                _clin_inst.get("sub_centre", ""),
+                            "Audited By": current_user.get(
+                                "username", ""),
+                            "Batch No": _clin_batch,
+                        }
+                        _header = _clin_ifa_header or \
+                            CLIN_IFA_HEADERS[:7]
+                        _row = [
+                            _values_by_header.get(
+                                next((k for k in
+                                      _values_by_header
+                                      if _sr_norm_text(k) ==
+                                      _sr_norm_text(h)), ""),
+                                "")
+                            for h in _header]
+                        sheet_write_with_retry(
+                            lambda: get_spreadsheet().worksheet(
+                                CLIN_IFA_TAB).append_row(
+                                    _row,
+                                    value_input_option="RAW"),
+                            "IFA audit append")
+                        _clin_load_tab.clear()
+                        _clin_audit(
+                            "clin_ifa_audit_saved",
+                            "level={}; status={}".format(
+                                _clin_level, _status))
+                        st.success(
+                            "✅ Audit saved for {} — {} "
+                            "({} weeks).".format(
+                                _clin_inst["institution"],
+                                _status, _weeks))
+                        st.rerun()
+                _clin_reconfirm = [
+                    r for r in _clin_latest_pick
+                    if r["level"] in _clin_levels]
+                if _clin_reconfirm and st.button(
+                        "↻ Stock unchanged since last audit — "
+                        "re-confirm today",
+                        key="clin_ifa_reconfirm"):
+                    _rows = []
+                    _header = _clin_ifa_header or \
+                        CLIN_IFA_HEADERS[:7]
+                    for _r in _clin_reconfirm:
+                        _vals = {
+                            "Timestamp": datetime.datetime.now(
+                                _AUTH_IST).strftime(
+                                    "%Y-%m-%d %H:%M"),
+                            "Level": _r["level"],
+                            "Institute Name": _r["institution"],
+                            "Stock Quantity": _r["stock"],
+                            "Expiry Date": _r["expiry"],
+                            "Status": _r["status"],
+                            "Weeks Left (Projection)":
+                                _r["weeks_left"],
+                            "Team": _r["team"], "PHC": _r["phc"],
+                            "Sub-Centre": _r["sub_centre"],
+                            "Audited By": current_user.get(
+                                "username", ""),
+                            "Batch No": _r["batch"],
+                        }
+                        _rows.append([
+                            _vals.get(next(
+                                (k for k in _vals
+                                 if _sr_norm_text(k) ==
+                                 _sr_norm_text(h)), ""), "")
+                            for h in _header])
+                    sheet_write_with_retry(
+                        lambda: get_spreadsheet().worksheet(
+                            CLIN_IFA_TAB).append_rows(
+                                _rows, value_input_option="RAW"),
+                        "IFA audit re-confirm")
+                    _clin_load_tab.clear()
+                    _clin_audit("clin_ifa_reconfirmed",
+                                "rows={}".format(len(_rows)))
+                    st.success("✅ Re-confirmed {} level(s).".format(
+                        len(_rows)))
+                    st.rerun()
 
-            st.divider()
-            st.write("### 📊 Recent Inventory Updates")
-            _ifa_df, _load_err = get_ifa_data(_module_sync_generation(menu))
-            _report_load_error("ifa_inventory", "IFA inventory", _load_err)
-            all_inv = _ifa_df.fillna("") 
-            if not all_inv.empty:
-                filter_word = "Anganwadi" if "Anganwadi" in ifa_level else "School"
-                filtered_inv = all_inv[all_inv['Level'].str.contains(filter_word, na=False)].tail(10)
-                st.dataframe(filtered_inv.iloc[::-1], use_container_width=True, hide_index=True)
+    # ================= Visit Report =================
+    elif _clin_view.startswith("🏫"):
+        if not _clin_can(current_user, "visit_pdf"):
+            st.error("🚫 Visit report is MO / Admin only.")
+            st.stop()
+        _clin_inst_options = sorted(
+            [rec for rec in _clin_index.values()
+             if rec.get("team") in _clin_teams
+             or (_clin_is_admin and not rec.get("team"))],
+            key=lambda r: (r["category"], r["institution"]))
+        _clin_inst_labels = {
+            "{} ({})".format(r["institution"], r["category"]): r
+            for r in _clin_inst_options}
+        _v1, _v2 = st.columns(2)
+        with _v1:
+            _clin_visit_pick = st.selectbox(
+                "Institution", list(_clin_inst_labels),
+                key="clin_visit_inst")
+        with _v2:
+            _clin_visit_date = st.date_input(
+                "Visit date", value=_clin_today,
+                key="clin_visit_date")
+        _clin_visit_inst = _clin_inst_labels[_clin_visit_pick]
+        _clin_remarks_visit = st.text_area(
+            "Remarks (વિશેષ નોંધ)", key="clin_visit_remarks")
+        if st.button("📄 Prepare visit report preview",
+                     type="primary", key="clin_visit_prepare"):
+            _category = _clin_visit_inst["category"]
+            _tab = "daily_screenings_aw" \
+                if _category == "Anganwadi" \
+                else "daily_screenings_schools"
+            _values, _error = _clin_load_tab(_tab)
+            if _error:
+                st.error("⚠️ Daily log could not load: "
+                         "{}".format(_error))
+            else:
+                _frame = pd.DataFrame(
+                    _values[1:], columns=_values[0]) \
+                    if len(_values) > 1 else pd.DataFrame()
+                _logs = _techo_records(_frame, _category)
+                _roster_tab = "aw new data" \
+                    if _category == "Anganwadi" \
+                    else "1240315 ALL STUDENTS NAMES"
+                _roster, _rerr = load_tab(
+                    _roster_tab,
+                    _sync_generation=_tab_sync_generation(
+                        _roster_tab))
+                _enrolled, _std_min, _std_max = 0, "", ""
+                if _roster is not None and not _roster.empty:
+                    _inst_col = _cov_find_col(
+                        _roster,
+                        ["awc name", "school", "institution",
+                         "institute"])
+                    if _inst_col:
+                        _mine = _roster[
+                            _roster[_inst_col].astype(str)
+                            .str.strip().str.lower() ==
+                            _clin_visit_inst["institution"]
+                            .strip().lower()]
+                        _enrolled = len(_mine)
+                        _std_col = _cov_find_col(
+                            _mine, ["std", "class", "standard"])
+                        if _std_col and not _mine.empty:
+                            _stds = []
+                            for _val in _mine[_std_col].astype(
+                                    str):
+                                _match = _re.search(r"\d+", _val)
+                                if _match:
+                                    _stds.append(
+                                        int(_match.group()))
+                            if _stds:
+                                _std_min = str(min(_stds))
+                                _std_max = str(max(_stds))
+                _ifa_values, _ifa_err = _clin_load_tab(
+                    CLIN_IFA_TAB)
+                _ifa_latest = {}
+                if not _ifa_err:
+                    _ih, _irecs = _clin_parse_ifa(
+                        _ifa_values, _clin_index)
+                    _board = _clin_ifa_board(
+                        _irecs, {}, _clin_teams, _clin_today,
+                        include_unassigned=_clin_is_admin)
+                    _mine_ifa = [
+                        r for r in _board
+                        if _sr_norm_text(r["institution"]) ==
+                        _sr_norm_text(
+                            _clin_visit_inst["institution"])]
+                    if _mine_ifa:
+                        _ifa_latest = _mine_ifa[0]
+                _pack = _clin_visit_pack(
+                    _logs, _clin_visit_inst["institution"],
+                    _category, _clin_visit_date,
+                    enrolled=_enrolled,
+                    village=_clin_visit_inst.get("village", ""),
+                    std_min=_std_min, std_max=_std_max,
+                    team=_clin_visit_inst.get("team", ""),
+                    ifa_latest=_ifa_latest)
+                st.session_state["clin_visit_pack"] = _pack
+                _clin_audit(
+                    "clin_visit_previewed",
+                    "screened={}; referred={}".format(
+                        _pack["screened"],
+                        _pack["referred_total"]))
+        _pack = st.session_state.get("clin_visit_pack")
+        if _pack:
+            _pm = st.columns(5)
+            _pm[0].metric("Enrolled", _pack["enrolled"])
+            _pm[1].metric("Screened (unique)", _pack["screened"])
+            _pm[2].metric("Present", _pack["present"])
+            _pm[3].metric("Record-based",
+                          _pack["record_based"])
+            _pm[4].metric("Referred", _pack["referred_total"])
+            st.caption(
+                "Source not recorded: {} · Absent excluded: {} "
+                "· DEIC {} · CMTC {} · SDH {} · Hb screened {} "
+                "(normal {}, mild {}, moderate {}, severe {})"
+                .format(
+                    _pack["source_unknown"],
+                    _pack["absent_excluded"],
+                    _pack["referred_deic"],
+                    _pack["referred_cmtc"],
+                    _pack["referred_sdh"],
+                    _pack["hb"]["screened"],
+                    _pack["hb"]["normal"], _pack["hb"]["mild"],
+                    _pack["hb"]["moderate"],
+                    _pack["hb"]["severe"]))
+            if _pack.get("ifa_latest"):
+                st.caption(
+                    "Latest IFA audit: {} stock {} on {} "
+                    "({})".format(
+                        _pack["ifa_latest"].get("level", ""),
+                        _pack["ifa_latest"].get("stock", ""),
+                        _pack["ifa_latest"].get("audit_date", ""),
+                        _pack["ifa_latest"].get("status", "")))
+            _ov1, _ov2, _ov3 = st.columns(3)
+            with _ov1:
+                _clin_phc_override = st.number_input(
+                    "SDH/PHC referred (auto {})".format(
+                        _pack["referred_sdh"]),
+                    min_value=0, value=int(_pack["referred_sdh"]),
+                    key="clin_phc_override")
+            with _ov2:
+                _clin_deic_override = st.number_input(
+                    "DEIC referred (auto {})".format(
+                        _pack["referred_deic"]),
+                    min_value=0,
+                    value=int(_pack["referred_deic"]),
+                    key="clin_deic_override")
+            with _ov3:
+                _clin_ifa_checked = st.checkbox(
+                    "IFA checked during visit", value=True,
+                    key="clin_ifa_checked")
+            _staff = _tour_staff_info(
+                current_user.get("username", ""))
+            _team_label = "Team {}".format(_pack["team"]) \
+                if _pack.get("team") else "Visavadar Block"
+            try:
+                _pdf_bytes = _clin_visit_pdf(
+                    _pack,
+                    staff_name=_staff.get(
+                        "full_name",
+                        current_user.get("full_name", "")),
+                    designation=_staff.get(
+                        "designation",
+                        current_user.get("preset", "")),
+                    team_label=_team_label,
+                    remarks=_clin_remarks_visit,
+                    ifa_checked=_clin_ifa_checked,
+                    phc_ref_override=int(_clin_phc_override),
+                    deic_ref_override=int(_clin_deic_override),
+                    font_path="NotoSansGujarati-Regular.ttf",
+                    sign_path="sign.jpg" if _clin_is_admin
+                    else None,
+                    seal_path="SEAL.jpeg" if _clin_is_admin
+                    else None)
+                st.download_button(
+                    "⬇️ Download Gujarati visit report PDF",
+                    data=_pdf_bytes,
+                    file_name="RBSK_Visit_Report_{}_{}.pdf".format(
+                        _pack["institution"].replace(" ", "_"),
+                        _pack["visit_date"].isoformat()),
+                    mime="application/pdf",
+                    key="clin_visit_download",
+                    on_click=lambda: _clin_audit(
+                        "clin_visit_downloaded",
+                        "screened={}; referred={}".format(
+                            _pack["screened"],
+                            _pack["referred_total"])))
+                if not _clin_is_admin:
+                    st.caption(
+                        "Sign/seal images are Admin-only; sign "
+                        "your printed copy by hand.")
+            except Exception as _e:
+                st.error("PDF generation failed: {}".format(_e))
 
-        except Exception as e:
-            st.error(f"Inventory Error: {e}")
+    # ================= Trends =================
+    elif _clin_view.startswith("📈"):
+        if not _clin_can(current_user, "trends"):
+            st.error("🚫 Trends is MO / Admin only.")
+            st.stop()
+        st.caption("Computed only when clicked — daily entry "
+                   "never pays for this.")
+        if st.button("Compute trends", type="primary",
+                     key="clin_trends_run"):
+            _header, _recs = _clin_load_cmtc()
+            _trends = _clin_trends(
+                _recs, _clin_teams, _clin_today,
+                include_unassigned=_clin_is_admin)
+            st.session_state["clin_trends"] = _trends
+            _ifa_values, _ifa_err = _clin_load_tab(CLIN_IFA_TAB)
+            _stock_out = 0
+            if not _ifa_err:
+                _ih, _irecs = _clin_parse_ifa(
+                    _ifa_values, _clin_index)
+                _board = _clin_ifa_board(
+                    _irecs, {}, _clin_teams, _clin_today,
+                    include_unassigned=_clin_is_admin)
+                _stock_out = sum(
+                    1 for r in _board
+                    if r["status"] in ("Stock Out",
+                                       "Expired stock"))
+            st.session_state["clin_trends_stock_out"] = _stock_out
+            _clin_audit("clin_trends_viewed",
+                        "months={}".format(
+                            len(_trends["months"])))
+        _trends = st.session_state.get("clin_trends")
+        if _trends:
+            if _trends["months"]:
+                st.dataframe(pd.DataFrame(_trends["months"]),
+                             hide_index=True,
+                             use_container_width=True)
+            _tm = st.columns(3)
+            _tm[0].metric(
+                "Median days to admission",
+                _trends["median_days_to_admission"]
+                if _trends["median_days_to_admission"]
+                is not None else "not recorded")
+            _tm[1].metric(
+                "Median days to outcome",
+                _trends["median_days_to_outcome"]
+                if _trends["median_days_to_outcome"]
+                is not None else "not recorded")
+            _tm[2].metric(
+                "IFA stock-out / expired now",
+                st.session_state.get(
+                    "clin_trends_stock_out", 0))
+            st.caption(
+                "Admission dates recorded: {} · Outcome dates "
+                "recorded: {}. Medians stay honest — blank "
+                "dates are never guessed.".format(
+                    _trends["admission_dates_recorded"],
+                    _trends["outcome_dates_recorded"]))
 
 # ==========================================
 # MODULE 17: HIERARCHICAL DATA ANALYSIS
