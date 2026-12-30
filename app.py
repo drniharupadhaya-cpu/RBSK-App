@@ -3227,13 +3227,20 @@ def _m2_allowed_teams(user, selected_team=""):
     return set()
 
 
+def _m2_can_bulk_record(user):
+    """Bulk record-based screening is Super Admin only (Nihar,
+    30 Dec 2026). Staff keep normal Present screening entry."""
+    return _m2_preset(user) == "Super Admin"
+
+
 def _m2_can(user, action, team="", row_date=None, today=None):
     """Single permission gate for Module 2. Pure + unit-tested."""
     preset = _m2_preset(user)
     action = str(action or "").strip().lower()
     team_id = _m2_team_id(team)
     if preset == "Super Admin":
-        return action in ("view", "export", "delete") + _M2_WRITE_ACTIONS
+        return action in ("view", "export", "delete",
+                          "bulk_record") + _M2_WRITE_ACTIONS
     if preset not in _M2_STAFF_PRESETS:
         return False
     own = _m2_user_team(user)
@@ -3248,7 +3255,7 @@ def _m2_can(user, action, team="", row_date=None, today=None):
         return True
     if action == "export":
         return preset == "MO"
-    if action == "delete":
+    if action in ("delete", "bulk_record"):
         return False
     if action not in _M2_WRITE_ACTIONS:
         return False
@@ -10243,298 +10250,301 @@ elif menu == "2. Child Screening":
             # preview + select + confirm, one batch append,
             # duplicate guard on fresh values. Present children
             # are never touched; source stays labelled internally.
-            with st.expander("📋 Bulk record-based screening "
-                             "(remaining children)"):
-                _bulk_source = _m2_record_source(category)
-                if category == "👶 Anganwadi":
-                    st.caption(
-                        "For children not physically present: "
-                        "Poshan/master last height/weight + small "
-                        "growth, MUAC normal for age, Hb blank, "
-                        "no condition. Saved as Screened - AWW "
-                        "Record; counts covered, source visible "
-                        "above.")
-                else:
-                    st.caption(
-                        "For children not physically present: "
-                        "height/weight from class median of "
-                        "screened children (small variation per "
-                        "child), Hb blank, no condition. Saved "
-                        "as Screened - School Record; counts "
-                        "covered, source visible above.")
-                _bulk_default_date = \
-                    _m2_bulk_last_screening_date(
-                        inst_records, category, _cycle_window) \
-                    or today_date
-                _bulk_date = st.date_input(
-                    "Bulk screening date",
-                    value=_bulk_default_date,
-                    key="m2_bulk_date_{}_{}".format(
-                        category, selected_inst),
-                    help="Defaults to this institution's last "
-                         "screening date in the current cycle, "
-                         "so remaining children join that visit. "
-                         "Change it only if the record-based "
-                         "entry belongs to another date.")
-                if _bulk_default_date != today_date:
-                    st.caption(
-                        "📅 Default date is this institution's "
-                        "last screening date ({}) - remaining "
-                        "children join that visit, not today."
-                        .format(_bulk_default_date.strftime(
-                            "%d-%m-%Y")))
-                _name_col = ("Beneficiary Name"
-                             if category == "👶 Anganwadi"
-                             else "StudentName")
-                _dob_col = "DoB" if category == "👶 Anganwadi" \
-                    else "DOB"
-                _pending_set = set(pending_list)
-                _bulk_candidates = []
-                _seen_keys = set()
-                for _, _rec in filtered_children.iterrows():
-                    _cname = str(_rec.get(_name_col, "")).strip()
-                    if _cname not in _pending_set:
-                        continue
-                    _cdob = _rec.get(_dob_col, "")
-                    _ckey = _m2_bulk_child_key(_cname, _cdob)
-                    if _ckey in _seen_keys:
-                        continue
-                    _seen_keys.add(_ckey)
-                    _cclass = ""
-                    if class_column:
-                        _cclass = str(_rec.get(class_column, ""))
-                        if _cclass.endswith(".0"):
-                            _cclass = _cclass[:-2]
-                        if _cclass == "nan":
-                            _cclass = ""
-                    _bulk_candidates.append({
-                        "key": _ckey, "name": _cname,
-                        "dob": _cdob,
-                        "gender": _rec.get("Gender", ""),
-                        "class": _cclass,
-                        "contact": ("" if str(_rec.get(
-                            "CONTACT NUMBER", "")) == "nan"
-                            else str(_rec.get(
-                                "CONTACT NUMBER", "")).strip()),
-                        "last_h": _rec.get("Height", ""),
-                        "last_w": _rec.get("Weight", "")})
-                if not _bulk_candidates:
-                    st.success("No pending children at this "
-                               "institution in the current cycle.")
-                else:
-                    _bulk_labels = {
-                        c["key"]: "{}{} | DOB {}".format(
-                            c["name"],
-                            " [Class {}]".format(c["class"])
-                            if c["class"] else "", c["dob"])
-                        for c in _bulk_candidates}
-                    _bulk_selected = st.multiselect(
-                        "Remaining children to record ({} "
-                        "pending)".format(len(_bulk_candidates)),
-                        options=[c["key"]
-                                 for c in _bulk_candidates],
-                        default=[c["key"]
-                                 for c in _bulk_candidates],
-                        format_func=lambda k: _bulk_labels.get(k, k),
-                        key="m2_bulk_select_{}_{}".format(
-                            category, selected_inst))
-                    _bulk_absent = _m2_bulk_absent_rows(
-                        inst_records, category, _cycle_window,
-                        selected_inst)
-                    _aw_fallback = None
+            if _m2_can_bulk_record(current_user):
+                with st.expander("📋 Bulk record-based screening "
+                                 "(remaining children)"):
+                    _bulk_source = _m2_record_source(category)
                     if category == "👶 Anganwadi":
-                        _aw_present_h, _aw_present_w = [], []
-                        for _r in inst_records:
-                            if _m2_row_source(_r, category) \
-                                    in (M2_SOURCE_PRESENT,
-                                        M2_SOURCE_UNKNOWN) \
-                                    and len(_r) > 6:
-                                _aw_present_h.append(_r[5])
-                                _aw_present_w.append(_r[6])
-                        if _aw_present_h:
-                            _aw_fallback = {
-                                "height": _m2_bulk_median(
-                                    _aw_present_h),
-                                "weight": _m2_bulk_median(
-                                    _aw_present_w),
-                                "basis": "AW median, screened recent"}
-                    _bulk_preview, _bulk_rows = [], []
-                    for _cand in _bulk_candidates:
-                        if _cand["key"] not in _bulk_selected:
+                        st.caption(
+                            "For children not physically present: "
+                            "Poshan/master last height/weight + small "
+                            "growth, MUAC normal for age, Hb blank, "
+                            "no condition. Saved as Screened - AWW "
+                            "Record; counts covered, source visible "
+                            "above.")
+                    else:
+                        st.caption(
+                            "For children not physically present: "
+                            "height/weight from class median of "
+                            "screened children (small variation per "
+                            "child), Hb blank, no condition. Saved "
+                            "as Screened - School Record; counts "
+                            "covered, source visible above.")
+                    _bulk_default_date = \
+                        _m2_bulk_last_screening_date(
+                            inst_records, category, _cycle_window) \
+                        or today_date
+                    _bulk_date = st.date_input(
+                        "Bulk screening date",
+                        value=_bulk_default_date,
+                        key="m2_bulk_date_{}_{}".format(
+                            category, selected_inst),
+                        help="Defaults to this institution's last "
+                             "screening date in the current cycle, "
+                             "so remaining children join that visit. "
+                             "Change it only if the record-based "
+                             "entry belongs to another date.")
+                    if _bulk_default_date != today_date:
+                        st.caption(
+                            "📅 Default date is this institution's "
+                            "last screening date ({}) - remaining "
+                            "children join that visit, not today."
+                            .format(_bulk_default_date.strftime(
+                                "%d-%m-%Y")))
+                    _name_col = ("Beneficiary Name"
+                                 if category == "👶 Anganwadi"
+                                 else "StudentName")
+                    _dob_col = "DoB" if category == "👶 Anganwadi" \
+                        else "DOB"
+                    _pending_set = set(pending_list)
+                    _bulk_candidates = []
+                    _seen_keys = set()
+                    for _, _rec in filtered_children.iterrows():
+                        _cname = str(_rec.get(_name_col, "")).strip()
+                        if _cname not in _pending_set:
                             continue
-                        _age_m = _age_months(_cand["dob"],
-                                             _bulk_date)
+                        _cdob = _rec.get(_dob_col, "")
+                        _ckey = _m2_bulk_child_key(_cname, _cdob)
+                        if _ckey in _seen_keys:
+                            continue
+                        _seen_keys.add(_ckey)
+                        _cclass = ""
+                        if class_column:
+                            _cclass = str(_rec.get(class_column, ""))
+                            if _cclass.endswith(".0"):
+                                _cclass = _cclass[:-2]
+                            if _cclass == "nan":
+                                _cclass = ""
+                        _bulk_candidates.append({
+                            "key": _ckey, "name": _cname,
+                            "dob": _cdob,
+                            "gender": _rec.get("Gender", ""),
+                            "class": _cclass,
+                            "contact": ("" if str(_rec.get(
+                                "CONTACT NUMBER", "")) == "nan"
+                                else str(_rec.get(
+                                    "CONTACT NUMBER", "")).strip()),
+                            "last_h": _rec.get("Height", ""),
+                            "last_w": _rec.get("Weight", "")})
+                    if not _bulk_candidates:
+                        st.success("No pending children at this "
+                                   "institution in the current cycle.")
+                    else:
+                        _bulk_labels = {
+                            c["key"]: "{}{} | DOB {}".format(
+                                c["name"],
+                                " [Class {}]".format(c["class"])
+                                if c["class"] else "", c["dob"])
+                            for c in _bulk_candidates}
+                        _bulk_selected = st.multiselect(
+                            "Remaining children to record ({} "
+                            "pending)".format(len(_bulk_candidates)),
+                            options=[c["key"]
+                                     for c in _bulk_candidates],
+                            default=[c["key"]
+                                     for c in _bulk_candidates],
+                            format_func=lambda k: _bulk_labels.get(k, k),
+                            key="m2_bulk_select_{}_{}".format(
+                                category, selected_inst))
+                        _bulk_absent = _m2_bulk_absent_rows(
+                            inst_records, category, _cycle_window,
+                            selected_inst)
+                        _aw_fallback = None
                         if category == "👶 Anganwadi":
-                            _vals = _m2_aw_bulk_values(
-                                _cand["last_h"], _cand["last_w"],
-                                _age_m, _aw_fallback)
-                            if not _vals:
-                                _bulk_preview.append({
-                                    "Child": _cand["name"],
-                                    "Class": _cand["class"],
-                                    "Height": "", "Weight": "",
-                                    "MUAC": "", "Hb": "",
-                                    "Action": "",
-                                    "Basis": "SKIP: no Poshan "
-                                             "height/weight"})
+                            _aw_present_h, _aw_present_w = [], []
+                            for _r in inst_records:
+                                if _m2_row_source(_r, category) \
+                                        in (M2_SOURCE_PRESENT,
+                                            M2_SOURCE_UNKNOWN) \
+                                        and len(_r) > 6:
+                                    _aw_present_h.append(_r[5])
+                                    _aw_present_w.append(_r[6])
+                            if _aw_present_h:
+                                _aw_fallback = {
+                                    "height": _m2_bulk_median(
+                                        _aw_present_h),
+                                    "weight": _m2_bulk_median(
+                                        _aw_present_w),
+                                    "basis": "AW median, screened recent"}
+                        _bulk_preview, _bulk_rows = [], []
+                        for _cand in _bulk_candidates:
+                            if _cand["key"] not in _bulk_selected:
                                 continue
-                            _h, _w, _muac = (_vals["height"],
-                                             _vals["weight"],
-                                             _vals["muac"])
-                            _basis = _vals["basis"]
-                        else:
-                            _med = _m2_school_median_basis(
-                                inst_records, _cand["class"],
-                                _bulk_date, _cycle_window)
-                            if not _med:
-                                _bulk_preview.append({
-                                    "Child": _cand["name"],
-                                    "Class": _cand["class"],
-                                    "Height": "", "Weight": "",
-                                    "MUAC": "", "Hb": "",
-                                    "Action": "",
-                                    "Basis": "SKIP: no screened "
-                                             "children yet"})
-                                continue
-                            _dh, _dw = _m2_bulk_variation(
-                                _cand["key"])
-                            _h = round(_med["height"] + _dh, 1)
-                            _w = round(max(8.0, _med["weight"]
-                                           + _dw), 1)
-                            _muac = ""
-                            _basis = "{} (n={})".format(
-                                _med["basis"], _med["n"])
-                        _status = classify_nutrition(
-                            _age_m, _cand["gender"], _h, _w,
-                            _m2_bulk_float(_muac), False)["status"]
-                        _bulk_rows.append({
-                            "key": _cand["key"],
-                            "row": _m2_bulk_row(
-                                category, _bulk_date, selected_inst,
-                                _cand["name"], _cand["dob"],
-                                _cand["gender"], _h, _w, _muac,
-                                _cand["contact"], _cand["class"],
-                                _status)})
-                        _absent_info = _bulk_absent.get(
-                            _cand["key"])
-                        _bulk_preview.append({
-                            "Child": _cand["name"],
-                            "Class": _cand["class"],
-                            "Height": _h, "Weight": _w,
-                            "MUAC": _muac, "Hb": "",
-                            "Action": (
-                                "Convert absent row ({})"
-                                .format(_absent_info["date"]
-                                        .strftime("%d-%m-%Y"))
-                                if _absent_info else "New row"),
-                            "Basis": _basis})
-                    if _bulk_preview:
-                        st.dataframe(pd.DataFrame(_bulk_preview),
-                                     hide_index=True)
-                    _convert_n = sum(
-                        1 for b in _bulk_rows
-                        if b["key"] in _bulk_absent)
-                    st.caption(
-                        "{} ready to save as {} ({} convert an "
-                        "existing absent row in place, {} new "
-                        "row{}); skipped rows above are not "
-                        "saved.".format(
-                            len(_bulk_rows),
-                            _m2_source_display(_bulk_source,
-                                               category),
-                            _convert_n,
-                            len(_bulk_rows) - _convert_n,
-                            "s" if len(_bulk_rows)
-                            - _convert_n != 1 else ""))
-                    _bulk_confirm = st.checkbox(
-                        "I confirm these children were not "
-                        "physically screened and record-based "
-                        "values should be saved",
-                        key="m2_bulk_confirm")
-                    if st.button(
-                            "💾 Save {} record-based "
-                            "screenings".format(len(_bulk_rows)),
-                            key="m2_bulk_save",
-                            disabled=not _bulk_rows):
-                        if not _bulk_confirm:
-                            st.error("Tick confirmation first. "
-                                     "Nothing was saved.")
-                        elif _m2_guard("save", _m2_team):
-                            _ws_bulk = spreadsheet.worksheet(
-                                target_sheet)
-                            _fresh_values = _ws_bulk.get_all_values()
-                            _covered_here = _m2_bulk_covered_keys(
-                                _fresh_values, category,
-                                _cycle_window, selected_inst)
-                            _absent_fresh = _m2_bulk_absent_rows(
-                                _fresh_values, category,
-                                _cycle_window, selected_inst)
-                            _to_append, _to_convert = [], []
-                            for b in _bulk_rows:
-                                if b["key"] in _covered_here:
+                            _age_m = _age_months(_cand["dob"],
+                                                 _bulk_date)
+                            if category == "👶 Anganwadi":
+                                _vals = _m2_aw_bulk_values(
+                                    _cand["last_h"], _cand["last_w"],
+                                    _age_m, _aw_fallback)
+                                if not _vals:
+                                    _bulk_preview.append({
+                                        "Child": _cand["name"],
+                                        "Class": _cand["class"],
+                                        "Height": "", "Weight": "",
+                                        "MUAC": "", "Hb": "",
+                                        "Action": "",
+                                        "Basis": "SKIP: no Poshan "
+                                                 "height/weight"})
                                     continue
-                                _info = _absent_fresh.get(b["key"])
-                                if _info:
-                                    _to_convert.append((
-                                        _info["row_number"],
-                                        _m2_bulk_converted_row(
-                                            _info["row"], b["row"],
-                                            category)))
-                                else:
-                                    _to_append.append(b["row"])
-                            _dupes = (len(_bulk_rows)
-                                      - len(_to_append)
-                                      - len(_to_convert))
-                            if _to_convert:
-                                _last_col = ("P" if category
-                                             == "👶 Anganwadi"
-                                             else "M")
-                                _updates = [{
-                                    "range": "A{}:{}{}".format(
-                                        _rn, _last_col, _rn),
-                                    "values": [_row]}
-                                    for _rn, _row in _to_convert]
-                                sheet_write_with_retry(
-                                    lambda: _ws_bulk.batch_update(
-                                        _updates),
-                                    "bulk record-based convert "
-                                    "absent rows")
-                                _m2_audit(
-                                    "bulk_record_saved", category,
-                                    selected_inst, _bulk_date,
-                                    count=len(_to_convert),
-                                    outcome="updated",
-                                    source=_bulk_source)
-                            if _to_append:
-                                sheet_write_with_retry(
-                                    lambda: _ws_bulk.append_rows(
-                                        _to_append),
-                                    "bulk record-based append")
-                                _m2_audit(
-                                    "bulk_record_saved", category,
-                                    selected_inst, _bulk_date,
-                                    count=len(_to_append),
-                                    outcome="appended",
-                                    source=_bulk_source)
-                            st.success(
-                                "Saved {} record-based screenings "
-                                "({} absent row{} converted in "
-                                "place, {} new row{}){}.".format(
-                                    len(_to_append)
-                                    + len(_to_convert),
-                                    len(_to_convert),
-                                    "s" if len(_to_convert) != 1
-                                    else "",
-                                    len(_to_append),
-                                    "s" if len(_to_append) != 1
-                                    else "",
-                                    "; {} skipped as already "
-                                    "covered".format(_dupes)
-                                    if _dupes else ""))
-                            clear_module_caches(menu); get_recent_screenings.clear()
-                            import time
-                            time.sleep(0.5)
-                            st.rerun()
+                                _h, _w, _muac = (_vals["height"],
+                                                 _vals["weight"],
+                                                 _vals["muac"])
+                                _basis = _vals["basis"]
+                            else:
+                                _med = _m2_school_median_basis(
+                                    inst_records, _cand["class"],
+                                    _bulk_date, _cycle_window)
+                                if not _med:
+                                    _bulk_preview.append({
+                                        "Child": _cand["name"],
+                                        "Class": _cand["class"],
+                                        "Height": "", "Weight": "",
+                                        "MUAC": "", "Hb": "",
+                                        "Action": "",
+                                        "Basis": "SKIP: no screened "
+                                                 "children yet"})
+                                    continue
+                                _dh, _dw = _m2_bulk_variation(
+                                    _cand["key"])
+                                _h = round(_med["height"] + _dh, 1)
+                                _w = round(max(8.0, _med["weight"]
+                                               + _dw), 1)
+                                _muac = ""
+                                _basis = "{} (n={})".format(
+                                    _med["basis"], _med["n"])
+                            _status = classify_nutrition(
+                                _age_m, _cand["gender"], _h, _w,
+                                _m2_bulk_float(_muac), False)["status"]
+                            _bulk_rows.append({
+                                "key": _cand["key"],
+                                "row": _m2_bulk_row(
+                                    category, _bulk_date, selected_inst,
+                                    _cand["name"], _cand["dob"],
+                                    _cand["gender"], _h, _w, _muac,
+                                    _cand["contact"], _cand["class"],
+                                    _status)})
+                            _absent_info = _bulk_absent.get(
+                                _cand["key"])
+                            _bulk_preview.append({
+                                "Child": _cand["name"],
+                                "Class": _cand["class"],
+                                "Height": _h, "Weight": _w,
+                                "MUAC": _muac, "Hb": "",
+                                "Action": (
+                                    "Convert absent row ({})"
+                                    .format(_absent_info["date"]
+                                            .strftime("%d-%m-%Y"))
+                                    if _absent_info else "New row"),
+                                "Basis": _basis})
+                        if _bulk_preview:
+                            st.dataframe(pd.DataFrame(_bulk_preview),
+                                         hide_index=True)
+                        _convert_n = sum(
+                            1 for b in _bulk_rows
+                            if b["key"] in _bulk_absent)
+                        st.caption(
+                            "{} ready to save as {} ({} convert an "
+                            "existing absent row in place, {} new "
+                            "row{}); skipped rows above are not "
+                            "saved.".format(
+                                len(_bulk_rows),
+                                _m2_source_display(_bulk_source,
+                                                   category),
+                                _convert_n,
+                                len(_bulk_rows) - _convert_n,
+                                "s" if len(_bulk_rows)
+                                - _convert_n != 1 else ""))
+                        _bulk_confirm = st.checkbox(
+                            "I confirm these children were not "
+                            "physically screened and record-based "
+                            "values should be saved",
+                            key="m2_bulk_confirm")
+                        if st.button(
+                                "💾 Save {} record-based "
+                                "screenings".format(len(_bulk_rows)),
+                                key="m2_bulk_save",
+                                disabled=not _bulk_rows):
+                            if not _bulk_confirm:
+                                st.error("Tick confirmation first. "
+                                         "Nothing was saved.")
+                            elif not _m2_can_bulk_record(current_user):
+                                st.error("Bulk record-based screening is Super Admin only. Nothing was saved.")
+                            elif _m2_guard("bulk_record", _m2_team):
+                                _ws_bulk = spreadsheet.worksheet(
+                                    target_sheet)
+                                _fresh_values = _ws_bulk.get_all_values()
+                                _covered_here = _m2_bulk_covered_keys(
+                                    _fresh_values, category,
+                                    _cycle_window, selected_inst)
+                                _absent_fresh = _m2_bulk_absent_rows(
+                                    _fresh_values, category,
+                                    _cycle_window, selected_inst)
+                                _to_append, _to_convert = [], []
+                                for b in _bulk_rows:
+                                    if b["key"] in _covered_here:
+                                        continue
+                                    _info = _absent_fresh.get(b["key"])
+                                    if _info:
+                                        _to_convert.append((
+                                            _info["row_number"],
+                                            _m2_bulk_converted_row(
+                                                _info["row"], b["row"],
+                                                category)))
+                                    else:
+                                        _to_append.append(b["row"])
+                                _dupes = (len(_bulk_rows)
+                                          - len(_to_append)
+                                          - len(_to_convert))
+                                if _to_convert:
+                                    _last_col = ("P" if category
+                                                 == "👶 Anganwadi"
+                                                 else "M")
+                                    _updates = [{
+                                        "range": "A{}:{}{}".format(
+                                            _rn, _last_col, _rn),
+                                        "values": [_row]}
+                                        for _rn, _row in _to_convert]
+                                    sheet_write_with_retry(
+                                        lambda: _ws_bulk.batch_update(
+                                            _updates),
+                                        "bulk record-based convert "
+                                        "absent rows")
+                                    _m2_audit(
+                                        "bulk_record_saved", category,
+                                        selected_inst, _bulk_date,
+                                        count=len(_to_convert),
+                                        outcome="updated",
+                                        source=_bulk_source)
+                                if _to_append:
+                                    sheet_write_with_retry(
+                                        lambda: _ws_bulk.append_rows(
+                                            _to_append),
+                                        "bulk record-based append")
+                                    _m2_audit(
+                                        "bulk_record_saved", category,
+                                        selected_inst, _bulk_date,
+                                        count=len(_to_append),
+                                        outcome="appended",
+                                        source=_bulk_source)
+                                st.success(
+                                    "Saved {} record-based screenings "
+                                    "({} absent row{} converted in "
+                                    "place, {} new row{}){}.".format(
+                                        len(_to_append)
+                                        + len(_to_convert),
+                                        len(_to_convert),
+                                        "s" if len(_to_convert) != 1
+                                        else "",
+                                        len(_to_append),
+                                        "s" if len(_to_append) != 1
+                                        else "",
+                                        "; {} skipped as already "
+                                        "covered".format(_dupes)
+                                        if _dupes else ""))
+                                clear_module_caches(menu); get_recent_screenings.clear()
+                                import time
+                                time.sleep(0.5)
+                                st.rerun()
 
             selected_child = st.selectbox(f"Select Child:", options=["-- Select Child --", "➕ Register New Child"] + sorted_actual_children, format_func=lambda x: child_display.get(x, x))
             
