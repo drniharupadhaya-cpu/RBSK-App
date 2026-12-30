@@ -10124,9 +10124,11 @@ def _clin_visit_pack(records, institution, category, visit_date,
                      enrolled=0, village="", std_min="",
                      std_max="", team="", ifa_latest=None):
     """One pack dict for preview + Gujarati PDF (identical
-    numbers). Unique children, Present vs record-based honest
-    split, Hb via classify_anemia, conditions via canonical
-    map, referrals via locked pathway (_fac_condition_action:
+    numbers). Total screened (unique covered children) only --
+    no Present vs record-based bifurcation is shown to the
+    school/Anganwadi (Nihar, 31 Dec 2026); whatever number was
+    screened is the number reported. Hb via classify_anemia,
+    conditions via canonical map, referrals via locked pathway (_fac_condition_action:
     mild/moderate anaemia IFA, refractive spectacles, worms
     albendazole -- none referred; SAM CMTC; defect/delay DEIC;
     rest SDH)."""
@@ -10135,13 +10137,11 @@ def _clin_visit_pack(records, institution, category, visit_date,
             == _sr_norm_text(institution)
             and r.get("date_obj") == visit_date]
     by_child = {}
-    absent = 0
     source_rank = {M2_SOURCE_PRESENT: 3, M2_SOURCE_UNKNOWN: 2,
                    M2_SOURCE_AWW: 1, M2_SOURCE_SCHOOL: 1}
     for rec in rows:
         source = rec.get("source", M2_SOURCE_UNKNOWN)
         if source in (M2_SOURCE_ABSENT, M2_SOURCE_PREVIOUS):
-            absent += 1
             continue
         key = _cov_child_key(rec.get("name", ""),
                              rec.get("dob", ""), institution)
@@ -10150,12 +10150,6 @@ def _clin_visit_pack(records, institution, category, visit_date,
                 >= source_rank.get(current.get("source", ""), 0):
             by_child[key] = rec
     children = list(by_child.values())
-    present = sum(1 for r in children
-                  if r.get("source") == M2_SOURCE_PRESENT)
-    record_based = sum(1 for r in children
-                       if r.get("source") in M2_RECORD_SOURCES)
-    unknown = sum(1 for r in children
-                  if r.get("source") == M2_SOURCE_UNKNOWN)
     hb = {"screened": 0, "normal": 0, "mild": 0, "moderate": 0,
           "severe": 0, "not_done": 0}
     condition_children = {}
@@ -10218,9 +10212,7 @@ def _clin_visit_pack(records, institution, category, visit_date,
         "visit_date": visit_date, "village": village,
         "enrolled": int(enrolled or 0),
         "std_min": std_min, "std_max": std_max, "team": team,
-        "screened": len(children), "present": present,
-        "record_based": record_based, "source_unknown": unknown,
-        "absent_excluded": absent, "hb": hb,
+        "screened": len(children), "hb": hb,
         "birth_defects": _bucket(
             lambda c: c.startswith("[Defect]")),
         "deficiency": _bucket(
@@ -10259,7 +10251,8 @@ def _clin_visit_pdf(pack, staff_name="", designation="",
                     seal_path=None):
     """Official Gujarati visit report PDF bytes. HarfBuzz
     shaping (Module 1 diary pattern), wrapped text inside the
-    ruled lines, honest Present/record split, pathway referral
+    ruled lines, total screened only (no Present/record
+    bifurcation), pathway referral
     counts (manual override labelled), no hardcoded MHT-1.
     Sign/seal images only when caller passes them (Admin)."""
     from fpdf import FPDF
@@ -10319,14 +10312,6 @@ def _clin_visit_pdf(pack, staff_name="", designation="",
             team_label or pack.get("team", ""), village_part,
             pack["institution"], inst_word, std_text,
             pack["enrolled"], pack["screened"])
-    if pack["record_based"]:
-        intro += (
-            " તેમાંથી હાજર {} બાળકોની તપાસ સ્થળ પર કરવામાં આવી "
-            "હતી અને {} બાળકોની વિગત રેકોર્ડ મુજબ લેવામાં આવી "
-            "હતી.").format(pack["present"], pack["record_based"])
-    elif pack["present"]:
-        intro += " હાજર {} બાળકોની તપાસ સ્થળ પર કરવામાં " \
-                 "આવી હતી.".format(pack["present"])
     intro += " જેમાંથી ૪D તપાસ મુજબ મળેલ બાળકોની સંખ્યા " \
              "નીચે મુજબ છે:"
     _text(11, intro, align="J", height=17)
@@ -17937,20 +17922,14 @@ elif menu == CLIN_MENU:
                         _pack["referred_total"]))
         _pack = st.session_state.get("clin_visit_pack")
         if _pack:
-            _pm = st.columns(5)
+            _pm = st.columns(3)
             _pm[0].metric("Enrolled", _pack["enrolled"])
-            _pm[1].metric("Screened (unique)", _pack["screened"])
-            _pm[2].metric("Present", _pack["present"])
-            _pm[3].metric("Record-based",
-                          _pack["record_based"])
-            _pm[4].metric("Referred", _pack["referred_total"])
+            _pm[1].metric("Total screened", _pack["screened"])
+            _pm[2].metric("Referred", _pack["referred_total"])
             st.caption(
-                "Source not recorded: {} · Absent excluded: {} "
-                "· DEIC {} · CMTC {} · SDH {} · Hb screened {} "
+                "DEIC {} · CMTC {} · SDH {} · Hb screened {} "
                 "(normal {}, mild {}, moderate {}, severe {})"
                 .format(
-                    _pack["source_unknown"],
-                    _pack["absent_excluded"],
                     _pack["referred_deic"],
                     _pack["referred_cmtc"],
                     _pack["referred_sdh"],
