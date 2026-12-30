@@ -5779,6 +5779,74 @@ def _techo_done_cells(records, status_col_by_sheet):
     return cells
 
 
+def _techo_bulk_close_preview(records, cutoff, category="All",
+                              team="All", include_manual=True):
+    """Preview bulk-closing old TECHO backlog before a cutoff.
+
+    Selected = covered Pending rows screened strictly before
+    cutoff. Recent (>= cutoff), undated, out-of-scope and (when
+    include_manual is False) manual-worklist rows stay Pending.
+    Pure preview: no Sheet write. Caller must show counts and
+    get explicit admin confirmation before marking Done.
+    """
+    if cutoff is None:
+        raise ValueError("cutoff date is required")
+    pending = [r for r in records or [] if _techo_is_pending(r)]
+    selected, held = [], []
+    held_reasons = {"recent": 0, "undated": 0, "manual": 0,
+                    "out_of_scope": 0}
+    for rec in pending:
+        if category not in ("All", "", None) \
+                and rec.get("category") != category:
+            held.append(rec); held_reasons["out_of_scope"] += 1
+            continue
+        rec_team = rec.get("team") or "Unassigned"
+        if team not in ("All", "", None) and rec_team != team:
+            held.append(rec); held_reasons["out_of_scope"] += 1
+            continue
+        if rec.get("date_obj") is None:
+            held.append(rec); held_reasons["undated"] += 1
+            continue
+        if rec["date_obj"] >= cutoff:
+            held.append(rec); held_reasons["recent"] += 1
+            continue
+        if not include_manual and _techo_manual_reason(rec):
+            held.append(rec); held_reasons["manual"] += 1
+            continue
+        selected.append(rec)
+
+    def _count(rows, key_fn):
+        out = {}
+        for r in rows:
+            key = key_fn(r) or "Unassigned"
+            out[key] = out.get(key, 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+    return {
+        "cutoff": cutoff,
+        "selected": selected,
+        "selected_count": len(selected),
+        "pending_before": len(pending),
+        "remaining_pending": held,
+        "remaining_count": len(held),
+        "held_reasons": held_reasons,
+        "manual_in_selected": sum(
+            1 for r in selected if _techo_manual_reason(r)),
+        "by_category": _count(selected, lambda r: r.get("category")),
+        "by_team": _count(selected, lambda r: r.get("team")),
+        "by_group": _count(selected, lambda r: r.get("group")),
+        "by_source": _count(selected, lambda r: r.get("source")),
+        "by_month": dict(sorted(_count(
+            selected,
+            lambda r: r["date_obj"].strftime("%Y-%m")).items())),
+        "by_institution": _count(
+            selected,
+            lambda r: "{} ({})".format(r["institution"],
+                                       r["category"])),
+    }
+
+
+
 # ==========================================
 # MODULE 17 STEP 2: FACILITY ASSESSMENT & NQAS READINESS
 # Scope = facility_mapping tab (source of truth for PHC /
@@ -15228,10 +15296,14 @@ elif menu == TECHO_MENU:
                         "Sheet..."):
             for _sheet_name, _sheet_cells in _by_sheet.items():
                 _ws = spreadsheet.worksheet(_sheet_name)
-                sheet_write_with_retry(
-                    lambda ws=_ws, cells=_sheet_cells:
-                    ws.update_cells(cells),
-                    "TECHO status update")
+                # Chunked: bulk close can be thousands of cells;
+                # one giant update risks timeout/resource limits.
+                for _start in range(0, len(_sheet_cells), 500):
+                    _chunk = _sheet_cells[_start:_start + 500]
+                    sheet_write_with_retry(
+                        lambda ws=_ws, cells=_chunk:
+                        ws.update_cells(cells),
+                        "TECHO status update")
         _techo_audit("techo_done_marked", count=len(_cells),
                      route=route, institution=institution)
         get_daily_logs.clear()
@@ -15416,12 +15488,127 @@ elif menu == TECHO_MENU:
     elif _techo_view == "🔄 Completion Sync":
         _sync_route = st.radio(
             "Route:",
-            ["Automation log / done-list upload",
+            ["Bulk close old backlog (before cutoff)",
+             "Automation log / done-list upload",
              "TECHO export reconciliation (phonetic)",
              "Manual mark Done"],
             horizontal=True, key="techo_sync_route")
 
-        if _sync_route == "Automation log / done-list upload":
+        if _sync_route == "Bulk close old backlog (before cutoff)":
+            st.warning(
+                "Use this once to clear the old bookkeeping "
+                "backlog: children already entered in TECHO but "
+                "still showing Pending here because nobody marked "
+                "them Done. Only screening dates BEFORE the "
+                "cutoff close; recent pending stays pending.")
+            _bc1, _bc2, _bc3 = st.columns(3)
+            _bc_cutoff = _bc1.date_input(
+                "Close Pending screened before:",
+                value=datetime.date.today()
+                - datetime.timedelta(days=14),
+                key="techo_bulk_cutoff",
+                help="Default keeps the last 15 days (including "
+                     "today) pending.")
+            _bc_category = _bc2.selectbox(
+                "Category:", ["All", "School", "Anganwadi"],
+                key="techo_bulk_category")
+            _bc_team = _bc3.selectbox(
+                "Team:", ["All", "1240315", "1240309",
+                          "Unassigned"],
+                key="techo_bulk_team")
+            _bc_manual = st.checkbox(
+                "Include manual-worklist children (other "
+                "conditions / Anganwadi conditions / age <6 "
+                "months) in the bulk close",
+                value=True, key="techo_bulk_manual",
+                help="Untick to keep manual-entry children "
+                     "pending even if old.")
+            _bc = _techo_bulk_close_preview(
+                _techo_records_all, _bc_cutoff,
+                category=_bc_category, team=_bc_team,
+                include_manual=_bc_manual)
+            _bm1, _bm2, _bm3, _bm4 = st.columns(4)
+            _bm1.metric("Will close (Done)",
+                        _bc["selected_count"])
+            _bm2.metric("Pending remaining",
+                        _bc["remaining_count"])
+            _bm3.metric("Recent kept pending",
+                        _bc["held_reasons"]["recent"])
+            _bm4.metric("Manual in close",
+                        _bc["manual_in_selected"])
+            st.caption(
+                "Preview only - nothing written yet. Held "
+                "pending: recent {}, undated {}, manual {}, "
+                "out of scope {}. Undated rows are never "
+                "bulk-closed.".format(
+                    _bc["held_reasons"]["recent"],
+                    _bc["held_reasons"]["undated"],
+                    _bc["held_reasons"]["manual"],
+                    _bc["held_reasons"]["out_of_scope"]))
+            if _bc["selected_count"]:
+                _bl, _br = st.columns(2)
+                with _bl:
+                    st.subheader("Closing by month")
+                    st.dataframe(pd.DataFrame(
+                        [{"Month": k, "Closing": v}
+                         for k, v in _bc["by_month"].items()]),
+                        hide_index=True,
+                        use_container_width=True)
+                    st.subheader("Closing by category / team")
+                    st.dataframe(pd.DataFrame(
+                        [{"Category": k, "Closing": v}
+                         for k, v in
+                         _bc["by_category"].items()]),
+                        hide_index=True,
+                        use_container_width=True)
+                    st.dataframe(pd.DataFrame(
+                        [{"Team": k, "Closing": v}
+                         for k, v in _bc["by_team"].items()]),
+                        hide_index=True,
+                        use_container_width=True)
+                with _br:
+                    st.subheader("Closing by group / source")
+                    st.dataframe(pd.DataFrame(
+                        [{"Group": k, "Closing": v}
+                         for k, v in _bc["by_group"].items()]),
+                        hide_index=True,
+                        use_container_width=True)
+                    st.dataframe(pd.DataFrame(
+                        [{"Source": k, "Closing": v}
+                         for k, v in _bc["by_source"].items()]),
+                        hide_index=True,
+                        use_container_width=True)
+                st.subheader(
+                    "Institutions closing (highest first)")
+                st.dataframe(pd.DataFrame(
+                    [{"Institution": k, "Closing": v}
+                     for k, v in list(
+                         _bc["by_institution"].items())[:100]]),
+                    hide_index=True, use_container_width=True)
+                _bc_confirm = st.checkbox(
+                    "I confirm TECHO entry for these {} "
+                    "children (screened before {}) is already "
+                    "completed, and only recent / held pending "
+                    "should remain.".format(
+                        _bc["selected_count"],
+                        _bc_cutoff.strftime("%d-%m-%Y")),
+                    key="techo_bulk_confirm")
+                if st.button(
+                        "🚀 Bulk close {} as Done".format(
+                            _bc["selected_count"]),
+                        type="primary",
+                        disabled=not _bc_confirm,
+                        key="techo_bulk_close_btn"):
+                    _techo_mark_done(
+                        _bc["selected"],
+                        route="bulk_close_before_{}".format(
+                            _bc_cutoff.isoformat()))
+            else:
+                st.success(
+                    "Nothing to bulk-close before this cutoff "
+                    "in the selected scope.")
+
+        elif _sync_route == "Automation log / done-list upload":
             st.info("Upload the automation run log or a done-list "
                     "CSV/Excel (screening_id, or child name + DOB "
                     "+ institution). Preview first, then confirm. "
