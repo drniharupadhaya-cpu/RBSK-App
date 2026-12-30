@@ -6612,21 +6612,17 @@ def _nb_clean(value):
 
 def _nb_can(user, action):
     """Module 5 access, enforced in code. Super Admin all; MO own
-    team incl. audited line list + reports; ANM own-team entry/due;
-    THO aggregate only (preset does not open Module 5 today);
-    Pharmacist/CMTC/Viewer none."""
+    team entry/due/telephonic; ANM own-team entry/due/telephonic
+    only; reports/import/setup/line-list/legacy Super Admin only;
+    THO/Pharmacist/CMTC/Viewer none."""
     preset = str((user or {}).get("preset", "")).strip()
     action = str(action or "").strip().lower()
     if preset == "Super Admin":
-        return action in ("view", "entry", "import", "setup",
-                          "line_list", "reports", "legacy_download")
-    if preset == "MO":
-        return action in ("view", "entry", "import", "line_list",
-                          "reports", "legacy_download")
-    if preset == "ANM":
-        return action in ("view", "entry")
-    if preset == "THO":
-        return action in ("view", "reports")
+        return action in ("view", "entry", "due", "telephonic",
+                          "import", "setup", "line_list", "reports",
+                          "legacy_download")
+    if preset in ("MO", "ANM"):
+        return action in ("view", "entry", "due", "telephonic")
     return False
 
 
@@ -7055,9 +7051,24 @@ def _nb_ensure_tabs():
         if tab not in titles:
             ws = sheet.add_worksheet(title=tab, rows=rows,
                                      cols=len(fields))
+            created.append(tab)
+        else:
+            ws = sheet.worksheet(tab)
+        header = ws.row_values(1)
+        if [str(h).strip() for h in header] != list(fields):
+            if any(str(h).strip() for h in header):
+                raise RuntimeError(
+                    "{} exists with different headers; not "
+                    "overwritten".format(tab))
             ws.update(range_name="A1", values=[fields],
                       value_input_option="RAW")
-            created.append(tab)
+            if tab not in created:
+                created.append(tab + " (header repaired)")
+        # Read-back verification: setup must never look like a no-op.
+        verified = [str(h).strip() for h in ws.row_values(1)]
+        if verified != list(fields):
+            raise RuntimeError(
+                "{} header verification failed".format(tab))
     return created
 
 
@@ -10136,6 +10147,9 @@ elif menu == "5. HBNC Newborn Visit":
         NB_CONTACTS_TAB,
         _sync_generation=_tab_sync_generation(NB_CONTACTS_TAB))
     _nb_tabs_missing = bool(_nb_reg_err or _nb_con_err)
+    _nb_flash = st.session_state.pop("nb_setup_flash", "")
+    if _nb_flash:
+        st.success(_nb_flash)
     if _nb_tabs_missing:
         st.warning(
             "⚠️ Newborn registry tabs are not set up yet "
@@ -10145,16 +10159,27 @@ elif menu == "5. HBNC Newborn Visit":
             _nb_setup_confirm = st.checkbox(
                 "I have a master Sheet backup; create the three "
                 "newborn tabs", key="nb_setup_confirm")
+            if not _nb_setup_confirm:
+                st.caption("Tick the backup confirmation above to "
+                           "enable the setup button.")
             if st.button("🛠️ Create newborn registry tabs",
+                         key="nb_setup_btn",
                          disabled=not _nb_setup_confirm):
                 try:
                     _created = _nb_ensure_tabs()
                     _auth_audit("newborn_tabs_setup", menu,
                                 "created={}".format(
                                     ",".join(_created) or "none"))
-                    st.success("Created: {}".format(
-                        ", ".join(_created) or "already present"))
+                    # load_tab cache is shared across sessions and
+                    # caches the missing-tab error; generation bump
+                    # alone can collide. Clear it explicitly.
+                    load_tab.clear()
                     clear_module_caches(menu)
+                    st.session_state["nb_setup_flash"] = (
+                        "✅ Newborn tabs ready: {}. Entry, Due and "
+                        "Telephonic views are now open.".format(
+                            ", ".join(_created)
+                            or "already present, headers verified"))
                     st.rerun()
                 except Exception as _e:
                     st.error("Setup failed: {}".format(_e))
@@ -10173,12 +10198,21 @@ elif menu == "5. HBNC Newborn Visit":
     _nb_visible = [r for r in _nb_registry
                    if _m2_team_id(r.get("team", "")) in _nb_teams
                    or not _m2_team_id(r.get("team", ""))]
+    _nb_views = []
+    if _nb_can(_nb_user, "due"):
+        _nb_views.append("🎯 Due & High-Risk")
+    if _nb_can(_nb_user, "entry"):
+        _nb_views.append("📝 Newborn Entry")
+    if _nb_can(_nb_user, "telephonic"):
+        _nb_views.append("📞 Telephonic Queue")
+    if _nb_can(_nb_user, "import"):
+        _nb_views.append("⬆️ Import Live Births")
+    if _nb_can(_nb_user, "reports"):
+        _nb_views.append("📊 Reports: Atal Sneh + Form I/II")
+    if _nb_can(_nb_user, "legacy_download"):
+        _nb_views.append("🗂️ Legacy Records")
     _nb_view = st.radio(
-        "View",
-        ["🎯 Due & High-Risk", "📝 Newborn Entry",
-         "📞 Telephonic Queue", "⬆️ Import Live Births",
-         "📊 Reports: Atal Sneh + Form I/II", "🗂️ Legacy Records"],
-        horizontal=True, key="nb_view")
+        "View", _nb_views, horizontal=True, key="nb_view")
 
     if _nb_view == "🎯 Due & High-Risk":
         _today = datetime.date.today()
@@ -10511,7 +10545,7 @@ elif menu == "5. HBNC Newborn Visit":
     elif _nb_view == "⬆️ Import Live Births":
         if not _nb_can(_nb_user, "import") or _nb_tabs_missing:
             st.info("Import needs registry tabs set up and an "
-                    "MO/Admin role.")
+                    "Super Admin role.")
         else:
             _upload = st.file_uploader(
                 "Live-birth list (CSV or Excel, ~15 days)",
@@ -10611,7 +10645,7 @@ elif menu == "5. HBNC Newborn Visit":
 
     elif _nb_view == "📊 Reports: Atal Sneh + Form I/II":
         if not _nb_can(_nb_user, "reports"):
-            st.info("Reports are MO/Admin only.")
+            st.info("Reports are Super Admin only.")
         else:
             st.markdown("#### 🍼 Atal Sneh fortnight (Visavadar)")
             _today = datetime.date.today()
