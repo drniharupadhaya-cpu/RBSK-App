@@ -6748,7 +6748,8 @@ def _nb_village_geo(mapping_records, village):
 
 
 _NB_IMPORT_ALIASES = {
-    "techo_id": ("techo id", "techo_id", "techoid", "techo+ id"),
+    "techo_id": ("techo id", "techo_id", "techoid", "techo+ id",
+                "unique health id", "unique health id (techo)"),
     "mcts_id": ("mcts id", "mcts_id", "e-mamta id", "emamta id",
                 "mcts/e-mamta id"),
     "child_name": ("child name", "child_name", "baby name", "name"),
@@ -6758,7 +6759,8 @@ _NB_IMPORT_ALIASES = {
                        "phone", "mobile number"),
     "dob": ("dob", "date of birth", "birth date", "delivery date"),
     "gender": ("gender", "sex"),
-    "village": ("village", "village name", "location"),
+    "village": ("village", "village name"),
+    "location": ("location",),
     "delivery_point": ("delivery point", "facility", "hospital",
                        "place of delivery"),
     "facility_type": ("facility type", "facility_type"),
@@ -6769,6 +6771,266 @@ _NB_IMPORT_ALIASES = {
     "primary_defect": ("defect", "birth defect", "disease/defect",
                        "primary defect"),
 }
+
+
+def _nb_extract_import_rows(frame):
+    """TECHO Member Details exports carry title rows above the real
+    header (Date/Location/From-To, blank, then S.N./Name/Unique
+    Health ID/Gender/Date of Birth/Location). Reading row 1 as the
+    header makes every DOB 'invalid'. Scan the first 10 rows for a
+    header containing a DOB column and a name column; fall back to
+    row 1 for plain CSVs. Frame must be read with header=None."""
+    if frame is None or getattr(frame, "empty", True):
+        return []
+    rows = frame.fillna("").astype(str).values.tolist()
+    header_idx = 0
+    for idx, row in enumerate(rows[:10]):
+        cells = [_nb_clean(c).lower() for c in row]
+        if any(c in ("date of birth", "dob", "birth date")
+               for c in cells) and any(
+                   "name" in c for c in cells):
+            header_idx = idx
+            break
+    headers = [_nb_clean(c) or "col{}".format(i)
+               for i, c in enumerate(rows[header_idx])]
+    out = []
+    for row in rows[header_idx + 1:]:
+        if not any(_nb_clean(c) for c in row):
+            continue
+        out.append({headers[i]: row[i] if i < len(row) else ""
+                    for i in range(len(headers))})
+    return out
+
+
+def _nb_location_parts(location):
+    """TECHO hierarchy: State > Region > District > Taluka > PHC >
+    Sub-centre > Village > Area. Returns (village, sub, phc)."""
+    parts = [_nb_clean(x) for x in str(location or "").split(">")
+             if _nb_clean(x)]
+    if len(parts) >= 8:
+        return parts[-2], parts[-3], parts[-4]
+    if len(parts) == 7:
+        return parts[-1], parts[-2], parts[-3]
+    if parts:
+        return parts[-1], "", ""
+    return "", "", ""
+
+
+def _nb_defect_map(text):
+    """Legacy free-text disease/defect -> Atal Sneh category."""
+    t = _nb_clean(text).lower()
+    if not t or t in ("none", "nil", "normal", "no", "-"):
+        return "None", ""
+    rules = (
+        ("neural tube", "Neural Tube Defect"),
+        ("spina", "Neural Tube Defect"),
+        ("down", "Down Syndrome"),
+        ("cleft", "Cleft Lip & Palate"),
+        ("club", "Clubfoot"), ("ctev", "Clubfoot"),
+        ("hip", "Developmental Dysplasia of Hip"),
+        ("ddh", "Developmental Dysplasia of Hip"),
+        ("cataract", "Congenital Cataract"),
+        ("deaf", "Congenital Deafness"),
+        ("hearing", "Congenital Deafness"),
+        ("heart", "Congenital Heart Disease"),
+        ("chd", "Congenital Heart Disease"),
+        ("rop", "Retinopathy of Prematurity"),
+        ("retinopathy", "Retinopathy of Prematurity"),
+    )
+    for key, label in rules:
+        if key in t:
+            return label, _nb_clean(text)
+    return "Other congenital defect", _nb_clean(text)
+
+
+def _nb_legacy_id(prefix, key):
+    import hashlib as _hashlib
+    return "{}-{}".format(prefix, _hashlib.sha1(
+        str(key).encode("utf-8")).hexdigest()[:10].upper())
+
+
+def _nb_legacy_migration_preview(physical, telephonic, registry,
+                                 contacts, mapping_records=()):
+    """Merge legacy physical + telephonic rows into registry +
+    contacts, deduped against each other and the existing
+    registry. Pure preview: returns (new_registry, new_contacts,
+    stats). Deterministic IDs make a rerun idempotent. Legacy
+    physical live-vs-register was never recorded, so the contact
+    remarks say so; telephonic completed rows become telephonic
+    contacts, pending rows become queue-only registry entries."""
+    stats = {"physical_rows": len(physical or []),
+             "telephonic_rows": len(telephonic or []),
+             "new_registry": 0, "merged_duplicates": 0,
+             "already_in_registry": 0, "physical_contacts": 0,
+             "telephonic_contacts": 0, "pending_queue": 0,
+             "invalid": 0, "unassigned_team": 0, "with_defect": 0}
+    existing = {}
+    for rec in registry or []:
+        key = _nb_dedupe_key(rec)
+        if key:
+            existing[key] = rec
+    contact_keys = {
+        (_nb_clean(c.get("registry_id")), _nb_clean(c.get("source")),
+         _nb_clean(c.get("contact_date")))
+        for c in contacts or []}
+    planned = {}
+    new_registry, new_contacts = [], []
+
+    def _get(raw, *names):
+        lowered = {_nb_clean(k).lower(): _nb_clean(v)
+                   for k, v in dict(raw).items()}
+        for name in names:
+            if lowered.get(name):
+                return lowered[name]
+        return ""
+
+    def _base_rec(raw, kind):
+        child = _get(raw, "child name", "child's name", "baby name",
+                     "name")
+        mother = _get(raw, "mother name", "mother", "parent name",
+                      "parent's name", "parent")
+        if child.lower().startswith("b/o"):
+            mother = mother or _nb_clean(child[3:])
+            child = ""
+        village = _get(raw, "village", "village name")
+        sub = phc = ""
+        location = _get(raw, "location")
+        if location and ">" in location:
+            lv, ls, lp = _nb_location_parts(location)
+            village = village or lv
+            sub, phc = ls, lp
+        dob = _rep_parse_date(_get(
+            raw, "dob", "date of birth", "birth date"))
+        point = _get(raw, "delivery point", "facility", "hospital",
+                     "place of delivery")
+        ftype = _get(raw, "facility type")
+        if not ftype:
+            low = point.lower()
+            ftype = ("SDH" if "sdh" in low or "sub district" in low
+                     else "CHC" if "chc" in low
+                     else "PHC" if "chc/phc" in low or "phc" in low
+                     else "Home" if "home" in low
+                     else "Private" if point else "Other")
+        defect, other = _nb_defect_map(_get(
+            raw, "disease/defect", "disease / defect identified?",
+            "disease", "defect", "birth defect"))
+        rec = {
+            "techo_id": _get(raw, "techo id", "unique health id"),
+            "mcts_id": _get(raw, "mcts id", "e-mamta id"),
+            "child_name": child, "mother_name": mother,
+            "father_name": _get(raw, "father name", "father"),
+            "contact_number": _get(raw, "contact number", "contact",
+                                   "mobile", "mobile number"),
+            "dob": dob.isoformat() if dob else "",
+            "gender": {"male": "Male", "female": "Female"}.get(
+                _rep_gender(_get(raw, "gender", "sex")),
+                _get(raw, "gender", "sex") or "Unknown"),
+            "village": village, "sub_centre": sub, "phc": phc,
+            "delivery_point": point, "facility_type": ftype,
+            "sector": _nb_sector(ftype),
+            "delivery_type": _get(raw, "delivery type"),
+            "live_birth": "Live birth",
+            "birth_weight_kg": _get(raw, "birth weight (kg)",
+                                    "birth weight", "weight"),
+            "primary_defect": defect, "other_defect": other,
+            "status": "Alive", "import_batch": "LEGACY-MIGRATION",
+        }
+        gsub, gphc, gteam = _nb_village_geo(mapping_records, village)
+        rec["sub_centre"] = rec["sub_centre"] or gsub
+        rec["phc"] = rec["phc"] or gphc
+        rec["team"] = gteam
+        rec["high_risk"], rec["risk_reasons"] = _nb_risk(rec)
+        return rec
+
+    def _ensure(raw, kind):
+        rec = _base_rec(raw, kind)
+        if not rec["dob"] or not (rec["child_name"]
+                                  or rec["mother_name"]):
+            stats["invalid"] += 1
+            return None
+        key = _nb_dedupe_key(rec)
+        if not key:
+            stats["invalid"] += 1
+            return None
+        if key in existing:
+            stats["already_in_registry"] += 1
+            return existing[key]
+        if key in planned:
+            stats["merged_duplicates"] += 1
+            base = planned[key]
+            for field, value in rec.items():
+                if value and not _nb_clean(base.get(field)):
+                    base[field] = value
+            base["high_risk"], base["risk_reasons"] = _nb_risk(base)
+            return base
+        rec["registry_id"] = _nb_legacy_id("NB", "legacy|" + key)
+        planned[key] = rec
+        new_registry.append(rec)
+        return rec
+
+    def _add_contact(rec, contact):
+        ckey = (_nb_clean(rec.get("registry_id")),
+                contact["source"], contact["contact_date"])
+        if ckey in contact_keys:
+            return False
+        contact_keys.add(ckey)
+        contact["contact_id"] = _nb_legacy_id(
+            "NBC", "|".join(ckey))
+        contact["registry_id"] = rec.get("registry_id", "")
+        contact["techo_id"] = rec.get("techo_id", "")
+        contact["team"] = rec.get("team", "")
+        new_contacts.append(contact)
+        return True
+
+    for raw in physical or []:
+        rec = _ensure(raw, "physical")
+        if rec is None:
+            continue
+        visit = _rep_parse_date(_get(
+            raw, "visit date", "date of visit", "date")) or \
+            _rep_parse_date(rec.get("dob"))
+        source = ("Screened live in field"
+                  if _nb_clean(rec.get("facility_type")) == "Home"
+                  else "Screened live at delivery point")
+        if _add_contact(rec, {
+                "contact_date": visit.isoformat() if visit else "",
+                "source": source, "staff": "Legacy physical",
+                "defect_found": rec.get("primary_defect", ""),
+                "remarks": "Legacy physical record; live vs "
+                           "register not recorded. " + _get(
+                               raw, "observations",
+                               "clinical observations"),
+                "created_by": "legacy-migration"}):
+            stats["physical_contacts"] += 1
+    for raw in telephonic or []:
+        rec = _ensure(raw, "telephonic")
+        if rec is None:
+            continue
+        status = _get(raw, "call status", "call outcome").lower()
+        if "complet" in status:
+            when = _rep_parse_date(_get(raw, "last update")) or \
+                _rep_parse_date(rec.get("dob"))
+            if _add_contact(rec, {
+                    "contact_date": when.isoformat() if when else "",
+                    "source": "Telephonic via health worker",
+                    "staff": "Legacy telephonic",
+                    "call_outcome": "Completed",
+                    "remarks": "Legacy telephonic; call date from "
+                               "Last Update (bulk-stamped, "
+                               "approximate). " + _get(
+                                   raw, "staff remarks", "remarks"),
+                    "created_by": "legacy-migration"}):
+                stats["telephonic_contacts"] += 1
+        else:
+            stats["pending_queue"] += 1
+    stats["new_registry"] = len(new_registry)
+    stats["unassigned_team"] = sum(
+        1 for r in new_registry if not _m2_team_id(r.get("team", "")))
+    stats["with_defect"] = sum(
+        1 for r in new_registry
+        if _nb_clean(r.get("primary_defect")) not in ("", "None"))
+    return new_registry, new_contacts, stats
+
 
 
 def _nb_import_preview(rows, registry, mapping_records=()):
@@ -6788,6 +7050,16 @@ def _nb_import_preview(rows, registry, mapping_records=()):
                 if lowered.get(alias):
                     rec[field] = lowered[alias]
                     break
+        if _nb_clean(rec.get("child_name")).lower().startswith("b/o"):
+            rec["mother_name"] = rec.get("mother_name") or _nb_clean(
+                rec["child_name"][3:])
+            rec["child_name"] = ""
+        rec.setdefault("mother_name", "")
+        if rec.get("location") and ">" in rec["location"]:
+            _lv, _ls, _lp = _nb_location_parts(rec["location"])
+            rec["village"] = rec.get("village") or _lv
+            rec.setdefault("sub_centre", _ls)
+            rec.setdefault("phc", _lp)
         dob = _rep_parse_date(rec.get("dob"))
         if not dob:
             invalid.append((rec, "DOB missing/unparseable"))
@@ -6812,8 +7084,8 @@ def _nb_import_preview(rows, registry, mapping_records=()):
             rec["live_birth"] = "Live birth"
         sub, phc, team = _nb_village_geo(mapping_records,
                                          rec.get("village"))
-        rec.setdefault("sub_centre", sub)
-        rec.setdefault("phc", phc)
+        rec["sub_centre"] = rec.get("sub_centre") or sub
+        rec["phc"] = rec.get("phc") or phc
         if not _m2_team_id(rec.get("team", "")):
             rec["team"] = team
         else:
@@ -10553,13 +10825,15 @@ elif menu == "5. HBNC Newborn Visit":
             if _upload is not None:
                 try:
                     if _upload.name.lower().endswith(".csv"):
-                        _frame = pd.read_csv(_upload, dtype=str)
+                        _frame = pd.read_csv(_upload, dtype=str,
+                                             header=None)
                     else:
-                        _frame = pd.read_excel(_upload, dtype=str)
-                    _frame = _frame.fillna("")
+                        _frame = pd.read_excel(_upload, dtype=str,
+                                               header=None)
+                    _import_rows = _nb_extract_import_rows(_frame)
+                    _frame = pd.DataFrame(_import_rows)
                     _new, _dups, _invalid = _nb_import_preview(
-                        _frame.to_dict("records"), _nb_registry,
-                        _nb_mapping)
+                        _import_rows, _nb_registry, _nb_mapping)
                     st.markdown(
                         "**{} rows: {} new · {} duplicate · {} "
                         "invalid**".format(len(_frame), len(_new),
@@ -10775,8 +11049,101 @@ elif menu == "5. HBNC Newborn Visit":
         st.info(
             "Old physical (hbnc_screenings) and telephonic "
             "(hbnc_telephonic) lists are preserved read-only here. "
-            "New entry goes to the registry; migration of legacy "
-            "rows is a separate approved step with dedupe.")
+            "Migrate them into the registry below so Due, "
+            "Telephonic and Reports populate from the full year; "
+            "legacy tabs themselves are never changed.")
+        _leg_frames = {}
+        for _tab in ("hbnc_screenings", "hbnc_telephonic"):
+            _f, _e = load_tab(
+                _tab, _sync_generation=_tab_sync_generation(_tab))
+            _leg_frames[_tab] = [] if _e else _f.fillna(
+                "").to_dict("records")
+        _mig_new, _mig_contacts, _mig_stats = \
+            _nb_legacy_migration_preview(
+                _leg_frames["hbnc_screenings"],
+                _leg_frames["hbnc_telephonic"],
+                _nb_registry, _nb_contacts, _nb_mapping)
+        st.markdown("#### ♻️ Legacy migration preview")
+        st.dataframe(pd.DataFrame([{
+            "Physical rows": _mig_stats["physical_rows"],
+            "Telephonic rows": _mig_stats["telephonic_rows"],
+            "New registry": _mig_stats["new_registry"],
+            "Merged duplicates": _mig_stats["merged_duplicates"],
+            "Already in registry":
+                _mig_stats["already_in_registry"],
+            "Physical contacts": _mig_stats["physical_contacts"],
+            "Telephonic contacts":
+                _mig_stats["telephonic_contacts"],
+            "Pending queue": _mig_stats["pending_queue"],
+            "Invalid": _mig_stats["invalid"],
+            "Unassigned team": _mig_stats["unassigned_team"],
+            "With defect": _mig_stats["with_defect"],
+        }]), use_container_width=True, hide_index=True)
+        st.caption(
+            "Dedupe by Techo ID, then name+DOB+village, across "
+            "physical, telephonic and the existing registry. "
+            "Completed calls become telephonic contacts; pending "
+            "rows join the Telephonic Queue. Legacy physical "
+            "live-vs-register was not recorded and is labelled "
+            "in remarks. Rerunning is safe: already-migrated "
+            "children are skipped.")
+        if _nb_can(_nb_user, "setup") and not _nb_tabs_missing:
+            _mig_confirm = st.checkbox(
+                "I have a master Sheet backup; migrate {} new "
+                "newborns and {} contacts".format(
+                    len(_mig_new), len(_mig_contacts)),
+                key="nb_migrate_confirm")
+            if st.button("♻️ Migrate legacy data into registry",
+                         key="nb_migrate_btn",
+                         disabled=not _mig_confirm or
+                         not (_mig_new or _mig_contacts)):
+                try:
+                    _now = _auth_now_str()
+                    if _mig_new:
+                        _rows_out = []
+                        for _rec in _mig_new:
+                            _rec = dict(_rec)
+                            _rec["created_at"] = _now
+                            _rec["created_by"] = _nb_user.get(
+                                "username", "")
+                            _rec["updated_at"] = _now
+                            _rec["updated_by"] = _nb_user.get(
+                                "username", "")
+                            _rows_out.append(_nb_row_values(
+                                NB_REGISTRY_FIELDS, _rec))
+                        sheet_write_with_retry(
+                            lambda: spreadsheet.worksheet(
+                                NB_REGISTRY_TAB).append_rows(
+                                _rows_out, value_input_option="RAW"),
+                            "legacy migration registry")
+                    if _mig_contacts:
+                        _crows = []
+                        for _con in _mig_contacts:
+                            _con = dict(_con)
+                            _con["created_at"] = _now
+                            _crows.append(_nb_row_values(
+                                NB_CONTACT_FIELDS, _con))
+                        sheet_write_with_retry(
+                            lambda: spreadsheet.worksheet(
+                                NB_CONTACTS_TAB).append_rows(
+                                _crows, value_input_option="RAW"),
+                            "legacy migration contacts")
+                    _auth_audit(
+                        "newborn_legacy_migrated", menu,
+                        "new={} contacts={} merged={} invalid={}"
+                        .format(len(_mig_new), len(_mig_contacts),
+                                _mig_stats["merged_duplicates"],
+                                _mig_stats["invalid"]))
+                    st.session_state["nb_setup_flash"] = (
+                        "✅ Legacy migration done: {} newborns, "
+                        "{} contacts. Due, Telephonic and Reports "
+                        "now include the legacy year.".format(
+                            len(_mig_new), len(_mig_contacts)))
+                    load_tab.clear()
+                    clear_module_caches(menu)
+                    st.rerun()
+                except Exception as _e:
+                    st.error("Migration failed: {}".format(_e))
         for _tab, _label in (("hbnc_screenings", "Physical"),
                              ("hbnc_telephonic", "Telephonic")):
             _frame, _err = load_tab(
