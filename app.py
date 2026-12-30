@@ -6730,6 +6730,112 @@ def _nb_next_due(rec, contacts, today=None):
     return None, "HBNC complete (42d)"
 
 
+def _nb_visible_registry(registry, user, teams):
+    """Team-correct visibility. Staff see ONLY their own team
+    (blank-team/unassigned rows are Super Admin's to assign, not
+    dumped on every ANM). Super Admin sees chosen team(s) plus
+    unassigned so nothing is hidden from him."""
+    preset = str((user or {}).get("preset", "")).strip()
+    out = []
+    for rec in registry or []:
+        team = _m2_team_id(rec.get("team", ""))
+        if team and team in teams:
+            out.append(rec)
+        elif not team and preset == "Super Admin":
+            out.append(rec)
+    return out
+
+
+def _nb_telephonic_pending(rec, contacts):
+    """Pending = alive, no completed telephonic call and no live
+    field/delivery-point contact yet. Imported live-birth rows
+    (no contacts at all) are pending by definition."""
+    if _nb_clean(rec.get("status")).lower() in (
+            "death", "migrated", "lost to follow-up"):
+        return False
+    for c in contacts or []:
+        if _nb_clean(c.get("call_outcome")) == "Completed":
+            return False
+        if _nb_clean(c.get("source")) in (
+                "Screened live in field",
+                "Screened live at delivery point"):
+            return False
+    return True
+
+
+def _nb_due_rows(registry, contacts, today=None, actionable_only=True):
+    """Due rows sorted referral/high-risk/overdue first. Actionable
+    = overdue, due today, due within 3 days, high-risk or referral
+    pending -- the ANM's working list, not the whole registry."""
+    today = today or datetime.date.today()
+    grouped = _nb_contacts_by_registry(contacts)
+    rows = []
+    for rec in registry or []:
+        child = grouped.get(_nb_clean(rec.get("registry_id")), [])
+        due, label = _nb_next_due(rec, child, today)
+        referral = any(
+            _nb_clean(c.get("referral_facility")) and not
+            _nb_clean(c.get("referral_completed_date"))
+            for c in child)
+        high = _nb_clean(rec.get("high_risk")) == "Yes"
+        # Overdue older than 45 days = legacy/missed backlog, kept
+        # in "All newborns" so it cannot flood the daily list;
+        # high-risk/referral always actionable whatever the age.
+        actionable = bool(
+            referral or high or
+            (due is not None and
+             today - datetime.timedelta(days=45) <= due
+             <= today + datetime.timedelta(days=3)))
+        if actionable_only and not actionable:
+            continue
+        rows.append({
+            "rec": rec, "due": due, "label": label,
+            "referral_pending": referral, "high_risk": high,
+            "actionable": actionable,
+            "_sort": (0 if referral else 1, 0 if high else 1,
+                      str(due or "9999-12-31")),
+        })
+    rows.sort(key=lambda r: r["_sort"])
+    for r in rows:
+        r.pop("_sort", None)
+    return rows
+
+
+def _nb_search_registry(registry, query="", limit=20):
+    """Search mother/child/village/Techo/contact; newest DOB first.
+    Empty query returns the most recent `limit` (never the whole
+    registry in a dropdown)."""
+    q = _sr_norm_text(query)
+    hits = []
+    for rec in registry or []:
+        if q:
+            hay = _sr_norm_text(" ".join(str(rec.get(k, "")) for k in (
+                "child_name", "mother_name", "village", "techo_id",
+                "mcts_id", "contact_number", "registry_id")))
+            if q not in hay:
+                continue
+        hits.append(rec)
+    hits.sort(key=lambda r: str(r.get("dob", "")), reverse=True)
+    return hits[:max(1, int(limit or 20))]
+
+
+def _nb_team_counts(records):
+    counts = {"1240309": 0, "1240315": 0, "Unassigned": 0}
+    for rec in records or []:
+        team = _m2_team_id(rec.get("team", ""))
+        counts[team or "Unassigned"] += 1
+    return counts
+
+
+def _nb_child_label(rec):
+    name = (_nb_clean(rec.get("child_name")) or
+            "B/o " + _nb_clean(rec.get("mother_name")))
+    return "{} · {} · DOB {}".format(
+        name, _nb_clean(rec.get("village")) or "-",
+        _nb_clean(rec.get("dob")) or "-")
+
+
+
 def _nb_village_geo(mapping_records, village):
     """Village -> (sub_centre, phc, team) from facility_mapping.
     Majority value wins; blank when village unmapped."""
@@ -7033,7 +7139,7 @@ def _nb_legacy_migration_preview(physical, telephonic, registry,
 
 
 
-def _nb_import_preview(rows, registry, mapping_records=()):
+def _nb_import_preview(rows, registry, mapping_records=(), team_override=""):
     """Classify live-birth import rows: new / duplicate / invalid.
     Pure: returns (prepared_new, duplicates, invalid) with reasons.
     Dedupe by Techo ID, then MCTS, then name+DOB+village, against
@@ -7086,7 +7192,9 @@ def _nb_import_preview(rows, registry, mapping_records=()):
                                          rec.get("village"))
         rec["sub_centre"] = rec.get("sub_centre") or sub
         rec["phc"] = rec.get("phc") or phc
-        if not _m2_team_id(rec.get("team", "")):
+        if _m2_team_id(team_override):
+            rec["team"] = _m2_team_id(team_override)
+        elif not _m2_team_id(rec.get("team", "")):
             rec["team"] = team
         else:
             rec["team"] = _m2_team_id(rec["team"])
@@ -10467,9 +10575,96 @@ elif menu == "5. HBNC Newborn Visit":
         if _nb_team_choice == "Both teams":
             _nb_team_choice = ""
     _nb_teams = _nb_allowed_teams(_nb_user, _nb_team_choice)
-    _nb_visible = [r for r in _nb_registry
-                   if _m2_team_id(r.get("team", "")) in _nb_teams
-                   or not _m2_team_id(r.get("team", ""))]
+    _nb_visible = _nb_visible_registry(_nb_registry, _nb_user, _nb_teams)
+    if str(_nb_user.get("preset", "")) in ("ANM", "MO") and not _nb_teams:
+        st.warning("⚠️ Your login has no team assigned, so no "
+                   "newborns can be shown. Ask Dr Nihar to set your "
+                   "team in Module 18.")
+    st.info(
+        "👩‍⚕️ **How to use:** ① **Due & High-Risk** = today's visits "
+        "— select the baby, fill the visit form below the list, "
+        "Save. ② **Telephonic Queue** = call list — select the "
+        "baby, record the call, Save; completed babies leave the "
+        "list. ③ **Newborn Entry** = ONLY a brand-new baby who is "
+        "not in any list. Babies Dr Nihar imports appear in Due / "
+        "Telephonic for their team automatically.")
+    _nb_flash2 = st.session_state.pop("nb_contact_flash", "")
+    if _nb_flash2:
+        st.success(_nb_flash2)
+
+    def _nb_save_contact(_target, _source, _cdate, _danger, _call,
+                         _action, _ref, _remarks):
+        _contact = {
+            "contact_id": "NBC-{}".format(_uuid.uuid4().hex[:10].upper()),
+            "registry_id": _target.get("registry_id", ""),
+            "techo_id": _target.get("techo_id", ""),
+            "contact_date": str(_cdate), "source": _source,
+            "staff": _nb_user.get("full_name", ""),
+            "team": _m2_team_id(_target.get("team", "")) or
+                    (_nb_teams[0] if len(_nb_teams) == 1 else ""),
+            "danger_signs": "; ".join(_danger), "action": _action,
+            "referral_facility": _ref,
+            "referral_date": str(_cdate) if _action == "Referred" else "",
+            "call_outcome": _call, "remarks": _remarks,
+            "created_at": _auth_now_str(),
+            "created_by": _nb_user.get("username", ""),
+        }
+        _due, _lbl = _nb_next_due(
+            _target, _nb_grouped.get(
+                _nb_clean(_target.get("registry_id")), []) + [_contact])
+        _contact["next_due_date"] = str(_due or "")
+        sheet_write_with_retry(
+            lambda: spreadsheet.worksheet(NB_CONTACTS_TAB).append_row(
+                _nb_row_values(NB_CONTACT_FIELDS, _contact),
+                value_input_option="RAW"), "newborn contact save")
+        _auth_audit("newborn_contact_saved", menu,
+                    "source={}".format(_source))
+        st.session_state["nb_contact_flash"] = (
+            "✅ Saved for {}. Next due: {}.".format(
+                _nb_child_label(_target), _due or _lbl))
+        clear_module_caches(menu)
+        st.rerun()
+
+    def _nb_contact_form(_target, _prefix, _sources, _call_required=False):
+        with st.form(_prefix + "_form"):
+            st.markdown("#### 📋 Record contact — {}".format(
+                _nb_child_label(_target)))
+            if _target.get("contact_number"):
+                st.caption("📱 {}".format(_target["contact_number"]))
+            k1, k2, k3 = st.columns(3)
+            with k1:
+                _src = st.selectbox("Source", list(_sources),
+                                    key=_prefix + "_src")
+                _cd = st.date_input("Contact / call date",
+                                    key=_prefix + "_date")
+            with k2:
+                _dg = st.multiselect("Danger signs",
+                                     list(NB_DANGER_SIGNS),
+                                     key=_prefix + "_danger")
+                _call = st.selectbox("Call outcome", [
+                    "", "Completed", "Not reachable", "Call later",
+                    "Switched off", "Wrong number"],
+                    key=_prefix + "_call")
+            with k3:
+                _act = st.selectbox("Action", [
+                    "Counselled", "Referred", "Admitted",
+                    "No action needed"], key=_prefix + "_action")
+                _ref = st.text_input("Referral facility",
+                                     key=_prefix + "_ref")
+            _rem = st.text_area("Remarks", height=70,
+                                key=_prefix + "_remarks")
+            if st.form_submit_button("💾 Save contact"):
+                if _call_required and not _call:
+                    st.error("🚨 Select the call outcome first "
+                             "(Completed / Not reachable / …).")
+                elif _act == "Referred" and not _ref.strip():
+                    st.error("🚨 Enter the referral facility.")
+                else:
+                    try:
+                        _nb_save_contact(_target, _src, _cd, _dg, _call,
+                                         _act, _ref, _rem)
+                    except Exception as _e:
+                        st.error("⚠️ Save failed: {}".format(_e))
     _nb_views = []
     if _nb_can(_nb_user, "due"):
         _nb_views.append("🎯 Due & High-Risk")
@@ -10488,42 +10683,34 @@ elif menu == "5. HBNC Newborn Visit":
 
     if _nb_view == "🎯 Due & High-Risk":
         _today = datetime.date.today()
-        _rows = []
-        for _rec in _nb_visible:
-            _child_contacts = _nb_grouped.get(
-                _nb_clean(_rec.get("registry_id")), [])
-            _due, _label = _nb_next_due(_rec, _child_contacts, _today)
-            _referral_pending = any(
-                _nb_clean(c.get("referral_facility")) and not
-                _nb_clean(c.get("referral_completed_date"))
-                for c in _child_contacts)
-            _rows.append({
-                "Registry ID": _rec.get("registry_id", ""),
-                "Child": _rec.get("child_name", ""),
-                "Mother": _rec.get("mother_name", ""),
-                "DOB": _rec.get("dob", ""),
-                "Village": _rec.get("village", ""),
-                "Team": _rec.get("team", ""),
-                "High-risk": _rec.get("high_risk", ""),
-                "Risk": _rec.get("risk_reasons", ""),
-                "Next due": str(_due or ""),
-                "Status": _label,
-                "Referral pending": "Yes" if _referral_pending else "",
-                "Contact": _rec.get("contact_number", ""),
-                "_sort": (0 if _referral_pending else 1,
-                          0 if _rec.get("high_risk") == "Yes" else 1,
-                          str(_due or "9999-12-31")),
-            })
-        _rows.sort(key=lambda r: r["_sort"])
-        for _r in _rows:
-            _r.pop("_sort", None)
-        _overdue = sum(1 for r in _rows
-                       if r["Status"].startswith("Overdue"))
-        _high = sum(1 for r in _rows if r["High-risk"] == "Yes")
+        _filter = st.radio(
+            "Show", ["Action needed (overdue / due in 3 days / "
+                     "high-risk / referral)", "All newborns"],
+            horizontal=True, key="nb_due_filter")
+        _due_rows = _nb_due_rows(
+            _nb_visible, _nb_contacts, _today,
+            actionable_only=_filter.startswith("Action"))
+        _rows = [{
+            "Child": r["rec"].get("child_name", "") or
+                     "B/o " + r["rec"].get("mother_name", ""),
+            "Mother": r["rec"].get("mother_name", ""),
+            "DOB": r["rec"].get("dob", ""),
+            "Village": r["rec"].get("village", ""),
+            "Team": r["rec"].get("team", "") or "Unassigned",
+            "High-risk": r["rec"].get("high_risk", ""),
+            "Risk": r["rec"].get("risk_reasons", ""),
+            "Next due": str(r["due"] or ""), "Status": r["label"],
+            "Referral pending": "Yes" if r["referral_pending"] else "",
+            "Contact": r["rec"].get("contact_number", ""),
+        } for r in _due_rows]
+        _overdue = sum(1 for r in _due_rows
+                       if r["label"].startswith("Overdue"))
+        _high = sum(1 for r in _due_rows if r["high_risk"])
         st.markdown(
-            "**{} newborns · {} overdue · {} high-risk** "
-            "(referral-pending and high-risk first)".format(
-                len(_rows), _overdue, _high))
+            "**{} to act on · {} overdue · {} high-risk** "
+            "(referral-pending and high-risk first). Select a baby "
+            "below the list and save the visit — she then moves to "
+            "her next due date.".format(len(_rows), _overdue, _high))
         if _rows:
             st.dataframe(pd.DataFrame(_rows),
                          use_container_width=True, hide_index=True)
@@ -10536,15 +10723,28 @@ elif menu == "5. HBNC Newborn Visit":
                     on_click=lambda: _auth_audit(
                         "newborn_due_downloaded", menu,
                         "rows={}".format(len(_rows))))
+            if not _nb_tabs_missing:
+                _opts = {"{} · {}".format(
+                    _nb_child_label(r["rec"]), r["label"]): r["rec"]
+                    for r in _due_rows}
+                _pick = st.selectbox(
+                    "👶 Select baby to record today's visit",
+                    list(_opts), key="nb_due_pick")
+                _nb_contact_form(_opts[_pick], "nb_due", NB_SOURCES)
         else:
-            st.info("No newborns in registry yet for your team. "
-                    "Use Newborn Entry or Import Live Births.")
+            st.info("🎉 Nothing due for your team right now. "
+                    "Imported/new babies will appear here when due.")
 
     elif _nb_view == "📝 Newborn Entry":
         if not _nb_can(_nb_user, "entry") or _nb_tabs_missing:
             st.info("Entry needs the registry tabs set up first "
                     "(Super Admin) and an entry role.")
         else:
+            st.warning("⚠️ Use this ONLY for a brand-new baby who "
+                       "is not in Due / Telephonic lists. If Dr "
+                       "Nihar imported the baby, record the visit "
+                       "from Due or Telephonic — do not create a "
+                       "duplicate here.")
             _villages = sorted({_nb_clean(m.get("village"))
                                 for m in _nb_mapping
                                 if _nb_clean(m.get("village"))})
@@ -10705,120 +10905,96 @@ elif menu == "5. HBNC Newborn Visit":
                         except Exception as _e:
                             st.error("⚠️ Save failed: {}".format(_e))
             st.divider()
-            st.markdown("#### ➕ Add contact to existing newborn")
-            _options = {
-                "{} · {} · {}".format(
-                    r.get("registry_id", ""),
-                    r.get("child_name") or r.get("mother_name", ""),
-                    r.get("dob", "")): r
-                for r in _nb_visible}
-            if _options:
-                _picked = st.selectbox("Newborn", list(_options),
-                                       key="nb_pick")
-                _target = _options[_picked]
-                with st.form("nb_contact_form"):
-                    k1, k2, k3 = st.columns(3)
-                    with k1:
-                        _source2 = st.selectbox(
-                            "Source", list(NB_SOURCES))
-                        _cdate2 = st.date_input("Contact date",
-                                                key="nb_cdate2")
-                    with k2:
-                        _danger2 = st.multiselect(
-                            "Danger signs", list(NB_DANGER_SIGNS),
-                            key="nb_danger2")
-                        _call = st.selectbox("Call outcome", [
-                            "", "Completed", "Not reachable",
-                            "Call later", "Switched off",
-                            "Wrong number"])
-                    with k3:
-                        _action2 = st.selectbox("Action", [
-                            "Counselled", "Referred", "Admitted",
-                            "No action needed"], key="nb_action2")
-                        _ref2 = st.text_input("Referral facility",
-                                              key="nb_ref2")
-                    _remarks2 = st.text_area("Remarks", height=70,
-                                             key="nb_remarks2")
-                    if st.form_submit_button("💾 Save contact"):
-                        _contact2 = {
-                            "contact_id": "NBC-{}".format(
-                                _uuid.uuid4().hex[:10].upper()),
-                            "registry_id": _target.get(
-                                "registry_id", ""),
-                            "techo_id": _target.get("techo_id", ""),
-                            "contact_date": str(_cdate2),
-                            "source": _source2,
-                            "staff": _nb_user.get("full_name", ""),
-                            "team": _target.get("team", ""),
-                            "danger_signs": "; ".join(_danger2),
-                            "action": _action2,
-                            "referral_facility": _ref2,
-                            "referral_date": str(_cdate2)
-                            if _action2 == "Referred" else "",
-                            "call_outcome": _call,
-                            "remarks": _remarks2,
-                            "created_at": _auth_now_str(),
-                            "created_by": _nb_user.get("username", ""),
-                        }
-                        try:
-                            sheet_write_with_retry(
-                                lambda: spreadsheet.worksheet(
-                                    NB_CONTACTS_TAB).append_row(
-                                    _nb_row_values(
-                                        NB_CONTACT_FIELDS, _contact2),
-                                    value_input_option="RAW"),
-                                "newborn contact save")
-                            _auth_audit(
-                                "newborn_contact_saved", menu,
-                                "source={}".format(_source2))
-                            st.toast("✅ Contact saved.", icon="🎉")
-                            clear_module_caches(menu)
-                            st.rerun()
-                        except Exception as _e:
-                            st.error("⚠️ Save failed: {}".format(_e))
+            st.markdown("#### 🔎 Already registered? Search & add contact")
+            st.caption("Type mother name / village / mobile / Techo "
+                       "ID. Only matching babies (max 20, newest "
+                       "first) are shown — no long list to scroll.")
+            _query = st.text_input(
+                "Search existing newborn", key="nb_search",
+                placeholder="e.g. mother name or village")
+            _found = _nb_search_registry(
+                _nb_visible, _query, limit=20) if _query.strip() \
+                else _nb_search_registry(_nb_visible, "", limit=10)
+            if not _query.strip():
+                st.caption("Most recent 10 shown. Search to find "
+                           "any other baby.")
+            if _found:
+                _opts = {_nb_child_label(r): r for r in _found}
+                _pick = st.selectbox("Select baby", list(_opts),
+                                     key="nb_pick")
+                _nb_contact_form(_opts[_pick], "nb_existing",
+                                 NB_SOURCES)
+            else:
+                st.info("No matching baby in your team. Check the "
+                        "spelling, or enter her as a new newborn "
+                        "above only if she is truly new.")
 
     elif _nb_view == "📞 Telephonic Queue":
-        _queue = []
-        for _rec in _nb_visible:
-            _child_contacts = _nb_grouped.get(
-                _nb_clean(_rec.get("registry_id")), [])
-            _done = any(
-                _nb_clean(c.get("call_outcome")) == "Completed"
-                or _nb_clean(c.get("source")) in (
-                    "Screened live in field",
-                    "Screened live at delivery point")
-                for c in _child_contacts)
-            if not _done and _nb_clean(
-                    _rec.get("status")).lower() not in (
-                    "death", "migrated", "lost to follow-up"):
-                _attempts = sum(
-                    1 for c in _child_contacts
-                    if "Telephonic" in _nb_clean(c.get("source")))
-                _queue.append({
-                    "Registry ID": _rec.get("registry_id", ""),
-                    "Child": _rec.get("child_name", ""),
-                    "Mother": _rec.get("mother_name", ""),
-                    "DOB": _rec.get("dob", ""),
-                    "Village": _rec.get("village", ""),
-                    "ASHA/ANM": _rec.get("asha_anm", ""),
-                    "Contact": _rec.get("contact_number", ""),
-                    "High-risk": _rec.get("high_risk", ""),
-                    "Call attempts": _attempts,
-                })
-        st.markdown("**{} newborns awaiting telephonic/field "
-                    "HBNC contact.** Record each call in Newborn "
-                    "Entry → Add contact (source Telephonic, call "
-                    "outcome) so the call date is preserved.".format(
-                        len(_queue)))
+        _pending = [r for r in _nb_visible
+                    if _nb_telephonic_pending(
+                        r, _nb_grouped.get(
+                            _nb_clean(r.get("registry_id")), []))]
+        _pending.sort(key=lambda r: str(r.get("dob", "")))
+        _counts = _nb_team_counts(_pending)
+        st.markdown(
+            "**{} babies awaiting a telephonic HBNC call** "
+            "(Team 1240315: {} · Team 1240309: {} · Unassigned: {}). "
+            "Imported live-birth babies appear here automatically "
+            "for their team. Select a baby, call the health "
+            "worker/family, record the outcome and Save — "
+            "Completed babies leave this list.".format(
+                len(_pending), _counts["1240315"],
+                _counts["1240309"], _counts["Unassigned"]))
+        _tquery = st.text_input(
+            "Search call list (mother / village / mobile)",
+            key="nb_tele_search")
+        _shown = _nb_search_registry(_pending, _tquery, limit=200) \
+            if _tquery.strip() else _pending
+        _queue = [{
+            "Child": r.get("child_name", "") or
+                     "B/o " + r.get("mother_name", ""),
+            "Mother": r.get("mother_name", ""),
+            "DOB": r.get("dob", ""), "Village": r.get("village", ""),
+            "Team": r.get("team", "") or "Unassigned",
+            "ASHA/ANM": r.get("asha_anm", ""),
+            "Contact": r.get("contact_number", ""),
+            "High-risk": r.get("high_risk", ""),
+            "Call attempts": sum(
+                1 for c in _nb_grouped.get(
+                    _nb_clean(r.get("registry_id")), [])
+                if "Telephonic" in _nb_clean(c.get("source"))),
+        } for r in _shown]
         if _queue:
             st.dataframe(pd.DataFrame(_queue),
                          use_container_width=True, hide_index=True)
+            if not _nb_tabs_missing:
+                _opts = {_nb_child_label(r): r for r in _shown[:100]}
+                _pick = st.selectbox(
+                    "👶 Select baby you called", list(_opts),
+                    key="nb_tele_pick")
+                _nb_contact_form(
+                    _opts[_pick], "nb_tele",
+                    ("Telephonic via health worker",
+                     "Telephonic direct to family",
+                     "Screened live in field"),
+                    _call_required=True)
+        else:
+            st.info("🎉 No telephonic calls pending for your team. "
+                    "New imported babies will appear here.")
 
     elif _nb_view == "⬆️ Import Live Births":
         if not _nb_can(_nb_user, "import") or _nb_tabs_missing:
             st.info("Import needs registry tabs set up and an "
                     "Super Admin role.")
         else:
+            st.info("Preview is NOT imported yet. Check the team "
+                    "split, tick the confirm box and press Import — "
+                    "babies then appear in that team's Telephonic "
+                    "Queue and Due list.")
+            _team_assign = st.selectbox(
+                "Assign imported babies to team",
+                ["Auto (by village mapping)", "1240315", "1240309"],
+                key="nb_import_team")
             _upload = st.file_uploader(
                 "Live-birth list (CSV or Excel, ~15 days)",
                 type=["csv", "xlsx", "xls"], key="nb_import_file")
@@ -10833,7 +11009,19 @@ elif menu == "5. HBNC Newborn Visit":
                     _import_rows = _nb_extract_import_rows(_frame)
                     _frame = pd.DataFrame(_import_rows)
                     _new, _dups, _invalid = _nb_import_preview(
-                        _import_rows, _nb_registry, _nb_mapping)
+                        _import_rows, _nb_registry, _nb_mapping,
+                        team_override="" if _team_assign.startswith(
+                            "Auto") else _team_assign)
+                    _tc = _nb_team_counts(_new)
+                    st.markdown(
+                        "Team split of new babies: **1240315: {} · "
+                        "1240309: {} · Unassigned: {}**{}".format(
+                            _tc["1240315"], _tc["1240309"],
+                            _tc["Unassigned"],
+                            " ⚠️ Unassigned babies are visible only "
+                            "to you — assign a team above if ANMs "
+                            "must call them." if _tc["Unassigned"]
+                            else ""))
                     st.markdown(
                         "**{} rows: {} new · {} duplicate · {} "
                         "invalid**".format(len(_frame), len(_new),
@@ -10906,10 +11094,12 @@ elif menu == "5. HBNC Newborn Visit":
                                     "invalid={}".format(
                                         _batch, len(_new),
                                         len(_dups), len(_invalid)))
-                                st.success(
-                                    "Imported {} newborns "
-                                    "(batch {}).".format(
-                                        len(_new), _batch))
+                                st.session_state[
+                                    "nb_contact_flash"] = (
+                                    "✅ Imported {} newborns (batch "
+                                    "{}). They are now in Telephonic "
+                                    "Queue / Due for their team."
+                                    .format(len(_new), _batch))
                                 clear_module_caches(menu)
                                 st.rerun()
                             except Exception as _e:
