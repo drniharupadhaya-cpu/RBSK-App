@@ -697,7 +697,7 @@ AUTH_ALL_MODULES = [
     "11. Annual FY Planner",
     "12. Automated State Report",
     "13. Offline Batch Sync",
-    "14. TECHO Entry Queue",
+    "14. TECHO Automation Control Centre",
     "15. Clinical & IFA Tracker",
     "16. CMTC Inpatient Tracker",
     "17. Facility Assessment & NQAS Readiness",
@@ -713,7 +713,6 @@ AUTH_PRESET_MODULES = {
         "5. HBNC Newborn Visit", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "11. Annual FY Planner",
-        "14. TECHO Entry Queue",
         "15. Clinical & IFA Tracker",
     ],
     "ANM": [
@@ -3025,7 +3024,7 @@ MODULE_TABS = {
     "11. Annual FY Planner": ("df_aw_master", "df_all_students"),
     "12. Automated State Report": ("df_aw_master", "df_all_students"),
     "13. Offline Batch Sync": (),
-    "14. TECHO Entry Queue": (),
+    "14. TECHO Automation Control Centre": ("df_facility_mapping",),
     "15. Clinical & IFA Tracker": ("df_aw_master", "df_all_students"),
     "16. CMTC Inpatient Tracker": (),
     "17. Facility Assessment & NQAS Readiness": ("df_aw_master", "df_all_students",
@@ -5206,6 +5205,578 @@ def _rep_roster_from_frames(aw_frame, school_frame):
             roster.append(rec)
     return roster
 
+
+
+# ==========================================
+# MODULE 14: TECHO AUTOMATION CONTROL CENTRE
+# Repurposed 30 Dec 2026: entry itself is automated (techo.bat),
+# teacher sharing lives in Module 2. This module is the bookkeeping
+# control centre, Super Admin only (automation is Nihar's personal
+# tool, like Module 12/17/bulk-record/diary exclusivity):
+# backlog dashboard, queue builder, completion sync, manual
+# worklist. Pure helpers below; no Sheet writes, no TTL, no child
+# data in audit details (counts/route/institution only).
+# ==========================================
+TECHO_MENU = "14. TECHO Automation Control Centre"
+TECHO_QUEUE_FIELDS = [
+    "institution_type", "institution_name", "class_section",
+    "child_name", "techo_id_or_grno", "dob", "gender",
+    "service_date", "weight_kg", "height_cm", "muac_cm", "oedema",
+    "hb_g_dl", "vision_left", "vision_right", "spectacles",
+    "conditions", "referral", "referral_facility", "contact_number",
+    "entry_source", "screening_id",
+]
+# Same sets as techo-automation (EASY_SCHOOL / DEIC_CONDITIONS):
+# mild/moderate anemia = IFA only, refractive = vision 6/9 only,
+# neither is 4D Yes nor referred. Major birth defects /
+# developmental delays -> DEIC Junagadh, rest -> SDH Visavadar.
+TECHO_EASY_CONDITIONS = {
+    "mild anemia", "moderate anemia", "mild anaemia",
+    "moderate anaemia", "refractive error", "refractive errors",
+}
+TECHO_DEIC_CONDITIONS = {
+    "chd", "congenital heart disease", "cleft lip", "cleft palate",
+    "cleft lip/palate", "club foot", "down syndrome",
+    "neural tube defect", "major birth defect",
+    "developmental delay", "major developmental delay",
+    "language delay", "motor delay", "global developmental delay",
+    "learning disorder",
+}
+TECHO_DONE_WORDS = {"done", "submitted", "success", "successful",
+                    "completed", "complete", "entered", "saved"}
+
+
+def _techo_can(user, action):
+    """Module 14: Super Admin only. Enforced in code, not menu."""
+    preset = str((user or {}).get("preset", "")).strip()
+    action = str(action or "").strip().lower()
+    if preset == "Super Admin":
+        return action in ("view", "queue_download", "mark_done",
+                          "worklist_download")
+    return False
+
+
+def _techo_norm(value):
+    text = str(value or "").strip().lower()
+    if text in ("nan", "none", "nat", "<na>"):
+        return ""
+    return " ".join(text.split())
+
+
+def _techo_clean(value):
+    text = str(value or "").strip()
+    return "" if text.lower() in ("nan", "none", "nat", "<na>") else text
+
+
+def _techo_parse_date(value):
+    """Mixed ISO / DD-MM-YYYY / DD/MM/YYYY -> date or None."""
+    text = _techo_clean(value)
+    if not text:
+        return None
+    text = text.split(" ")[0].strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y",
+                "%Y/%m/%d", "%d-%m-%y"):
+        try:
+            return datetime.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _techo_parse_conditions(value):
+    """Disease cell -> canonical condition list. Same rules as
+    techo-automation parse_export_diseases: split '+', strip
+    [category] tags/emoji, Dc/Dental Caries -> Dental Conditions,
+    None -> []."""
+    out = []
+    for part in str(value or "").split("+"):
+        cond = part.strip()
+        if cond.startswith("[") and "]" in cond:
+            cond = cond.split("]", 1)[1].strip()
+        cond = cond.lstrip("0123456789. ").strip()
+        while cond and not cond[0].isalpha():
+            cond = cond[1:].strip()
+        if not cond or _techo_norm(cond) == "none":
+            continue
+        if _techo_norm(cond) in ("dc", "dental caries",
+                                 "dental conditions / dental caries"):
+            cond = "Dental Conditions"
+        if cond not in out:
+            out.append(cond)
+    return out
+
+
+def _techo_condition_group(conditions):
+    """normal / easy (automation school-normal) / manual."""
+    conds = list(conditions or [])
+    if not conds:
+        return "normal"
+    if all(_techo_norm(c) in TECHO_EASY_CONDITIONS for c in conds):
+        return "easy"
+    return "manual"
+
+
+def _techo_referral(conditions):
+    """(referral Yes/No, facility). Easy conditions never referred."""
+    conds = list(conditions or [])
+    if not conds or _techo_condition_group(conds) == "easy":
+        return "No", ""
+    if any(_techo_norm(c) in TECHO_DEIC_CONDITIONS for c in conds):
+        return "Yes", "DEIC Junagadh"
+    return "Yes", "SDH Visavadar"
+
+
+def _techo_source(value, status, category):
+    """Canonical entry source via Module 2 labels; record source
+    relabelled by category (school rows never AWW Record)."""
+    source = _m2_source_label(value, status)
+    if source in M2_RECORD_SOURCES:
+        return _m2_record_source(category)
+    return source
+
+
+def _techo_covered(source):
+    return source in (M2_SOURCE_PRESENT, M2_SOURCE_UNKNOWN) \
+        or source in M2_RECORD_SOURCES
+
+
+# Daily-log positional columns (header lookup first, these as
+# fallback): AW [Date, Institute, Child Name, DOB, Gender, Height,
+# Weight, MUAC, Hb, Disease, Contact, TechoID, Status,
+# TECHO_Status, Class, Entry_Source]; School [Date, Institution,
+# Student Name, DOB, Gender, Height, Weight, Hb, Disease, Contact,
+# Entry_Source, TECHO_Status, Class].
+_TECHO_COL_ALIASES = {
+    "date": ("screening date", "date"),
+    "institution": ("institute", "institution"),
+    "name": ("child name", "student name", "name"),
+    "dob": ("dob", "date of birth"),
+    "gender": ("gender", "sex"),
+    "height": ("height", "height (cm)"),
+    "weight": ("weight", "weight (kg)"),
+    "muac": ("muac",),
+    "hb": ("hb", "hb level", "haemoglobin", "hemoglobin"),
+    "disease": ("disease", "diseases", "condition", "conditions"),
+    "contact": ("contact", "contact number", "mobile"),
+    "class": ("class", "standard", "class_section"),
+    "source": ("entry_source", "entry source", "source"),
+    "status": ("status",),
+    "techo_status": ("techo_status", "techo status"),
+}
+_TECHO_COL_POS = {
+    "Anganwadi": {"date": 0, "institution": 1, "name": 2, "dob": 3,
+                  "gender": 4, "height": 5, "weight": 6, "muac": 7,
+                  "hb": 8, "disease": 9, "contact": 10,
+                  "status": 12, "techo_status": 13, "class": 14,
+                  "source": 15},
+    "School": {"date": 0, "institution": 1, "name": 2, "dob": 3,
+               "gender": 4, "height": 5, "weight": 6, "muac": -1,
+               "hb": 7, "disease": 8, "contact": 9, "source": 10,
+               "techo_status": 11, "class": 12, "status": -1},
+}
+
+
+def _techo_col_map(columns, category):
+    """Field -> column index (header alias, else positional)."""
+    headers = [_techo_norm(c) for c in list(columns or [])]
+    pos = _TECHO_COL_POS.get(category, _TECHO_COL_POS["School"])
+    out = {}
+    for field, aliases in _TECHO_COL_ALIASES.items():
+        idx = -1
+        for alias in aliases:
+            if alias in headers:
+                idx = headers.index(alias)
+                break
+        if idx < 0:
+            idx = pos.get(field, -1)
+        out[field] = idx
+    return out
+
+
+def _techo_team_map(mapping_frame):
+    """Normalised institution -> team from facility_mapping.
+    Conflicting teams for one name -> '' (flagged unassigned,
+    never last-wins)."""
+    teams = {}
+    if mapping_frame is None or getattr(mapping_frame, "empty", True):
+        return teams
+    for rec in mapping_frame.to_dict("records"):
+        low = {str(k).strip().lower(): v for k, v in dict(rec).items()}
+        name = _techo_norm(low.get("institution_name", ""))
+        team = _m2_team_id(low.get("team", ""))
+        if not name or not team:
+            continue
+        if name in teams and teams[name] != team:
+            teams[name] = ""
+        elif name not in teams:
+            teams[name] = team
+    return teams
+
+
+def _techo_records(frame, category, team_by_inst=None):
+    """Daily-log frame -> record dicts with Sheet row identity.
+    Row number = position + 2 (header row 1), matching how the
+    frame was fetched; Done writes use this, never name alone."""
+    records = []
+    if frame is None or getattr(frame, "empty", True):
+        return records
+    columns = list(frame.columns)
+    col = _techo_col_map(columns, category)
+    team_by_inst = team_by_inst or {}
+    for pos, rec in enumerate(frame.to_dict("records")):
+        values = [rec.get(c, "") for c in columns]
+
+        def _get(field):
+            idx = col.get(field, -1)
+            return _techo_clean(values[idx]) \
+                if 0 <= idx < len(values) else ""
+
+        institution = _get("institution")
+        conditions = _techo_parse_conditions(_get("disease"))
+        source = _techo_source(_get("source"), _get("status"),
+                                category)
+        records.append({
+            "sheet": ("daily_screenings_aw"
+                      if category == "Anganwadi"
+                      else "daily_screenings_schools"),
+            "row": pos + 2,
+            "category": category,
+            "date": _get("date"),
+            "date_obj": _techo_parse_date(_get("date")),
+            "institution": institution,
+            "team": team_by_inst.get(_techo_norm(institution), ""),
+            "name": _get("name"),
+            "dob": _get("dob"),
+            "dob_obj": _techo_parse_date(_get("dob")),
+            "gender": _get("gender"),
+            "height": _get("height"),
+            "weight": _get("weight"),
+            "muac": _get("muac"),
+            "hb": _get("hb"),
+            "disease": _get("disease"),
+            "conditions": conditions,
+            "group": _techo_condition_group(conditions),
+            "contact": _get("contact"),
+            "class": _get("class"),
+            "source": source,
+            "techo_status": _get("techo_status"),
+        })
+    return records
+
+
+
+def _techo_is_pending(rec):
+    return _techo_norm(rec.get("techo_status")) == "pending" \
+        and _techo_covered(rec.get("source", ""))
+
+
+def _techo_is_done(rec):
+    return _techo_norm(rec.get("techo_status")) == "done" \
+        and _techo_covered(rec.get("source", ""))
+
+
+def _techo_backlog(records, today=None):
+    """Pending/Done totals + breakdowns. Absent/Previous rows are
+    excluded from both (no TECHO entry owed) and counted apart."""
+    today = today or datetime.date.today()
+    pending = [r for r in records if _techo_is_pending(r)]
+    done = [r for r in records if _techo_is_done(r)]
+    excluded = [r for r in records
+                if not _techo_covered(r.get("source", ""))]
+
+    def _count(rows, key_fn):
+        out = {}
+        for r in rows:
+            key = key_fn(r) or "Unassigned"
+            out[key] = out.get(key, 0) + 1
+        return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+    ageing = {"This week (<=7 days)": 0, "This month (8-31 days)": 0,
+              "Older (>31 days)": 0, "Date not recorded": 0}
+    for r in pending:
+        if r.get("date_obj") is None:
+            ageing["Date not recorded"] += 1
+        else:
+            age = (today - r["date_obj"]).days
+            if age <= 7:
+                ageing["This week (<=7 days)"] += 1
+            elif age <= 31:
+                ageing["This month (8-31 days)"] += 1
+            else:
+                ageing["Older (>31 days)"] += 1
+    return {
+        "pending": len(pending), "done": len(done),
+        "excluded_absent_previous": len(excluded),
+        "pending_school": sum(1 for r in pending
+                              if r["category"] == "School"),
+        "pending_aw": sum(1 for r in pending
+                          if r["category"] == "Anganwadi"),
+        "ageing": ageing,
+        "by_team": _count(pending, lambda r: r.get("team")),
+        "by_institution": _count(
+            pending,
+            lambda r: "{} ({})".format(r["institution"],
+                                       r["category"])),
+        "by_month": _count(
+            pending,
+            lambda r: r["date_obj"].strftime("%Y-%m")
+            if r.get("date_obj") else "Date not recorded"),
+        "by_source": _count(pending, lambda r: r.get("source")),
+        "by_group": _count(pending, lambda r: r.get("group")),
+    }
+
+
+def _techo_queue_row(rec):
+    """One school record -> make_queues.py queue CSV row.
+    Integer height (decimal rejected live), Hb 0 = not done,
+    refractive vision 6/9, easy conditions never referred."""
+    conditions = rec.get("conditions") or []
+    referral, facility = _techo_referral(conditions)
+    height = _techo_clean(rec.get("height"))
+    try:
+        height = str(int(float(height) + 0.5))
+    except (TypeError, ValueError):
+        pass
+    hb = _techo_clean(rec.get("hb"))
+    if hb in ("0", "0.0"):
+        hb = ""
+    refractive = any(_techo_norm(c) in ("refractive error",
+                                        "refractive errors")
+                     for c in conditions)
+    dob_obj = rec.get("dob_obj")
+    date_obj = rec.get("date_obj")
+    return {
+        "institution_type": "School",
+        "institution_name": rec.get("institution", ""),
+        "class_section": rec.get("class", ""),
+        "child_name": rec.get("name", ""),
+        "techo_id_or_grno": "",
+        "dob": dob_obj.isoformat() if dob_obj
+               else _techo_clean(rec.get("dob")),
+        "gender": rec.get("gender", ""),
+        "service_date": date_obj.isoformat() if date_obj else "",
+        "weight_kg": rec.get("weight", ""),
+        "height_cm": height,
+        "muac_cm": "", "oedema": "", "hb_g_dl": hb,
+        "vision_left": "6/9" if refractive else "6/6",
+        "vision_right": "6/6", "spectacles": "No",
+        "conditions": "; ".join(conditions),
+        "referral": referral, "referral_facility": facility,
+        "contact_number": rec.get("contact", ""),
+        "entry_source": rec.get("source", ""),
+        # Same id shape make_queues.py builds from the export ID
+        # column (frame index = Sheet row - 2), so automation
+        # done-state matches whichever route built the queue.
+        "screening_id": "RBSK-{}".format(int(rec.get("row", 2)) - 2),
+    }
+
+
+def _techo_queue_rows(records, institution, start=None, end=None,
+                      only_pending=True):
+    """School queue rows for one institution + date window.
+    Absent/Previous never queued (covered sources only)."""
+    rows = []
+    for rec in records:
+        if rec.get("category") != "School":
+            continue
+        if _techo_norm(rec.get("institution")) != \
+                _techo_norm(institution):
+            continue
+        if not _techo_covered(rec.get("source", "")):
+            continue
+        if only_pending and not _techo_is_pending(rec):
+            continue
+        if start and (rec.get("date_obj") is None
+                      or rec["date_obj"] < start):
+            continue
+        if end and (rec.get("date_obj") is None
+                    or rec["date_obj"] > end):
+            continue
+        rows.append(_techo_queue_row(rec))
+    return rows
+
+
+def _techo_child_key(rec):
+    dob = rec.get("dob_obj")
+    return "|".join([
+        _cov_name_key(rec.get("name", "")),
+        dob.isoformat() if dob else _techo_norm(rec.get("dob")),
+        _techo_norm(rec.get("institution"))])
+
+
+def _techo_match_done(records, uploaded_rows):
+    """Automation log / done-list rows -> pending records to mark
+    Done. Match by screening_id, else canonical name+DOB+
+    institution, else canonical name+DOB when unique pending.
+    Rows whose status says not-done are ignored. Ambiguous
+    matches are never guessed."""
+    pending = [r for r in records if _techo_is_pending(r)]
+    by_sid, by_key, by_name_dob = {}, {}, {}
+    for rec in pending:
+        if rec.get("category") == "School":
+            by_sid["RBSK-{}".format(int(rec["row"]) - 2)] = rec
+        by_key.setdefault(_techo_child_key(rec), []).append(rec)
+        dob = rec.get("dob_obj")
+        nd = "|".join([_cov_name_key(rec.get("name", "")),
+                       dob.isoformat() if dob
+                       else _techo_norm(rec.get("dob"))])
+        by_name_dob.setdefault(nd, []).append(rec)
+    matched, seen_rows = [], set()
+    unmatched = ambiguous = ignored = 0
+    for raw in uploaded_rows or []:
+        row = {str(k).strip().lower(): v
+               for k, v in dict(raw or {}).items()}
+        status = _techo_norm(row.get("status", row.get(
+            "result", row.get("techo_status", ""))))
+        if status and status not in TECHO_DONE_WORDS:
+            ignored += 1
+            continue
+        sid = _techo_clean(row.get("screening_id", "")).upper()
+        rec = by_sid.get(sid) if sid else None
+        if rec is None:
+            name = row.get("child_name", row.get(
+                "student name", row.get("name", row.get(
+                    "member name", ""))))
+            dob_obj = _techo_parse_date(row.get(
+                "dob", row.get("date of birth", "")))
+            inst = row.get("institution_name", row.get(
+                "institution", row.get("institute", "")))
+            probe = {"name": name, "dob_obj": dob_obj,
+                     "dob": row.get("dob", ""), "institution": inst}
+            cands = by_key.get(_techo_child_key(probe), [])
+            if not cands and not _techo_clean(inst):
+                nd = "|".join([
+                    _cov_name_key(name),
+                    dob_obj.isoformat() if dob_obj
+                    else _techo_norm(row.get("dob", ""))])
+                cands = by_name_dob.get(nd, [])
+            if len(cands) == 1:
+                rec = cands[0]
+            elif len(cands) > 1:
+                ambiguous += 1
+                continue
+        if rec is None:
+            unmatched += 1
+            continue
+        key = (rec["sheet"], rec["row"])
+        if key not in seen_rows:
+            seen_rows.add(key)
+            matched.append(rec)
+    return {"matched": matched, "unmatched": unmatched,
+            "ambiguous": ambiguous, "ignored_not_done": ignored}
+
+
+def _techo_gujarati_to_english(text):
+    """Gujarati name -> rough Latin transliteration for phonetic
+    reconciliation against TECHO exports (existing Module 14
+    Auto-Sync behaviour, kept)."""
+    if not text:
+        return ""
+    char_map = {
+        'અ': 'A', 'આ': 'A', 'ઇ': 'I', 'ઈ': 'I', 'ઉ': 'U',
+        'ઊ': 'U', 'એ': 'E', 'ઐ': 'AI', 'ઓ': 'O', 'ઔ': 'AU',
+        'ક': 'K', 'ખ': 'KH', 'ગ': 'G', 'ઘ': 'GH', 'ચ': 'CH',
+        'છ': 'CH', 'જ': 'J', 'ઝ': 'Z', 'ટ': 'T', 'ઠ': 'TH',
+        'ડ': 'D', 'ઢ': 'DH', 'ણ': 'N', 'ત': 'T', 'થ': 'TH',
+        'દ': 'D', 'ધ': 'DH', 'ન': 'N', 'પ': 'P', 'ફ': 'F',
+        'બ': 'B', 'ભ': 'BH', 'મ': 'M', 'ય': 'Y', 'ર': 'R',
+        'લ': 'L', 'વ': 'V', 'શ': 'SH', 'ષ': 'SH', 'સ': 'S',
+        'હ': 'H', 'ળ': 'L', 'ક્ષ': 'KSH', 'જ્ઞ': 'GN', 'ા': 'A',
+        'િ': 'I', 'ી': 'I', 'ુ': 'U', 'ૂ': 'U', 'ે': 'E',
+        'ૈ': 'AI', 'ો': 'O', 'ૌ': 'AU', 'ં': 'N',
+    }
+    clean = str(text).split('/')[0].strip()
+    return "".join(char_map.get(c, "") for c in clean)
+
+
+def _techo_reconcile(pending_records, techo_rows):
+    """Phonetic reconciliation vs a TECHO export (Member Name +
+    Date Of Birth). Canonical name key (mother token dropped)
+    before scoring; DOB must agree; score > 0.6."""
+    import difflib as _difflib
+    techo = []
+    for raw in techo_rows or []:
+        row = {str(k).strip().lower(): v
+               for k, v in dict(raw or {}).items()}
+        techo.append({
+            "name": _techo_clean(row.get("member name", "")),
+            "trans": _techo_gujarati_to_english(
+                row.get("member name", "")),
+            "dob_obj": _techo_parse_date(
+                row.get("date of birth", row.get("dob", ""))),
+            "raw": raw,
+        })
+    matched, missing, used = [], [], set()
+    for rec in pending_records or []:
+        best_score, best_idx = 0.0, None
+        emr_name = _cov_name_key(
+            str(rec.get("name", "")).split('/')[0]).upper()
+        for idx, trow in enumerate(techo):
+            if idx in used:
+                continue
+            if rec.get("dob_obj") is None \
+                    or trow["dob_obj"] != rec["dob_obj"]:
+                continue
+            score = _difflib.SequenceMatcher(
+                None, emr_name, trow["trans"]).ratio()
+            if score > best_score:
+                best_score, best_idx = score, idx
+        if best_idx is not None and best_score > 0.6:
+            used.add(best_idx)
+            matched.append({"record": rec,
+                            "techo_name": techo[best_idx]["name"],
+                            "score": best_score})
+        else:
+            missing.append(rec)
+    extra = [techo[i] for i in range(len(techo)) if i not in used]
+    return {"matched": matched, "missing": missing, "extra": extra}
+
+
+def _techo_manual_reason(rec):
+    """Why automation cannot do this pending child, or ''."""
+    if not _techo_is_pending(rec):
+        return ""
+    if rec.get("category") == "Anganwadi":
+        if rec.get("conditions"):
+            return "Anganwadi condition - manual 4D entry"
+        dob, when = rec.get("dob_obj"), rec.get("date_obj")
+        if dob and when:
+            age_months = (when - dob).days / 30.44
+            if age_months < 6:
+                return "Age below 6 months at screening"
+        return ""
+    if rec.get("group") == "manual":
+        return "Other condition - manual TECHO entry"
+    return ""
+
+
+def _techo_manual_worklist(records):
+    out = []
+    for rec in records:
+        reason = _techo_manual_reason(rec)
+        if reason:
+            out.append(dict(rec, manual_reason=reason))
+    return sorted(out, key=lambda r: (r["category"],
+                                      r["institution"],
+                                      r["date_obj"]
+                                      or datetime.date.max,
+                                      r["name"]))
+
+
+def _techo_done_cells(records, status_col_by_sheet):
+    """(sheet, row, col, 'Done') cells, deduped by row identity."""
+    cells, seen = [], set()
+    for rec in records or []:
+        col = status_col_by_sheet.get(rec.get("sheet"))
+        if not col:
+            continue
+        key = (rec["sheet"], int(rec["row"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        cells.append((rec["sheet"], int(rec["row"]), int(col),
+                      "Done"))
+    return cells
 
 
 # ==========================================
@@ -14589,230 +15160,527 @@ elif menu == "16. CMTC Inpatient Tracker":
                 st.info("No children have been discharged yet.")
 
 # ==========================================
-# MODULE 14: 💻 TECHO PORTAL ENTRY QUEUE (Multi-Tier + Phonetic + Full UI)
+# MODULE 14: TECHO AUTOMATION CONTROL CENTRE (Super Admin only)
+# Backlog / queue builder / completion sync / manual worklist.
+# Entry itself runs on the PC (techo.bat); this module closes
+# the bookkeeping loop. Shared daily-logs cache, no TTL; Done
+# writes by Sheet row identity, audited counts only.
 # ==========================================
-elif menu == "14. TECHO Entry Queue":  
-    import difflib
-    import time
-    import gspread
-    
-    st.header("💻 TECHO Portal Pending Queue")
-    st.info("⚡ Auto-Sync Engine: Select your location first, then upload your TECHO export file to match and clear!")
+elif menu == TECHO_MENU:
+    import gspread as _gspread
 
-    # 🚀 THE FIX: MEMORY CACHE TO STOP READ ERRORS
-    @st.cache_data(ttl=600, max_entries=2)
-    def get_techo_queue_data(sheet_name, _sync_generation=0):
+    st.header("💻 TECHO Automation Control Centre")
+    if not _techo_can(current_user, "view"):
+        st.error("🚫 TECHO Automation Control Centre is Super "
+                 "Admin only.")
+        st.stop()
+    st.caption("Automation runs on your PC (techo.bat). This "
+               "module shows the real TECHO backlog, builds queue "
+               "CSVs, syncs completion back, and lists children "
+               "who still need manual entry.")
+
+    _techo_aw, _techo_sch, _techo_combined = get_daily_logs()
+    _techo_team_by_inst = _techo_team_map(df_facility_mapping)
+    _techo_records_all = (
+        _techo_records(_techo_aw, "Anganwadi", _techo_team_by_inst)
+        + _techo_records(_techo_sch, "School",
+                         _techo_team_by_inst))
+    _techo_status_cols = {}
+    for _sheet_name, _frame, _cat in (
+            ("daily_screenings_aw", _techo_aw, "Anganwadi"),
+            ("daily_screenings_schools", _techo_sch, "School")):
+        _idx = _techo_col_map(list(_frame.columns), _cat)[
+            "techo_status"]
+        if _idx >= 0:
+            _techo_status_cols[_sheet_name] = _idx + 1
+
+    def _techo_audit(event, count=None, route="",
+                     institution=""):
         try:
-            return spreadsheet.worksheet(sheet_name).get_all_records(), None
-        except Exception as e:
-            return [], str(e)
+            _parts = []
+            if route:
+                _parts.append("route=" + route)
+            if institution:
+                _parts.append("institution="
+                              + str(institution)[:80])
+            if count is not None:
+                _parts.append("count={}".format(int(count)))
+            _auth_audit(event, module=TECHO_MENU,
+                        details="; ".join(_parts)[:300])
+            _auth_flush_audit()
+        except Exception:
+            pass
 
-    queue_type = st.radio("Select which queue to work on:", ["👶 Anganwadi Queue", "🏫 School Queue"])
-    
-    if queue_type == "👶 Anganwadi Queue":
-        target_sheet_name = "daily_screenings_aw"
-        name_col = "Child Name"  
-        inst_col = "Institute"   
-    else:
-        target_sheet_name = "daily_screenings_schools"
-        name_col = "Student Name" 
-        inst_col = "Institution"     
+    def _techo_mark_done(selected, route, institution=""):
+        """Write TECHO_Status=Done by row identity + audit."""
+        if not _techo_can(current_user, "mark_done"):
+            st.error("🚫 Super Admin only.")
+            return False
+        _cells = _techo_done_cells(selected, _techo_status_cols)
+        if not _cells:
+            st.warning("Nothing selected to mark Done.")
+            return False
+        _by_sheet = {}
+        for _sheet_name, _row, _col, _val in _cells:
+            _by_sheet.setdefault(_sheet_name, []).append(
+                _gspread.Cell(row=_row, col=_col, value=_val))
+        with st.spinner("Updating TECHO status in Google "
+                        "Sheet..."):
+            for _sheet_name, _sheet_cells in _by_sheet.items():
+                _ws = spreadsheet.worksheet(_sheet_name)
+                sheet_write_with_retry(
+                    lambda ws=_ws, cells=_sheet_cells:
+                    ws.update_cells(cells),
+                    "TECHO status update")
+        _techo_audit("techo_done_marked", count=len(_cells),
+                     route=route, institution=institution)
+        get_daily_logs.clear()
+        st.toast("✅ {} children marked Done in TECHO.".format(
+            len(_cells)), icon="🎉")
+        time.sleep(0.5)
+        st.rerun()
+        return True
 
+    def _techo_display_rows(rows, include_contact=False):
+        _out = []
+        for _r in rows:
+            _row = {
+                "Date": _r["date_obj"].strftime("%d-%m-%Y")
+                        if _r.get("date_obj") else _r["date"],
+                "Institution": _r["institution"],
+                "Team": _r["team"] or "Unassigned",
+                "Child": _r["name"],
+                "Class": _r["class"],
+                "DOB": _r["dob_obj"].strftime("%d-%m-%Y")
+                       if _r.get("dob_obj") else _r["dob"],
+                "Gender": _r["gender"],
+                "Height": _r["height"], "Weight": _r["weight"],
+                "MUAC": _r["muac"], "Hb": _r["hb"],
+                "Condition": "; ".join(_r["conditions"])
+                             or "None",
+                "Source": _r["source"],
+                "Group": _r["group"],
+            }
+            if _r.get("manual_reason"):
+                _row["Manual reason"] = _r["manual_reason"]
+            if include_contact:
+                _row["Contact"] = _r["contact"]
+            _out.append(_row)
+        return _out
+
+    _techo_view = st.radio(
+        "View:", ["📊 Backlog", "🧾 Queue Builder",
+                  "🔄 Completion Sync", "✍️ Manual Worklist"],
+        horizontal=True, key="techo_view")
     st.write("---")
-    
-    try:
-        active_sheet = spreadsheet.worksheet(target_sheet_name) # Keep this open for writing
-        data, _load_err = get_techo_queue_data(target_sheet_name, _module_sync_generation(menu)) # 🚀 Pulls from memory, NOT Google!
-        _report_load_error("techo_queue", "TECHO queue", _load_err)
-        
-        if data:
-            df = pd.DataFrame(data)
-            
-            if 'TECHO_Status' not in df.columns:
-                st.error(f"❌ Please add the 'TECHO_Status' column to the {target_sheet_name} sheet!")
-            elif name_col not in df.columns:
-                st.error(f"❌ Could not find the '{name_col}' column in your Google Sheet!")
-            else:
-                pending_df = df[df['TECHO_Status'] == 'Pending'].copy()
-                
-                if pending_df.empty:
-                    st.success(f"🎉 Awesome! The {queue_type} is completely empty!")
-                else:
-                    st.subheader("🎯 Step 1: Select Location / Team")
-                    available_locations = sorted(pending_df[inst_col].dropna().astype(str).unique().tolist()) if inst_col in df.columns else ["All"]
-                    selected_location = st.selectbox(f"Filter queue by {inst_col}:", ["-- Select Location --"] + available_locations)
-                    
-                    if selected_location != "-- Select Location --":
-                        loc_pending_df = pending_df[pending_df[inst_col].astype(str) == selected_location].copy()
-                        
-                        if loc_pending_df.empty:
-                            st.success(f"🎉 All entries for {selected_location} are completely done!")
-                        else:
-                            st.write("---")
-                            st.subheader("⚡ Step 2: Choose Data Entry Method")
-                            tab_auto, tab_manual = st.tabs(["🚀 Auto-Sync (TECHO File)", "✍️ Manual Multi-Select"])
-                            
-                            # ==========================================
-                            # 🚀 TAB 1: AUTO-SYNC
-                            # ==========================================
-                            with tab_auto:
-                                st.info(f"Upload the TECHO export file for **{selected_location}** to automatically match and clear children.")
-                                techo_file = st.file_uploader("📥 Upload TECHO Export (Excel/CSV)", type=["csv", "xlsx", "xls"], key="techo_upload")
-                                
-                                if techo_file is not None:
-                                    def gujarati_to_english(text):
-                                        if not text or pd.isna(text): return ""
-                                        char_map = {
-                                            'અ': 'A', 'આ': 'A', 'ઇ': 'I', 'ઈ': 'I', 'ઉ': 'U', 'ઊ': 'U', 'એ': 'E', 'ઐ': 'AI', 'ઓ': 'O', 'ઔ': 'AU',
-                                            'ક': 'K', 'ખ': 'KH', 'ગ': 'G', 'ઘ': 'GH', 'ચ': 'CH', 'છ': 'CH', 'જ': 'J', 'ઝ': 'Z', 'ટ': 'T', 'ઠ': 'TH',
-                                            'ડ': 'D', 'ઢ': 'DH', 'ણ': 'N', 'ત': 'T', 'થ': 'TH', 'દ': 'D', 'ધ': 'DH', 'ન': 'N', 'પ': 'P', 'ફ': 'F',
-                                            'બ': 'B', 'ભ': 'BH', 'મ': 'M', 'ય': 'Y', 'ર': 'R', 'લ': 'L', 'વ': 'V', 'શ': 'SH', 'ષ': 'SH', 'સ': 'S',
-                                            'હ': 'H', 'ળ': 'L', 'ક્ષ': 'KSH', 'જ્ઞ': 'GN', 'ા': 'A', 'િ': 'I', 'ી': 'I', 'ુ': 'U', 'ૂ': 'U', 'ે': 'E', 'ૈ': 'AI', 'ો': 'O', 'ૌ': 'AU', 'ં': 'N'
-                                        }
-                                        clean_guj = str(text).split('/')[0].strip()
-                                        return "".join([char_map.get(c, "") for c in clean_guj])
 
-                                    def normalize_date(val):
-                                        try: return pd.to_datetime(str(val).strip().replace('-', '/'), dayfirst=True).strftime('%Y-%m-%d')
-                                        except: return ""
+    if _techo_view == "📊 Backlog":
+        _backlog = _techo_backlog(_techo_records_all)
+        _c1, _c2, _c3, _c4 = st.columns(4)
+        _c1.metric("TECHO Pending", _backlog["pending"])
+        _c2.metric("School pending", _backlog["pending_school"])
+        _c3.metric("Anganwadi pending", _backlog["pending_aw"])
+        _c4.metric("TECHO Done", _backlog["done"])
+        st.caption(
+            "Absent/Previous rows excluded (no TECHO entry owed): "
+            "{}. Pending = covered screening still owing TECHO "
+            "entry.".format(
+                _backlog["excluded_absent_previous"]))
+        _left, _right = st.columns(2)
+        with _left:
+            st.subheader("Ageing")
+            st.dataframe(pd.DataFrame(
+                [{"Bucket": k, "Pending": v}
+                 for k, v in _backlog["ageing"].items()]),
+                hide_index=True, use_container_width=True)
+            st.subheader("By team")
+            st.dataframe(pd.DataFrame(
+                [{"Team": k, "Pending": v}
+                 for k, v in _backlog["by_team"].items()]),
+                hide_index=True, use_container_width=True)
+            st.subheader("By condition group")
+            st.dataframe(pd.DataFrame(
+                [{"Group": k, "Pending": v}
+                 for k, v in _backlog["by_group"].items()]),
+                hide_index=True, use_container_width=True)
+        with _right:
+            st.subheader("By screening month")
+            st.dataframe(pd.DataFrame(
+                [{"Month": k, "Pending": v}
+                 for k, v in sorted(
+                     _backlog["by_month"].items())]),
+                hide_index=True, use_container_width=True)
+            st.subheader("By entry source")
+            st.dataframe(pd.DataFrame(
+                [{"Source": k, "Pending": v}
+                 for k, v in _backlog["by_source"].items()]),
+                hide_index=True, use_container_width=True)
+        st.subheader("Institutions with pending TECHO entry "
+                     "(highest first)")
+        st.dataframe(pd.DataFrame(
+            [{"Institution": k, "Pending": v}
+             for k, v in list(
+                 _backlog["by_institution"].items())[:100]]),
+            hide_index=True, use_container_width=True)
 
-                                    if techo_file.name.endswith('.csv'): techo_df = pd.read_csv(techo_file)
-                                    else: techo_df = pd.read_excel(techo_file)
-
-                                    if 'Member Name' in techo_df.columns and 'Date Of Birth' in techo_df.columns:
-                                        techo_df['Clean_DOB'] = techo_df['Date Of Birth'].apply(normalize_date)
-                                        techo_df['Trans_Name'] = techo_df['Member Name'].apply(gujarati_to_english)
-                                        
-                                        emr_dob_col = next((c for c in df.columns if str(c).lower() in ['dob', 'date of birth']), None)
-                                        
-                                        matched_emr_indices = []
-                                        matched_techo_indices = []
-                                        match_display_data = []
-
-                                        for idx, emr_row in loc_pending_df.iterrows():
-                                            emr_name_full = str(emr_row[name_col])
-                                            emr_name_clean = emr_name_full.split('/')[0].strip().upper()
-                                            emr_dob = normalize_date(emr_row[emr_dob_col]) if emr_dob_col else ""
-                                            
-                                            potentials = techo_df[techo_df['Clean_DOB'] == emr_dob]
-                                            best_score, best_row, best_t_idx = 0, None, None
-
-                                            for t_idx, t_row in potentials.iterrows():
-                                                if t_idx in matched_techo_indices: continue
-                                                score = difflib.SequenceMatcher(None, emr_name_clean, t_row['Trans_Name']).ratio()
-                                                if score > best_score:
-                                                    best_score, best_row, best_t_idx = score, t_row, t_idx
-
-                                            if best_score > 0.6:
-                                                matched_emr_indices.append(idx)
-                                                matched_techo_indices.append(best_t_idx)
-                                                
-                                                row_data = {
-                                                    "Match Quality": f"{int(best_score*100)}%",
-                                                    "✅ TECHO Name (Gujarati)": best_row['Member Name'],
-                                                }
-                                                for col_name in loc_pending_df.columns:
-                                                    if col_name not in ['TECHO_Status', '_sort_val']:
-                                                        row_data[f"📋 EMR: {col_name}"] = emr_row[col_name]
-                                                match_display_data.append(row_data)
-
-                                        emr_only_df = loc_pending_df.drop(index=matched_emr_indices)
-                                        techo_only_df = techo_df.drop(index=matched_techo_indices)
-
-                                        st.markdown("#### ⚙️ Sync Results")
-                                        sync_t1, sync_t2, sync_t3 = st.tabs([
-                                            f"✅ Perfect Matches ({len(match_display_data)})", 
-                                            f"⚠️ Missing in TECHO ({len(emr_only_df)})", 
-                                            f"🛑 Extra in TECHO ({len(techo_only_df)})"
-                                        ])
-
-                                        with sync_t1:
-                                            if match_display_data:
-                                                st.success(f"Found {len(match_display_data)} matches triangulated by Phonetic Matching!")
-                                                match_df = pd.DataFrame(match_display_data)
-                                                
-                                                sort_key = f"📋 EMR: {name_col}"
-                                                if sort_key in match_df.columns: match_df = match_df.sort_values(by=sort_key)
-                                                
-                                                match_df.insert(0, "✅ Select", True)
-                                                edited_match_df = st.data_editor(
-                                                    match_df, hide_index=True, use_container_width=True,
-                                                    disabled=[col for col in match_df.columns if col != "✅ Select"]
-                                                )
-                                                
-                                                selected_matches = edited_match_df[edited_match_df["✅ Select"] == True][f"📋 EMR: {name_col}"].tolist()
-                                                
-                                                if st.button(f"🚀 Mark Selected ({len(selected_matches)}) Matches as 'Done'", type="primary"):
-                                                    with st.spinner("Batch updating Google Sheets (1 Write Call)..."):
-                                                        status_idx = df.columns.get_loc('TECHO_Status') + 1
-                                                        cells_to_update = []
-                                                        
-                                                        for c_name in selected_matches:
-                                                            matching_rows = df.index[df[name_col].astype(str) == str(c_name)].tolist()
-                                                            for row_idx in matching_rows:
-                                                                cells_to_update.append(gspread.Cell(row=row_idx + 2, col=status_idx, value="Done"))
-                                                        
-                                                        if cells_to_update:
-                                                            sheet_write_with_retry(lambda: active_sheet.update_cells(cells_to_update), "TECHO queue update")
-                                                            
-                                                        st.toast(f"✅ Successfully synced {len(selected_matches)} records!", icon="🎉")
-                                                        get_techo_queue_data.clear() # 🚀 CLEAR MEMORY SO IT REFRESHES
-                                                        time.sleep(1)
-                                                        st.rerun()
-                                            else:
-                                                st.info("No matches found. Ensure your TECHO export contains the same children and DOBs.")
-
-                                        with sync_t2:
-                                            st.warning("These children are pending in your EMR but weren't found in the TECHO file.")
-                                            if not emr_only_df.empty:
-                                                disp_emr = emr_only_df.drop(columns=['TECHO_Status', '_sort_val'], errors='ignore').sort_values(by=name_col)
-                                                st.dataframe(disp_emr, use_container_width=True)
-
-                                        with sync_t3:
-                                            st.error("These children are pending in TECHO, but are NOT in your EMR pending queue.")
-                                            if not techo_only_df.empty:
-                                                disp_techo = techo_only_df.drop(columns=['Trans_Name', 'Clean_DOB'], errors='ignore').sort_values(by='Member Name')
-                                                st.dataframe(disp_techo, use_container_width=True)
-                                    else:
-                                        st.error("❌ The uploaded file is missing 'Member Name' or 'Date Of Birth' columns.")
-
-                            # ==========================================
-                            # ✍️ TAB 2: MANUAL MULTI-SELECT
-                            # ==========================================
-                            with tab_manual:
-                                st.write(f"### 📋 Pending Entries for {selected_location} ({len(loc_pending_df)} Children)")
-                                
-                                display_manual_df = loc_pending_df.drop(columns=['TECHO_Status', '_sort_val'], errors='ignore').sort_values(by=name_col)
-                                st.dataframe(display_manual_df, use_container_width=True)
-                                
-                                st.write("---")
-                                children_to_update = st.multiselect(f"Select multiple children to mark as 'Done':", display_manual_df[name_col].tolist())
-                                
-                                if st.button(f"🚀 Mark Selected ({len(children_to_update)}) as 'Done'"):
-                                    if children_to_update:
-                                        with st.spinner("Batch updating Google Sheets (1 Write Call)..."):
-                                            status_idx = df.columns.get_loc('TECHO_Status') + 1
-                                            cells_to_update = []
-                                            
-                                            for c_name in children_to_update:
-                                                matching_rows = df.index[df[name_col].astype(str) == str(c_name)].tolist()
-                                                for row_idx in matching_rows:
-                                                    cells_to_update.append(gspread.Cell(row=row_idx + 2, col=status_idx, value="Done"))
-                                            
-                                            if cells_to_update:
-                                                sheet_write_with_retry(lambda: active_sheet.update_cells(cells_to_update), "TECHO queue update")
-                                                
-                                            st.toast(f"✅ {len(children_to_update)} Statuses updated!", icon="🎉")
-                                            get_techo_queue_data.clear() # 🚀 CLEAR MEMORY SO IT REFRESHES
-                                            time.sleep(1)
-                                            st.rerun()
-                                    else:
-                                        st.warning("Please select at least one child.")
+    elif _techo_view == "🧾 Queue Builder":
+        st.info("School queue CSV in exact techo-automation "
+                "format. Download, drop into queues\\ on the PC, "
+                "run techo.bat school pilot/batch. Anganwadi "
+                "needs no queue - automation walks the TECHO "
+                "centre list itself.")
+        _pending_schools = sorted({
+            r["institution"] for r in _techo_records_all
+            if r["category"] == "School" and _techo_is_pending(r)
+            and r["institution"]})
+        if not _pending_schools:
+            st.success("🎉 No school TECHO entry pending.")
         else:
-            st.info(f"The {target_sheet_name} sheet is currently empty.")
-            
-    except Exception as e:
-        st.error(f"❌ Connection Error: {e}")
+            _q_inst = st.selectbox("School:", _pending_schools,
+                                   key="techo_queue_inst")
+            _q_mode = st.radio(
+                "Screening dates:",
+                ["All pending dates", "Single date",
+                 "Date range"],
+                horizontal=True, key="techo_queue_mode")
+            _q_start = _q_end = None
+            if _q_mode == "Single date":
+                _q_day = st.date_input(
+                    "Screening date:", key="techo_queue_day")
+                _q_start = _q_end = _q_day
+            elif _q_mode == "Date range":
+                _qc1, _qc2 = st.columns(2)
+                _q_start = _qc1.date_input(
+                    "From:", key="techo_queue_from")
+                _q_end = _qc2.date_input(
+                    "To:", key="techo_queue_to")
+            _q_rows = _techo_queue_rows(
+                _techo_records_all, _q_inst, _q_start, _q_end)
+            _q_counts = {"normal": 0, "easy": 0, "manual": 0}
+            for _r in _q_rows:
+                _conds = [c for c in _r["conditions"].split("; ")
+                          if c]
+                _q_counts[_techo_condition_group(_conds)] += 1
+            st.write(
+                "**{} children queued** - normal {}, "
+                "anemia/refractive {}, manual {}.".format(
+                    len(_q_rows), _q_counts["normal"],
+                    _q_counts["easy"], _q_counts["manual"]))
+            if _q_rows:
+                _q_preview = pd.DataFrame(_q_rows).drop(
+                    columns=["contact_number"], errors="ignore")
+                st.dataframe(_q_preview, hide_index=True,
+                             use_container_width=True)
+                _q_slug = "_".join(
+                    _techo_norm(_q_inst).split()) or "school"
+                _q_day_label = (
+                    _q_start.isoformat()
+                    if _q_start and _q_start == _q_end
+                    else "pending")
+                _q_all_csv = pd.DataFrame(
+                    _q_rows, columns=TECHO_QUEUE_FIELDS).to_csv(
+                    index=False).encode("utf-8")
+                st.download_button(
+                    "⬇️ Download queue (all classes)",
+                    data=_q_all_csv,
+                    file_name="queue_{}_{}_all.csv".format(
+                        _q_slug, _q_day_label),
+                    mime="text/csv",
+                    on_click=_techo_audit,
+                    args=("techo_queue_downloaded", len(_q_rows),
+                          "queue_all", _q_inst))
+                _q_classes = sorted({
+                    r["class_section"] for r in _q_rows})
+                for _cls in _q_classes:
+                    _cls_rows = [r for r in _q_rows
+                                 if r["class_section"] == _cls]
+                    _cls_slug = "".join(
+                        ch for ch in _techo_norm(_cls)
+                        if ch.isalnum()) or "na"
+                    st.download_button(
+                        "⬇️ Class {} queue ({})".format(
+                            _cls or "-", len(_cls_rows)),
+                        data=pd.DataFrame(
+                            _cls_rows,
+                            columns=TECHO_QUEUE_FIELDS).to_csv(
+                            index=False).encode("utf-8"),
+                        file_name="queue_{}_{}_class{}.csv".format(
+                            _q_slug, _q_day_label, _cls_slug),
+                        mime="text/csv",
+                        key="techo_queue_dl_{}".format(_cls_slug),
+                        on_click=_techo_audit,
+                        args=("techo_queue_downloaded",
+                              len(_cls_rows), "queue_class",
+                              _q_inst))
+
+    elif _techo_view == "🔄 Completion Sync":
+        _sync_route = st.radio(
+            "Route:",
+            ["Automation log / done-list upload",
+             "TECHO export reconciliation (phonetic)",
+             "Manual mark Done"],
+            horizontal=True, key="techo_sync_route")
+
+        if _sync_route == "Automation log / done-list upload":
+            st.info("Upload the automation run log or a done-list "
+                    "CSV/Excel (screening_id, or child name + DOB "
+                    "+ institution). Preview first, then confirm. "
+                    "Ambiguous matches are never guessed.")
+            _done_file = st.file_uploader(
+                "📥 Upload log / done-list",
+                type=["csv", "xlsx", "xls"],
+                key="techo_done_upload")
+            if _done_file is not None:
+                try:
+                    _done_df = (pd.read_csv(_done_file, dtype=str)
+                                if _done_file.name.lower()
+                                .endswith(".csv")
+                                else pd.read_excel(
+                                    _done_file, dtype=str))
+                    _done_df = _done_df.fillna("")
+                    _match = _techo_match_done(
+                        _techo_records_all,
+                        _done_df.to_dict("records"))
+                    st.write(
+                        "**Matched {}** pending children. "
+                        "Unmatched {}, ambiguous {}, "
+                        "ignored not-done {}.".format(
+                            len(_match["matched"]),
+                            _match["unmatched"],
+                            _match["ambiguous"],
+                            _match["ignored_not_done"]))
+                    if _match["matched"]:
+                        st.dataframe(pd.DataFrame(
+                            _techo_display_rows(
+                                _match["matched"])),
+                            hide_index=True,
+                            use_container_width=True)
+                        _confirm = st.checkbox(
+                            "I confirm these children are entered "
+                            "in TECHO",
+                            key="techo_done_confirm")
+                        if st.button(
+                                "🚀 Mark {} as Done".format(
+                                    len(_match["matched"])),
+                                type="primary",
+                                disabled=not _confirm):
+                            _techo_mark_done(
+                                _match["matched"],
+                                route="log_upload")
+                except Exception as _e:
+                    st.error("❌ Could not read upload: {}".format(
+                        _e))
+
+        elif _sync_route == \
+                "TECHO export reconciliation (phonetic)":
+            _rec_cat = st.radio(
+                "Queue:", ["🏫 School", "👶 Anganwadi"],
+                horizontal=True, key="techo_rec_cat")
+            _rec_category = ("School" if "School" in _rec_cat
+                             else "Anganwadi")
+            _rec_insts = sorted({
+                r["institution"] for r in _techo_records_all
+                if r["category"] == _rec_category
+                and _techo_is_pending(r) and r["institution"]})
+            if not _rec_insts:
+                st.success("🎉 Nothing pending in this queue.")
+            else:
+                _rec_inst = st.selectbox(
+                    "Institution:", _rec_insts,
+                    key="techo_rec_inst")
+                _rec_pending = [
+                    r for r in _techo_records_all
+                    if r["category"] == _rec_category
+                    and _techo_norm(r["institution"])
+                    == _techo_norm(_rec_inst)
+                    and _techo_is_pending(r)]
+                st.info("Upload the TECHO export for **{}** "
+                        "({} pending). Matches need same DOB + "
+                        "phonetic name score above 60%.".format(
+                            _rec_inst, len(_rec_pending)))
+                _rec_file = st.file_uploader(
+                    "📥 Upload TECHO Export (Excel/CSV)",
+                    type=["csv", "xlsx", "xls"],
+                    key="techo_rec_upload")
+                if _rec_file is not None:
+                    try:
+                        _rec_df = (
+                            pd.read_csv(_rec_file, dtype=str)
+                            if _rec_file.name.lower()
+                            .endswith(".csv")
+                            else pd.read_excel(_rec_file,
+                                               dtype=str))
+                        _rec_df = _rec_df.fillna("")
+                        _rec_cols = {str(c).strip().lower()
+                                     for c in _rec_df.columns}
+                        if "member name" not in _rec_cols or \
+                                "date of birth" not in _rec_cols:
+                            st.error(
+                                "❌ Export needs 'Member Name' "
+                                "and 'Date Of Birth' columns.")
+                        else:
+                            _rec = _techo_reconcile(
+                                _rec_pending,
+                                _rec_df.to_dict("records"))
+                            _rt1, _rt2, _rt3 = st.tabs([
+                                "✅ Matches ({})".format(
+                                    len(_rec["matched"])),
+                                "⚠️ Missing in TECHO ({})".format(
+                                    len(_rec["missing"])),
+                                "🛑 Extra in TECHO ({})".format(
+                                    len(_rec["extra"]))])
+                            with _rt1:
+                                if _rec["matched"]:
+                                    _match_rows = []
+                                    for _m in _rec["matched"]:
+                                        _r = _m["record"]
+                                        _match_rows.append({
+                                            "✅ Select": True,
+                                            "Match": "{}%".format(
+                                                int(_m["score"]
+                                                    * 100)),
+                                            "TECHO Name":
+                                                _m["techo_name"],
+                                            "Child": _r["name"],
+                                            "Class": _r["class"],
+                                            "Date": _r["date"],
+                                            "_row": _r["row"],
+                                            "_sheet": _r["sheet"],
+                                        })
+                                    _match_df = pd.DataFrame(
+                                        _match_rows)
+                                    _edited = st.data_editor(
+                                        _match_df,
+                                        hide_index=True,
+                                        use_container_width=True,
+                                        disabled=[
+                                            c for c in
+                                            _match_df.columns
+                                            if c != "✅ Select"],
+                                        column_config={
+                                            "_row": None,
+                                            "_sheet": None})
+                                    _selected_keys = {
+                                        (r["_sheet"], int(r["_row"]))
+                                        for _, r in
+                                        _edited[_edited["✅ Select"]
+                                                == True].iterrows()}
+                                    _selected = [
+                                        _m["record"]
+                                        for _m in _rec["matched"]
+                                        if (_m["record"]["sheet"],
+                                            _m["record"]["row"])
+                                        in _selected_keys]
+                                    if st.button(
+                                            "🚀 Mark selected ({}) "
+                                            "as Done".format(
+                                                len(_selected)),
+                                            type="primary"):
+                                        _techo_mark_done(
+                                            _selected,
+                                            route="phonetic",
+                                            institution=_rec_inst)
+                                else:
+                                    st.info("No matches found.")
+                            with _rt2:
+                                if _rec["missing"]:
+                                    st.dataframe(pd.DataFrame(
+                                        _techo_display_rows(
+                                            _rec["missing"])),
+                                        hide_index=True,
+                                        use_container_width=True)
+                            with _rt3:
+                                if _rec["extra"]:
+                                    st.dataframe(pd.DataFrame([{
+                                        "TECHO Name": t["name"],
+                                        "DOB": t["dob_obj"]
+                                        .strftime("%d-%m-%Y")
+                                        if t["dob_obj"] else "",
+                                    } for t in _rec["extra"]]),
+                                        hide_index=True,
+                                        use_container_width=True)
+                    except Exception as _e:
+                        st.error("❌ Could not read upload: {}"
+                                 .format(_e))
+
+        else:
+            _man_cat = st.radio(
+                "Queue:", ["🏫 School", "👶 Anganwadi"],
+                horizontal=True, key="techo_man_cat")
+            _man_category = ("School" if "School" in _man_cat
+                             else "Anganwadi")
+            _man_insts = sorted({
+                r["institution"] for r in _techo_records_all
+                if r["category"] == _man_category
+                and _techo_is_pending(r) and r["institution"]})
+            if not _man_insts:
+                st.success("🎉 Nothing pending in this queue.")
+            else:
+                _man_inst = st.selectbox(
+                    "Institution:", _man_insts,
+                    key="techo_man_inst")
+                _man_pending = sorted([
+                    r for r in _techo_records_all
+                    if r["category"] == _man_category
+                    and _techo_norm(r["institution"])
+                    == _techo_norm(_man_inst)
+                    and _techo_is_pending(r)],
+                    key=lambda r: (r["class"], r["name"]))
+                st.dataframe(pd.DataFrame(
+                    _techo_display_rows(_man_pending)),
+                    hide_index=True, use_container_width=True)
+                _man_labels = {
+                    "{} | Class {} | {} | row {}".format(
+                        r["name"], r["class"] or "-",
+                        r["date"], r["row"]): r
+                    for r in _man_pending}
+                _man_chosen = st.multiselect(
+                    "Select children entered in TECHO:",
+                    list(_man_labels.keys()),
+                    key="techo_man_chosen")
+                if st.button(
+                        "🚀 Mark selected ({}) as Done".format(
+                            len(_man_chosen)), type="primary"):
+                    _techo_mark_done(
+                        [_man_labels[k] for k in _man_chosen],
+                        route="manual", institution=_man_inst)
+
+    else:
+        _worklist = _techo_manual_worklist(_techo_records_all)
+        st.info("Children automation cannot enter: other-condition "
+                "school children, Anganwadi children with a "
+                "condition, age below 6 months. Enter manually "
+                "in TECHO, then mark Done here.")
+        st.metric("Manual entry pending", len(_worklist))
+        if _worklist:
+            st.dataframe(pd.DataFrame(
+                _techo_display_rows(_worklist)),
+                hide_index=True, use_container_width=True)
+            st.download_button(
+                "⬇️ Download manual worklist (with contact)",
+                data=pd.DataFrame(_techo_display_rows(
+                    _worklist, include_contact=True)).to_csv(
+                    index=False).encode("utf-8-sig"),
+                file_name="techo_manual_worklist.csv",
+                mime="text/csv",
+                on_click=_techo_audit,
+                args=("techo_worklist_downloaded", len(_worklist),
+                      "worklist", ""))
+            _wl_labels = {
+                "{} | {} | Class {} | {} | row {}".format(
+                    r["name"], r["institution"],
+                    r["class"] or "-", r["date"], r["row"]): r
+                for r in _worklist}
+            _wl_chosen = st.multiselect(
+                "Select children manually entered in TECHO:",
+                list(_wl_labels.keys()), key="techo_wl_chosen")
+            if st.button(
+                    "🚀 Mark selected ({}) as Done".format(
+                        len(_wl_chosen)), type="primary"):
+                _techo_mark_done(
+                    [_wl_labels[k] for k in _wl_chosen],
+                    route="manual_worklist")
+
 
 # ==========================================
 # MODULE 15: 🏥 CLINICAL OPERATIONS, IFA & VISIT LOG
