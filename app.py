@@ -699,7 +699,7 @@ AUTH_ALL_MODULES = [
     "13. Offline Batch Sync",
     "14. TECHO Automation Control Centre",
     "15. Clinical Follow-up & IFA Command Centre",
-    "16. CMTC Inpatient Tracker",
+    "16. CMTC Ward & Recovery Centre",
     "17. Facility Assessment & NQAS Readiness",
 ]
 # Preset -> modules the preset may OPEN. Write/delete/export controls
@@ -714,6 +714,7 @@ AUTH_PRESET_MODULES = {
         "8. School Directory", "9. Anganwadi Directory",
         "11. Annual FY Planner",
         "15. Clinical Follow-up & IFA Command Centre",
+        "16. CMTC Ward & Recovery Centre",
     ],
     "ANM": [
         "1. Daily Tour Plan", "2. Child Screening",
@@ -726,12 +727,13 @@ AUTH_PRESET_MODULES = {
         "7. Anemia Tracker", "8. School Directory",
         "9. Anganwadi Directory", "15. Clinical Follow-up & IFA Command Centre",
     ],
-    "CMTC": ["16. CMTC Inpatient Tracker"],
+    "CMTC": ["16. CMTC Ward & Recovery Centre"],
     "THO": [
         "1. Daily Tour Plan", "3. 4D Defect Registry",
         "4. Visual Analysis", "7. Anemia Tracker",
         "8. School Directory", "9. Anganwadi Directory",
         "10. Staff Directory", "12. Automated State Report",
+        "16. CMTC Ward & Recovery Centre",
     ],
     "Viewer": [
         "1. Daily Tour Plan", "3. 4D Defect Registry",
@@ -3027,7 +3029,7 @@ MODULE_TABS = {
     "13. Offline Batch Sync": (),
     "14. TECHO Automation Control Centre": ("df_facility_mapping",),
     "15. Clinical Follow-up & IFA Command Centre": ("df_facility_mapping",),
-    "16. CMTC Inpatient Tracker": (),
+    "16. CMTC Ward & Recovery Centre": (),
     "17. Facility Assessment & NQAS Readiness": ("df_aw_master", "df_all_students",
                       "df_facility_mapping", "df_directory"),
     "18. User Activity (Admin)": (),
@@ -9423,7 +9425,8 @@ CLIN_CMTC_TAB = "cmtc_referral"
 CLIN_IFA_TAB = "ifa_inventory"
 CLIN_DUE_DAYS = {"SAM": 7, "MAM": 14}
 CLIN_OUTCOMES = ("Counselled", "Admitted", "Recovered", "Discharged",
-                 "LAMA/Refused", "Migrated", "Death", "Pending")
+                 "LAMA/Refused", "Migrated", "Death", "Pending",
+                 "Post-discharge Follow-up")
 CLIN_RESOLVED = {"recovered", "discharged", "migrated", "death"}
 CLIN_CMTC_EXTRA_HEADERS = ["Team", "Due Date", "Last Contact Date",
                            "Outcome Date", "Row ID"]
@@ -9751,6 +9754,10 @@ def _clin_outcome_updates(rec, outcome, outcome_date,
         due = outcome_date + datetime.timedelta(days=interval)
     elif outcome in ("Admitted", "LAMA/Refused"):
         due = outcome_date + datetime.timedelta(days=14)
+    elif outcome == "Post-discharge Follow-up":
+        # CMTC discharge follow-up rhythm 7/14/21/28d then
+        # monthly x2: each ANM save steps the next weekly due.
+        due = outcome_date + datetime.timedelta(days=7)
     elif outcome == "Pending":
         base = rec.get("date_obj") or outcome_date
         due = base + datetime.timedelta(days=interval)
@@ -10605,6 +10612,1097 @@ def _clin_setup_headers():
     get_cmtc_referral_df.clear()
     return done
 
+
+# ==========================================
+# MODULE 16: CMTC WARD & RECOVERY CENTRE
+# Rebuilt 31 Dec 2026 (Nihar approved + bulk Excel upload):
+# Today's Ward / Admission (referral queue + walk-in) / Bulk
+# Upload (Priyanka's monthly Excel) / Discharge & Follow-up /
+# Reports. Every admission -- typed by Priyanka, picked from
+# the referral queue, or bulk-uploaded by Nihar -- auto-matches
+# the Module 15 SAM/MAM referral register and writes back
+# Admitted / Discharged + dates + follow-up due, so Module 15
+# finally knows which screened SAM/MAM children reached CMTC.
+# Ambiguous matches are never guessed. Priyanka: ward,
+# admission, discharge, bulk upload. MO: read-only own team.
+# THO: aggregate reports only. ANM: none (follow-ups arrive in
+# Module 15). Bulk-close / setup / contact export / death
+# outcome: Super Admin only. Radio views, per-view lazy loads,
+# last ttl=600 removed (app count 1 -> 0), row-identity writes,
+# audit counts only. Legacy shared CMTC/Admin passwords map to
+# CMTC / Super Admin until legacy login is disabled.
+# ==========================================
+CMTC_MENU = "16. CMTC Ward & Recovery Centre"
+CMTC_ADM_TAB = "cmtc_admissions"
+CMTC_WEIGHTS_TAB = "cmtc_daily_weights"
+CMTC_IMPORT_TAB = "cmtc_import_log"
+CMTC_ADM_HEADERS = [
+    "Admission Date", "Child Name", "Gender", "Age (Months)",
+    "Guardian Contact", "Village", "Referred By", "Diagnosis",
+    "Admission Weight", "Admission height", "Admission MUAC",
+    "Admission HB", "Medical complications", "Remarks",
+    "Current Weight", "Discharge Date", "Status"]
+CMTC_ADM_EXTRA_HEADERS = [
+    "Team", "DOB", "Referral Row ID", "Target Weight",
+    "Discharge Weight", "Discharge MUAC", "Outcome",
+    "Admission ID", "Source", "Entered By", "Updated At"]
+CMTC_WEIGHTS_HEADERS = ["Admission Row ID", "Admission ID",
+                        "Date", "Weight", "Entered By",
+                        "Created At"]
+CMTC_IMPORT_HEADERS = ["Batch ID", "Imported At", "Imported By",
+                       "File Name", "Rows Total", "Rows New",
+                       "Rows Duplicate", "Rows Invalid",
+                       "Rows Matched Referral", "Period Start",
+                       "Period End"]
+CMTC_OUTCOMES = (
+    "Recovered/Target Weight Achieved", "Defaulter (LAMA)",
+    "Referred to NRC/Higher Center", "Non-Responder",
+    "Discharged — outcome not recorded", "Death")
+CMTC_FOLLOWUP_DAYS = (7, 14, 21, 28, 56, 84)
+
+
+def _cmtc_can(user, action, team=""):
+    """Single permission gate for Module 16. Pure + tested."""
+    preset = str((user or {}).get("preset", "")).strip()
+    action = str(action or "").strip().lower()
+    team_id = _m2_team_id(team)
+    if preset == "Super Admin":
+        return action in (
+            "view_ward", "admission", "bulk_upload",
+            "daily_weight", "discharge", "death", "bulk_close",
+            "setup", "reports", "export_contacts")
+    if preset == "CMTC":
+        return action in (
+            "view_ward", "admission", "bulk_upload",
+            "daily_weight", "discharge")
+    if preset == "MO":
+        own = _m2_team_id((user or {}).get("team", ""))
+        if not own or (team_id and team_id != own):
+            return False
+        return action in ("view_ward", "reports")
+    if preset == "THO":
+        return action == "reports"
+    return False
+
+
+def _cmtc_allowed_teams(user, selected_team=""):
+    preset = str((user or {}).get("preset", "")).strip()
+    if preset in ("Super Admin", "CMTC", "THO"):
+        chosen = _m2_team_id(selected_team)
+        return {chosen} if chosen else {"1240315", "1240309"}
+    if preset == "MO":
+        own = _m2_team_id((user or {}).get("team", ""))
+        return {own} if own else set()
+    return set()
+
+
+def _cmtc_parse_date(value):
+    """ISO / DD-MM-YYYY / DD/MM/YYYY / US M-D-YYYY / Excel
+    datetime or serial -> date or None. Mixed formats in the
+    live register silently broke day-count maths."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, (int, float)) and value > 20000:
+        # Excel serial date (days since 1899-12-30).
+        try:
+            return (datetime.date(1899, 12, 30)
+                    + datetime.timedelta(days=int(value)))
+        except (ValueError, OverflowError):
+            return None
+    parsed = _techo_parse_date(value)
+    if parsed:
+        return parsed
+    text = _clin_clean(value).split(" ")[0]
+    for fmt in ("%m-%d-%Y", "%m/%d/%Y", "%d-%b-%Y",
+                "%d-%B-%Y", "%Y.%m.%d"):
+        try:
+            return datetime.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _cmtc_gender(value):
+    text = _clin_clean(value).lower()
+    if text.startswith("m"):
+        return "Male"
+    if text.startswith("f"):
+        return "Female"
+    return _clin_clean(value)
+
+
+def _cmtc_diagnosis(value):
+    text = _clin_clean(value)
+    low = text.lower()
+    if low.startswith("sam") or "severe acute" in low:
+        return "SAM"
+    if low.startswith("mam") or "moderate acute" in low:
+        return "MAM"
+    if "medical" in low or "complication" in low:
+        return "Medical complications"
+    return text
+
+
+def _cmtc_status_label(value):
+    """Blank status = legacy row, outcome never recorded --
+    NEVER counted as discharged (old history showed a false
+    0% recovery from exactly this)."""
+    text = _clin_clean(value)
+    if not text:
+        return "Legacy — outcome not recorded"
+    low = text.lower()
+    if low == "admitted":
+        return "Admitted"
+    for outcome in CMTC_OUTCOMES:
+        if low == outcome.lower():
+            return outcome
+    if "recover" in low or "target" in low:
+        return "Recovered/Target Weight Achieved"
+    if "lama" in low or "defaulter" in low or "left" in low:
+        return "Defaulter (LAMA)"
+    if "nrc" in low or "higher" in low or "referred" in low:
+        return "Referred to NRC/Higher Center"
+    if "non" in low and "respond" in low:
+        return "Non-Responder"
+    if "death" in low or "died" in low or "expired" in low:
+        return "Death"
+    if "discharg" in low:
+        return "Discharged — outcome not recorded"
+    return text
+
+
+_CMTC_ADM_ALIASES = {
+    "admission_date": ("admission date", "date of admission",
+                       "doa", "admitted on"),
+    "name": ("child name", "name", "patient name",
+             "child s name", "beneficiary name"),
+    "gender": ("gender", "sex"),
+    "age_months": ("age (months)", "age months",
+                   "age in months", "age"),
+    "contact": ("guardian contact", "contact",
+                "contact number", "mobile", "mobile number",
+                "phone", "guardian mobile"),
+    "village": ("village", "address", "village address",
+                "village / address"),
+    "referred_by": ("referred by", "referral source",
+                    "source of referral"),
+    "diagnosis": ("diagnosis", "category", "sam mam",
+                  "nutrition status", "type"),
+    "adm_weight": ("admission weight", "weight",
+                   "weight (kg)", "adm weight",
+                   "weight on admission"),
+    "adm_height": ("admission height", "height",
+                   "height (cm)", "adm height", "length"),
+    "adm_muac": ("admission muac", "muac", "muac (cm)"),
+    "adm_hb": ("admission hb", "hb", "hemoglobin",
+               "haemoglobin"),
+    "medical": ("medical complications", "complications",
+                "medical complication"),
+    "remarks": ("remarks", "remark", "notes", "note"),
+    "current_weight": ("current weight", "today s weight",
+                       "latest weight"),
+    "discharge_date": ("discharge date", "date of discharge",
+                       "dod", "discharged on"),
+    "status": ("status", "outcome", "discharge status",
+               "result"),
+    "team": ("team",),
+    "dob": ("dob", "date of birth", "birth date"),
+    "referral_row_id": ("referral row id",),
+    "target_weight": ("target weight",),
+    "discharge_weight": ("discharge weight",
+                         "weight on discharge"),
+    "discharge_muac": ("discharge muac", "muac on discharge"),
+    "outcome": ("outcome",),
+    "admission_id": ("admission id",),
+    "source": ("source",),
+    "entered_by": ("entered by",),
+    "updated_at": ("updated at",),
+    "institution": ("institution", "institute", "anganwadi",
+                    "awc name", "school"),
+}
+_CMTC_ADM_POS = {
+    "admission_date": 0, "name": 1, "gender": 2,
+    "age_months": 3, "contact": 4, "village": 5,
+    "referred_by": 6, "diagnosis": 7, "adm_weight": 8,
+    "adm_height": 9, "adm_muac": 10, "adm_hb": 11,
+    "medical": 12, "remarks": 13, "current_weight": 14,
+    "discharge_date": 15, "status": 16, "team": -1, "dob": -1,
+    "referral_row_id": -1, "target_weight": -1,
+    "discharge_weight": -1, "discharge_muac": -1,
+    "outcome": -1, "admission_id": -1, "source": -1,
+    "entered_by": -1, "updated_at": -1, "institution": -1}
+
+
+def _cmtc_target_weight(gender, height_cm):
+    """WHZ -2SD weight for height (discharge band), or None.
+    Same cutoff table as the shared classifier."""
+    sex = _clinical_sex(gender)
+    height = _clin_num(height_cm)
+    if sex not in _WHO_WHZ_CUTOFFS or not height \
+            or height < 45 or height > 120:
+        return None
+    table = _WHO_WHZ_CUTOFFS[sex]
+    if height in table:
+        return round(table[height][1], 2)
+    heights = sorted(table)
+    lower = max(h for h in heights if h <= height)
+    upper = min(h for h in heights if h >= height)
+    if upper == lower:
+        return round(table[lower][1], 2)
+    ratio = (height - lower) / (upper - lower)
+    return round(table[lower][1]
+                 + ratio * (table[upper][1]
+                            - table[lower][1]), 2)
+
+
+def _cmtc_gain(rec, today=None):
+    """(day_number, gain_g_per_kg_day or None)."""
+    today = today or datetime.date.today()
+    adm = rec.get("admission_obj")
+    end = rec.get("discharge_obj") or today
+    days = (end - adm).days if adm else None
+    adm_w = _clin_num(rec.get("adm_weight"))
+    cur_w = _clin_num(rec.get("discharge_weight")) \
+        or _clin_num(rec.get("current_weight"))
+    gain = None
+    if days and days > 0 and adm_w and cur_w:
+        gain = round((cur_w - adm_w) * 1000.0
+                     / (adm_w * days), 1)
+    return days, gain
+
+
+def _cmtc_flags(rec, today=None):
+    today = today or datetime.date.today()
+    if rec.get("status") != "Admitted":
+        return []
+    days, gain = _cmtc_gain(rec, today)
+    adm_w = _clin_num(rec.get("adm_weight"))
+    cur_w = _clin_num(rec.get("current_weight"))
+    flags = []
+    if days is not None and days >= 14:
+        flags.append("Day 14 due")
+    if days is not None and days > 21:
+        flags.append("Overdue discharge review")
+    if adm_w and cur_w and cur_w < adm_w:
+        flags.append("Weight loss")
+    elif days is not None and days >= 3 and adm_w and cur_w \
+            and cur_w <= adm_w:
+        flags.append("No gain")
+    if gain is not None and gain < 5 and days and days >= 7:
+        flags.append("Slow gain (<5 g/kg/day)")
+    return flags
+
+
+def _cmtc_parse_admissions(values, today=None):
+    """cmtc_admissions values -> record dicts with Sheet row
+    identity, honest status, day/gain/flags. Pure."""
+    today = today or datetime.date.today()
+    values = [list(r or []) for r in (values or [])]
+    if not values:
+        return [], []
+    header = [_clin_clean(h) for h in values[0]]
+    col = _clin_col_map(header, _CMTC_ADM_ALIASES,
+                        _CMTC_ADM_POS)
+    records = []
+    for pos, row in enumerate(values[1:]):
+        if not any(_clin_clean(c) for c in row):
+            continue
+
+        def _get(field, row=row):
+            idx = col.get(field, -1)
+            return _clin_clean(row[idx]) \
+                if 0 <= idx < len(row) else ""
+
+        adm_obj = _cmtc_parse_date(_get("admission_date"))
+        dis_obj = _cmtc_parse_date(_get("discharge_date"))
+        dob_obj = _cmtc_parse_date(_get("dob"))
+        status = _cmtc_status_label(
+            _get("outcome") or _get("status"))
+        age = _clin_num(_get("age_months"))
+        if age is None and dob_obj and adm_obj:
+            age = _age_months(dob_obj, adm_obj)
+        rec = {
+            "row": pos + 2,
+            "admission_date": _get("admission_date"),
+            "admission_obj": adm_obj,
+            "name": _get("name"),
+            "gender": _cmtc_gender(_get("gender")),
+            "age_months": age,
+            "contact": _get("contact"),
+            "village": _get("village"),
+            "institution": _get("institution"),
+            "referred_by": _get("referred_by"),
+            "diagnosis": _cmtc_diagnosis(_get("diagnosis")),
+            "adm_weight": _get("adm_weight"),
+            "adm_height": _get("adm_height"),
+            "adm_muac": _get("adm_muac"),
+            "adm_hb": _get("adm_hb"),
+            "medical": _get("medical"),
+            "remarks": _get("remarks"),
+            "current_weight": _get("current_weight"),
+            "discharge_date": _get("discharge_date"),
+            "discharge_obj": dis_obj,
+            "status_raw": _get("status"),
+            "status": status,
+            "team": _m2_team_id(_get("team")),
+            "dob": _get("dob"), "dob_obj": dob_obj,
+            "referral_row_id": _get("referral_row_id"),
+            "target_weight": _get("target_weight"),
+            "discharge_weight": _get("discharge_weight"),
+            "discharge_muac": _get("discharge_muac"),
+            "outcome": _get("outcome"),
+            "admission_id": _get("admission_id"),
+            "source": _get("source"),
+            "entered_by": _get("entered_by"),
+        }
+        if not rec["target_weight"]:
+            target = _cmtc_target_weight(
+                rec["gender"], rec["adm_height"])
+            rec["target_weight"] = str(target) if target else ""
+        days, gain = _cmtc_gain(rec, today)
+        rec["days"] = days
+        rec["gain"] = gain
+        rec["flags"] = _cmtc_flags(rec, today)
+        rec["active"] = status == "Admitted"
+        rec["legacy"] = status.startswith("Legacy")
+        records.append(rec)
+    return header, records
+
+
+def _cmtc_ward(records, teams=None, include_unassigned=True):
+    """Active ward, longest-stay first, team-locked when a
+    team set is given (MO). Unassigned-team legacy rows are
+    Admin/CMTC visible only."""
+    out = []
+    for rec in records or []:
+        if not rec.get("active"):
+            continue
+        if teams is not None:
+            if rec.get("team"):
+                if rec["team"] not in set(teams):
+                    continue
+            elif not include_unassigned:
+                continue
+        out.append(rec)
+    out.sort(key=lambda r: (
+        -(r["days"] if r.get("days") is not None else -1),
+        r.get("name", "")))
+    return out
+
+
+def _cmtc_contact_key(value):
+    digits = _re.sub(r"\D", "", str(value or ""))
+    return digits[-10:] if len(digits) >= 10 else ""
+
+
+def _cmtc_match_referral(adm, referral_records):
+    """Auto-match one admission to the Module 15 referral
+    register. Returns (state, rec_or_None, reason):
+    matched / ambiguous / unmatched / already_admitted.
+    Canonical name drops the mother token (roster vs log
+    naming). Ambiguous is NEVER guessed -- it stays for
+    manual checking and no write-back happens."""
+    referrals = list(referral_records or [])
+    row_id = _clin_clean(adm.get("referral_row_id"))
+    if row_id:
+        for rec in referrals:
+            if str(rec.get("row")) == row_id \
+                    or _clin_clean(rec.get("row_id")) == row_id:
+                return ("matched", rec, "referral row id")
+    name_key = _cov_name_key(adm.get("name", ""))
+    if not name_key:
+        return ("unmatched", None, "no child name")
+    same_name = [r for r in referrals
+                 if _cov_name_key(r.get("name", "")) == name_key]
+    if not same_name:
+        return ("unmatched", None, "name not in referral register")
+    adm_obj = adm.get("admission_obj") \
+        or _cmtc_parse_date(adm.get("admission_date"))
+    dob_obj = adm.get("dob_obj") \
+        or _cmtc_parse_date(adm.get("dob"))
+    contact = _cmtc_contact_key(adm.get("contact"))
+    village = _sr_norm_text(adm.get("village"))
+    institution = _sr_norm_text(adm.get("institution"))
+
+    def _pick(candidates, reason):
+        if len(candidates) == 1:
+            return ("matched", candidates[0], reason)
+        if len(candidates) > 1:
+            # Prefer the latest unresolved referral on/before
+            # admission when that leaves exactly one.
+            unresolved = [
+                r for r in candidates if not r.get("resolved")
+                and r.get("current_status") != "Admitted"]
+            if adm_obj:
+                before = [r for r in unresolved
+                          if r.get("date_obj")
+                          and r["date_obj"] <= adm_obj]
+                if len(before) == 1:
+                    return ("matched", before[0],
+                            reason + " + latest referral")
+            if len(unresolved) == 1:
+                return ("matched", unresolved[0],
+                        reason + " + only unresolved")
+            return ("ambiguous", None,
+                    "{} referral rows match ({})".format(
+                        len(candidates), reason))
+        return None
+
+    # Sequential strong-identifier filtering: each identifier
+    # that matches anyone narrows the candidate set (twins
+    # sharing name+DOB are separated by guardian contact);
+    # an identifier matching nobody (typo) is ignored rather
+    # than vetoing a contact match.
+    candidates = same_name
+    reasons = []
+    if dob_obj:
+        narrowed = [r for r in candidates
+                    if r.get("dob_obj") == dob_obj]
+        if narrowed:
+            candidates, reasons = narrowed, reasons + ["DOB"]
+    if contact:
+        narrowed = [r for r in candidates
+                    if _cmtc_contact_key(r.get("contact"))
+                    == contact]
+        if narrowed:
+            candidates = narrowed
+            reasons.append("guardian contact")
+    if village:
+        narrowed = [r for r in candidates
+                    if _sr_norm_text(r.get("village"))
+                    == village]
+        if narrowed:
+            candidates = narrowed
+            reasons.append("village")
+    if institution:
+        narrowed = [r for r in candidates
+                    if _sr_norm_text(r.get("institution"))
+                    == institution]
+        if narrowed:
+            candidates = narrowed
+            reasons.append("institution")
+    age = _clin_num(adm.get("age_months"))
+    if age is not None and adm_obj and len(candidates) > 1:
+        aged = []
+        for rec in candidates:
+            if rec.get("dob_obj"):
+                ref_age = _age_months(rec["dob_obj"], adm_obj)
+                if ref_age is not None \
+                        and abs(ref_age - age) <= 2:
+                    aged.append(rec)
+        if aged:
+            candidates = aged
+            reasons.append("age")
+    if reasons:
+        hit = _pick(candidates,
+                    "name + " + " + ".join(reasons))
+        if hit:
+            return hit
+    hit = _pick(same_name, "unique name in register")
+    if hit:
+        return hit
+    return ("unmatched", None, "no safe match")
+
+
+def _cmtc_referral_writeback(adm, referral_rec, route):
+    """Header -> value cells for the matched cmtc_referral
+    row. Admitted -> Admitted + admission date + 14d check.
+    Discharged -> Post-discharge Follow-up (Module 15 queue,
+    due discharge +7d; rhythm 7/14/21/28d then monthly x2 is
+    stepped by ANM outcome saves) except Death -> Death.
+    Remarks append, never overwrite."""
+    adm_obj = adm.get("admission_obj") \
+        or _cmtc_parse_date(adm.get("admission_date"))
+    dis_obj = adm.get("discharge_obj") \
+        or _cmtc_parse_date(adm.get("discharge_date"))
+    status = _cmtc_status_label(
+        adm.get("outcome") or adm.get("status"))
+    old = _clin_clean(referral_rec.get("remarks", ""))
+    if status == "Admitted" or not dis_obj:
+        outcome = "Admitted"
+        due = (adm_obj + datetime.timedelta(days=14)
+               if adm_obj else None)
+        note = "[{} CMTC admitted{}]".format(
+            adm_obj.isoformat() if adm_obj else "?",
+            " via " + route if route else "")
+        outcome_date = adm_obj
+    elif status == "Death":
+        outcome = "Death"
+        due = None
+        note = "[{} CMTC death recorded{}]".format(
+            dis_obj.isoformat(),
+            " via " + route if route else "")
+        outcome_date = dis_obj
+    else:
+        outcome = "Post-discharge Follow-up"
+        due = dis_obj + datetime.timedelta(
+            days=CMTC_FOLLOWUP_DAYS[0])
+        note = "[{} CMTC discharged: {}{}]".format(
+            dis_obj.isoformat(), status,
+            " via " + route if route else "")
+        outcome_date = dis_obj
+    merged = (old + " | " + note).strip(" |") if old else note
+    updates = {
+        "Current Status": outcome,
+        "Follow-up Remarks": merged[:900],
+        "Due Date": due.isoformat() if due else "",
+        "Last Contact Date": (outcome_date.isoformat()
+                              if outcome_date else ""),
+        "Outcome Date": (outcome_date.isoformat()
+                         if outcome_date else ""),
+        "Team": referral_rec.get("team", "")
+        or adm.get("team", ""),
+    }
+    if adm_obj:
+        updates["Admission Date"] = adm_obj.isoformat()
+    return updates
+
+
+def _cmtc_admission_row(adm, header, entered_by="",
+                        source=""):
+    """Admission dict -> Sheet row aligned to the LIVE header
+    (extra columns only when setup has added them)."""
+    status = _cmtc_status_label(
+        adm.get("outcome") or adm.get("status"))
+    target = adm.get("target_weight") or _cmtc_target_weight(
+        adm.get("gender"), adm.get("adm_height"))
+    values = {
+        "Admission Date": adm.get("admission_date", ""),
+        "Child Name": adm.get("name", ""),
+        "Gender": _cmtc_gender(adm.get("gender")),
+        "Age (Months)": adm.get("age_months", ""),
+        "Guardian Contact": adm.get("contact", ""),
+        "Village": adm.get("village", ""),
+        "Referred By": adm.get("referred_by", ""),
+        "Diagnosis": _cmtc_diagnosis(adm.get("diagnosis")),
+        "Admission Weight": adm.get("adm_weight", ""),
+        "Admission height": adm.get("adm_height", ""),
+        "Admission MUAC": adm.get("adm_muac", ""),
+        "Admission HB": adm.get("adm_hb", ""),
+        "Medical complications": adm.get("medical", ""),
+        "Remarks": adm.get("remarks", ""),
+        "Current Weight": adm.get("current_weight")
+        or adm.get("discharge_weight")
+        or adm.get("adm_weight", ""),
+        "Discharge Date": adm.get("discharge_date", ""),
+        "Status": status,
+        "Team": adm.get("team", ""),
+        "DOB": adm.get("dob", ""),
+        "Referral Row ID": adm.get("referral_row_id", ""),
+        "Target Weight": target if target else "",
+        "Discharge Weight": adm.get("discharge_weight", ""),
+        "Discharge MUAC": adm.get("discharge_muac", ""),
+        "Outcome": status if status != "Admitted" else "",
+        "Admission ID": adm.get("admission_id", ""),
+        "Source": source or adm.get("source", ""),
+        "Entered By": entered_by,
+        "Updated At": datetime.date.today().isoformat(),
+    }
+    by_norm = {_sr_norm_text(k): v for k, v in values.items()}
+    return [by_norm.get(_sr_norm_text(h), "")
+            for h in (header or CMTC_ADM_HEADERS)]
+
+
+def _cmtc_read_upload(data, filename):
+    """Excel/CSV bytes -> list of row lists. Title rows above
+    the real header are kept; the parser finds the header."""
+    name = str(filename or "").lower()
+    if name.endswith(".csv"):
+        import csv as _csv
+        import io as _io
+        text = data.decode("utf-8-sig", errors="replace")
+        return [list(r) for r in _csv.reader(
+            _io.StringIO(text))]
+    from openpyxl import load_workbook
+    wb = load_workbook(BytesIO(data), read_only=True,
+                       data_only=True)
+    ws = wb.active
+    rows = []
+    for row in ws.iter_rows(values_only=True):
+        rows.append(["" if c is None else c for c in row])
+    return rows
+
+
+def _cmtc_upload_preview(values, existing_records,
+                         referral_records,
+                         default_status="Admitted",
+                         today=None):
+    """Priyanka's monthly Excel -> preview buckets. Header row
+    is found by child-name alias within the first 10 rows
+    (title rows tolerated). Duplicates = same canonical name
+    + admission date already in register or earlier in file.
+    Invalid = no name or no admission date. Every new row is
+    auto-matched to the referral register. Pure."""
+    today = today or datetime.date.today()
+    values = [list(r or []) for r in (values or [])]
+    header_at = -1
+    name_aliases = {_sr_norm_text(a)
+                    for a in _CMTC_ADM_ALIASES["name"]}
+    for idx, row in enumerate(values[:10]):
+        if any(_sr_norm_text(c) in name_aliases for c in row):
+            header_at = idx
+            break
+    if header_at < 0:
+        return {"error": "No header row with a child-name "
+                "column found in the first 10 rows. Use the "
+                "template download below.",
+                "new": [], "duplicate": [], "invalid": [],
+                "total": 0}
+    header = [_clin_clean(h) for h in values[header_at]]
+    col = _clin_col_map(header, _CMTC_ADM_ALIASES, {})
+    existing_keys = set()
+    for rec in existing_records or []:
+        if rec.get("admission_obj"):
+            existing_keys.add((
+                _cov_name_key(rec.get("name", "")),
+                rec["admission_obj"].isoformat()))
+    seen, new, duplicate, invalid = set(), [], [], []
+    for pos, row in enumerate(values[header_at + 1:]):
+        if not any(_clin_clean(c) for c in row):
+            continue
+
+        def _get(field, row=row):
+            idx = col.get(field, -1)
+            return row[idx] if 0 <= idx < len(row) else ""
+
+        adm_obj = _cmtc_parse_date(_get("admission_date"))
+        dis_obj = _cmtc_parse_date(_get("discharge_date"))
+        dob_obj = _cmtc_parse_date(_get("dob"))
+        status_raw = _clin_clean(
+            _get("outcome") or _get("status"))
+        if status_raw:
+            status = _cmtc_status_label(status_raw)
+        elif dis_obj:
+            status = "Discharged — outcome not recorded"
+        else:
+            status = _cmtc_status_label(default_status)
+        age = _clin_num(_get("age_months"))
+        if age is None and dob_obj and adm_obj:
+            age = _age_months(dob_obj, adm_obj)
+        adm = {
+            "file_row": header_at + pos + 2,
+            "admission_date": adm_obj.isoformat()
+            if adm_obj else _clin_clean(
+                _get("admission_date")),
+            "admission_obj": adm_obj,
+            "name": _clin_clean(_get("name")),
+            "gender": _cmtc_gender(_get("gender")),
+            "age_months": int(age) if age is not None else "",
+            "contact": _clin_clean(_get("contact")),
+            "village": _clin_clean(_get("village")),
+            "institution": _clin_clean(_get("institution")),
+            "referred_by": _clin_clean(_get("referred_by"))
+            or "RBSK Mobile Team",
+            "diagnosis": _cmtc_diagnosis(_get("diagnosis")),
+            "adm_weight": _clin_clean(_get("adm_weight")),
+            "adm_height": _clin_clean(_get("adm_height")),
+            "adm_muac": _clin_clean(_get("adm_muac")),
+            "adm_hb": _clin_clean(_get("adm_hb")),
+            "medical": _clin_clean(_get("medical")),
+            "remarks": _clin_clean(_get("remarks")),
+            "current_weight": _clin_clean(
+                _get("current_weight")),
+            "discharge_date": dis_obj.isoformat()
+            if dis_obj else "",
+            "discharge_obj": dis_obj,
+            "discharge_weight": _clin_clean(
+                _get("discharge_weight")),
+            "discharge_muac": _clin_clean(
+                _get("discharge_muac")),
+            "status": status, "outcome": status
+            if status != "Admitted" else "",
+            "team": _m2_team_id(_get("team")),
+            "dob": dob_obj.isoformat() if dob_obj else "",
+            "dob_obj": dob_obj,
+            "referral_row_id": _clin_clean(
+                _get("referral_row_id")),
+            "warnings": [],
+        }
+        if not adm["name"] or not adm_obj:
+            adm["reason"] = ("child name missing"
+                             if not adm["name"] else
+                             "admission date missing/"
+                             "unreadable")
+            invalid.append(adm)
+            continue
+        if adm_obj > today:
+            adm["warnings"].append("admission date in future")
+        if dis_obj and dis_obj < adm_obj:
+            adm["warnings"].append(
+                "discharge before admission")
+        if not _clin_num(adm["adm_weight"]):
+            adm["warnings"].append("admission weight missing")
+        if status == "Admitted" \
+                and (today - adm_obj).days > 45:
+            adm["warnings"].append(
+                "still Admitted >45 days, no discharge "
+                "recorded")
+        key = (_cov_name_key(adm["name"]),
+               adm_obj.isoformat())
+        if key in existing_keys or key in seen:
+            adm["reason"] = ("already in admissions register"
+                             if key in existing_keys else
+                             "duplicate inside this file")
+            duplicate.append(adm)
+            continue
+        seen.add(key)
+        state, rec, reason = _cmtc_match_referral(
+            adm, referral_records)
+        adm["match_state"] = state
+        adm["match_reason"] = reason
+        adm["referral_rec"] = rec
+        if rec is not None:
+            adm["referral_row_id"] = str(rec.get("row", ""))
+            if not adm["team"]:
+                adm["team"] = rec.get("team", "")
+            if not adm["dob"] and rec.get("dob_obj"):
+                adm["dob"] = rec["dob_obj"].isoformat()
+                adm["dob_obj"] = rec["dob_obj"]
+        new.append(adm)
+    matched = [a for a in new if a["match_state"] == "matched"]
+    dates = [a["admission_obj"] for a in new
+             if a.get("admission_obj")]
+    return {
+        "error": "", "header": header, "new": new,
+        "duplicate": duplicate, "invalid": invalid,
+        "total": len(new) + len(duplicate) + len(invalid),
+        "matched": len(matched),
+        "ambiguous": sum(1 for a in new
+                         if a["match_state"] == "ambiguous"),
+        "unmatched": sum(1 for a in new
+                         if a["match_state"] == "unmatched"),
+        "period_start": min(dates).isoformat() if dates else "",
+        "period_end": max(dates).isoformat() if dates else "",
+    }
+
+
+def _cmtc_bulk_close_preview(records, cutoff):
+    """Admin bulk-close: Admitted/blank-status admissions
+    strictly before cutoff (the stale 30 + 42 legacy rows)
+    close as Discharged — outcome not recorded. Recovery is
+    never invented; discharge date stays blank."""
+    close, held = [], {"recent": 0, "already_closed": 0,
+                       "undated": 0}
+    for rec in records or []:
+        if not (rec.get("active") or rec.get("legacy")):
+            held["already_closed"] += 1
+            continue
+        if not rec.get("admission_obj"):
+            held["undated"] += 1
+            continue
+        if rec["admission_obj"] >= cutoff:
+            held["recent"] += 1
+            continue
+        close.append(rec)
+    return {"close": close, "held": held, "cutoff": cutoff}
+
+
+def _cmtc_monthly_report(admissions, referrals, months=12,
+                         today=None):
+    """Monthly aggregates: admissions, exits by outcome,
+    recovery rate (recovered / all exits with recorded
+    outcome, LAMA separate), median stay + gain, and
+    referral->admission conversion (matched admissions /
+    SAM+MAM referrals that month). Legacy blank-status rows
+    are never exits. Pure."""
+    today = today or datetime.date.today()
+    keys = []
+    year, month = today.year, today.month
+    for _ in range(months):
+        keys.append("{:04d}-{:02d}".format(year, month))
+        month -= 1
+        if month == 0:
+            month, year = 12, year - 1
+    keys = list(reversed(keys))
+    rows = {k: {"month": k, "admissions": 0, "sam": 0,
+                "mam": 0, "exits": 0, "recovered": 0,
+                "lama": 0, "referred_nrc": 0,
+                "non_responder": 0, "death": 0,
+                "outcome_not_recorded": 0, "stays": [],
+                "gains": [], "matched_admissions": 0,
+                "referrals": 0}
+            for k in keys}
+    for rec in admissions or []:
+        adm = rec.get("admission_obj")
+        if adm:
+            key = adm.strftime("%Y-%m")
+            if key in rows:
+                rows[key]["admissions"] += 1
+                diag = str(rec.get("diagnosis", "")).upper()
+                if diag == "SAM":
+                    rows[key]["sam"] += 1
+                elif diag == "MAM":
+                    rows[key]["mam"] += 1
+                if rec.get("referral_row_id"):
+                    rows[key]["matched_admissions"] += 1
+        dis = rec.get("discharge_obj")
+        status = rec.get("status", "")
+        if dis and status in CMTC_OUTCOMES:
+            key = dis.strftime("%Y-%m")
+            if key in rows:
+                rows[key]["exits"] += 1
+                field = {
+                    "Recovered/Target Weight Achieved":
+                        "recovered",
+                    "Defaulter (LAMA)": "lama",
+                    "Referred to NRC/Higher Center":
+                        "referred_nrc",
+                    "Non-Responder": "non_responder",
+                    "Death": "death",
+                    "Discharged — outcome not recorded":
+                        "outcome_not_recorded",
+                }[status]
+                rows[key][field] += 1
+                days, gain = _cmtc_gain(rec, today)
+                if days is not None and days >= 0:
+                    rows[key]["stays"].append(days)
+                if gain is not None:
+                    rows[key]["gains"].append(gain)
+    for rec in referrals or []:
+        if str(rec.get("nutrition", "")).upper() \
+                not in ("SAM", "MAM"):
+            continue
+        date_obj = rec.get("date_obj")
+        if date_obj:
+            key = date_obj.strftime("%Y-%m")
+            if key in rows:
+                rows[key]["referrals"] += 1
+
+    def _median(vals):
+        if not vals:
+            return None
+        ordered = sorted(vals)
+        mid = len(ordered) // 2
+        if len(ordered) % 2:
+            return ordered[mid]
+        return round((ordered[mid - 1] + ordered[mid]) / 2, 1)
+
+    out = []
+    for key in keys:
+        row = rows[key]
+        recorded_exits = row["exits"] \
+            - row["outcome_not_recorded"]
+        row["recovery_rate"] = (
+            round(100.0 * row["recovered"] / recorded_exits, 1)
+            if recorded_exits else None)
+        row["median_stay_days"] = _median(row.pop("stays"))
+        row["median_gain"] = _median(row.pop("gains"))
+        row["conversion"] = (
+            round(100.0 * row["matched_admissions"]
+                  / row["referrals"], 1)
+            if row["referrals"] else None)
+        out.append(row)
+    return out
+
+
+def _cmtc_template_excel():
+    """Blank monthly-upload template for Priyanka: exact
+    headers the parser reads, no sample child invented."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "CMTC Admissions"
+    headers = [
+        "Admission Date", "Child Name", "Gender", "DOB",
+        "Age (Months)", "Guardian Contact", "Village",
+        "Institution", "Referred By", "Diagnosis",
+        "Admission Weight", "Admission Height",
+        "Admission MUAC", "Admission HB",
+        "Medical Complications", "Discharge Date",
+        "Discharge Weight", "Discharge MUAC", "Status",
+        "Remarks"]
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="FCE4E4")
+        cell.alignment = Alignment(wrap_text=True)
+    widths = [14, 26, 9, 12, 11, 15, 16, 20, 16, 11, 14, 14,
+              13, 12, 20, 14, 15, 14, 26, 24]
+    from openpyxl.utils import get_column_letter
+    for idx, width in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = width
+    ws.freeze_panes = "A2"
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _cmtc_report_excel(rows, title, generated_on):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "CMTC Monthly"
+    headers = ["Month", "Admissions", "SAM", "MAM", "Exits",
+               "Recovered", "LAMA", "Referred NRC",
+               "Non-Responder", "Death",
+               "Outcome Not Recorded", "Recovery Rate %",
+               "Median Stay (days)",
+               "Median Gain (g/kg/day)",
+               "SAM/MAM Referrals",
+               "Matched Admissions", "Conversion %"]
+    fields = ["month", "admissions", "sam", "mam", "exits",
+              "recovered", "lama", "referred_nrc",
+              "non_responder", "death",
+              "outcome_not_recorded", "recovery_rate",
+              "median_stay_days", "median_gain", "referrals",
+              "matched_admissions", "conversion"]
+    ws.merge_cells(start_row=1, start_column=1, end_row=1,
+                   end_column=len(headers))
+    ws.cell(row=1, column=1, value=title).font = Font(
+        bold=True, size=13)
+    ws.merge_cells(start_row=2, start_column=1, end_row=2,
+                   end_column=len(headers))
+    ws.cell(
+        row=2, column=1,
+        value="Generated {} - aggregate only, no child names "
+              "or contacts".format(
+                  generated_on.isoformat()))
+    ws.append([])
+    ws.append(headers)
+    for cell in ws[4]:
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="FCE4E4")
+        cell.alignment = Alignment(wrap_text=True)
+    for row in rows or []:
+        ws.append([row.get(f, "") if row.get(f) is not None
+                   else "" for f in fields])
+    from openpyxl.utils import get_column_letter
+    for idx in range(1, len(headers) + 1):
+        ws.column_dimensions[get_column_letter(idx)].width = 14
+    ws.column_dimensions["A"].width = 10
+    ws.freeze_panes = "A5"
+    ws.print_title_rows = "1:4"
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _cmtc_report_pdf(rows, title, generated_on):
+    """Aggregate monthly PDF (no names/contacts)."""
+    from fpdf import FPDF
+    pdf = FPDF(orientation="L", unit="pt", format="A4")
+    pdf.set_auto_page_break(True, margin=36)
+    pdf.add_page()
+    pdf.set_font("helvetica", "B", 14)
+    pdf.cell(0, 20, title[:110], new_x="LMARGIN",
+             new_y="NEXT")
+    pdf.set_font("helvetica", "", 9)
+    pdf.cell(0, 14, "Generated {} - aggregate only".format(
+        generated_on.isoformat()), new_x="LMARGIN",
+        new_y="NEXT")
+    headers = ["Month", "Adm", "SAM", "MAM", "Exits", "Rec",
+               "LAMA", "NRC", "NonR", "Death", "Rec %",
+               "Stay", "Gain", "Ref", "Matched", "Conv %"]
+    fields = ["month", "admissions", "sam", "mam", "exits",
+              "recovered", "lama", "referred_nrc",
+              "non_responder", "death", "recovery_rate",
+              "median_stay_days", "median_gain", "referrals",
+              "matched_admissions", "conversion"]
+    width = (pdf.w - 72) / len(headers)
+    pdf.set_font("helvetica", "B", 8)
+    for head in headers:
+        pdf.cell(width, 16, head, border=1, align="C")
+    pdf.ln()
+    pdf.set_font("helvetica", "", 8)
+    for row in rows or []:
+        for field in fields:
+            value = row.get(field)
+            pdf.cell(width, 15,
+                     "" if value is None else str(value),
+                     border=1, align="C")
+        pdf.ln()
+    return bytes(pdf.output())
+
+
+# ---------- Sheet IO (shared cache, row-identity writes) ----------
+@st.cache_data(max_entries=4)
+def _cmtc_load_tab(tab_name):
+    """Module 16 tab values, own shared cache (Module 5/14/15
+    pattern). No TTL -- this removes the app's last ttl=600."""
+    try:
+        values = get_spreadsheet().worksheet(
+            tab_name).get_all_values()
+        return values, None
+    except Exception as e:
+        return [], str(e)
+
+
+def _cmtc_audit(event, details=""):
+    try:
+        _auth_audit(event, module=CMTC_MENU,
+                    details=str(details or "")[:300])
+        _auth_flush_audit()
+    except Exception:
+        pass
+
+
+def _cmtc_clear_caches():
+    _cmtc_load_tab.clear()
+    _clin_load_tab.clear()
+    get_cmtc_referral_df.clear()
+    get_cmtc_admissions_df.clear()
+
+
+def _cmtc_setup():
+    """Admin setup: additive headers on cmtc_admissions,
+    create daily-weights + import-log tabs, read-back verify.
+    Caller gates backup confirm."""
+    sheet = get_spreadsheet()
+    done = []
+    ws = sheet.worksheet(CMTC_ADM_TAB)
+    header = [_clin_clean(h) for h in ws.row_values(1)]
+    if not any(header):
+        ws.update(range_name="A1",
+                  values=[CMTC_ADM_HEADERS
+                          + CMTC_ADM_EXTRA_HEADERS],
+                  value_input_option="RAW")
+        done.append("{}: headers created".format(CMTC_ADM_TAB))
+    else:
+        missing = [h for h in CMTC_ADM_EXTRA_HEADERS
+                   if _sr_norm_text(h) not in
+                   {_sr_norm_text(x) for x in header}]
+        if missing:
+            start = len(header) + 1
+            ws.update(
+                range_name=_clin_cell_ref(1, start - 1),
+                values=[missing], value_input_option="RAW")
+            done.append("{}: +{}".format(
+                CMTC_ADM_TAB, ", ".join(missing)))
+    for tab, headers in ((CMTC_WEIGHTS_TAB,
+                          CMTC_WEIGHTS_HEADERS),
+                         (CMTC_IMPORT_TAB,
+                          CMTC_IMPORT_HEADERS)):
+        try:
+            tws = sheet.worksheet(tab)
+            theader = [_clin_clean(h)
+                       for h in tws.row_values(1)]
+            if not any(theader):
+                tws.update(range_name="A1", values=[headers],
+                           value_input_option="RAW")
+                done.append("{}: headers created".format(tab))
+        except Exception:
+            tws = sheet.add_worksheet(
+                title=tab, rows=2000, cols=len(headers))
+            tws.update(range_name="A1", values=[headers],
+                       value_input_option="RAW")
+            done.append("{}: created".format(tab))
+    got = {_sr_norm_text(h) for h in
+           sheet.worksheet(CMTC_ADM_TAB).row_values(1)}
+    absent = [h for h in CMTC_ADM_EXTRA_HEADERS
+              if _sr_norm_text(h) not in got]
+    if absent:
+        raise RuntimeError(
+            "cmtc_admissions header verification failed: "
+            + ", ".join(absent))
+    _cmtc_clear_caches()
+    return done
+
+
 def clear_module_caches(menu_choice):
     """Targeted Sync: refetch only the current module's data.
 
@@ -10660,8 +11758,8 @@ def clear_module_caches(menu_choice):
         # so other logins refetch. No TTL.
         _clin_load_tab.clear()
         get_cmtc_referral_df.clear()
-    if menu_choice == "16. CMTC Inpatient Tracker":
-        get_cmtc_referral_df.clear()
+    if menu_choice == CMTC_MENU:
+        _cmtc_clear_caches()
     if menu_choice == "1. Daily Tour Plan":
         # State Review dashboard reads both CMTC registers; manual Sync
         # on Module 1 refetches them. No TTL anywhere.
@@ -16228,212 +17326,1051 @@ elif menu == "13. Offline Batch Sync":
 
 
 # ==========================================
-# MODULE 16: 🏥 CMTC INPATIENT TRACKER (14-Day Ward)
+# MODULE 16: CMTC WARD & RECOVERY CENTRE
+# Radio views, only chosen view runs. Bulk Excel upload +
+# referral auto-match write-back (see helpers above).
 # ==========================================
-elif menu == "16. CMTC Inpatient Tracker":
-    import datetime
-    
-    render_header("CMTC Inpatient Ward", "Track 14-day SAM/MAM admissions, daily weights, and discharges", "🏥", "#ef4444")
-    
-    # --- CACHE & DATA FETCH ---
-    @st.cache_data(ttl=600, max_entries=1)
-    def get_cmtc_ward_data(_sync_generation=0):
-        try: 
-            raw = spreadsheet.worksheet("cmtc_admissions").get_all_records()
-            return raw, None
-        except Exception as e:
-            return [], str(e)
+elif menu == CMTC_MENU:
+    render_header(
+        "CMTC Ward & Recovery Centre",
+        "SAM/MAM admissions, daily weights, discharge and "
+        "follow-up — linked automatically to Module 15",
+        "🏥", "#ef4444")
+    _cmtc_is_admin = current_user.get("preset") == "Super Admin"
+    _cmtc_preset = current_user.get("preset", "")
+    if not _cmtc_can(current_user, "view_ward") \
+            and not _cmtc_can(current_user, "reports"):
+        st.error("🚫 CMTC Ward & Recovery Centre is for "
+                 "Priyanka (CMTC), MO (own team, read-only), "
+                 "THO (aggregate reports) and Super Admin.")
+        st.stop()
+    _cmtc_today = datetime.date.today()
+    _cmtc_teams = _cmtc_allowed_teams(current_user,
+                                      selected_team)
+    _cmtc_views = []
+    if _cmtc_can(current_user, "view_ward"):
+        _cmtc_views.append("🛏️ Today's Ward")
+    if _cmtc_can(current_user, "admission"):
+        _cmtc_views += ["📝 Admission", "📥 Bulk Upload"]
+    if _cmtc_can(current_user, "discharge"):
+        _cmtc_views.append("🏠 Discharge & Follow-up")
+    if _cmtc_can(current_user, "reports"):
+        _cmtc_views.append("📊 Reports")
+    _cmtc_view = st.radio(
+        "Module 16 view", _cmtc_views, horizontal=True,
+        key="cmtc_view", label_visibility="collapsed")
 
-    raw_ward_data, _load_err = get_cmtc_ward_data(_module_sync_generation(menu))
-    _report_load_error("cmtc_admissions", "CMTC ward admissions", _load_err)
-    
-    # Safely load into Pandas with updated columns
-    if raw_ward_data:
-        df_ward = pd.DataFrame(raw_ward_data).fillna("")
-        df_ward = df_ward.loc[:, ~df_ward.columns.str.contains('^Unnamed')]
-        df_ward = df_ward.astype(str).replace(['nan', 'NaN', 'NaT', 'None'], "")
-    else:
-        # 🚀 UPDATED FALLBACK COLUMNS
-        df_ward = pd.DataFrame(columns=[
-            "Admission Date", "Child Name", "Gender", "Age (Months)", "Guardian Contact", 
-            "Village", "Referred By", "Diagnosis", "Admission Weight", "Admission height", 
-            "Admission MUAC", "Admission HB", "Medical complications", "Remarks", 
-            "Current Weight", "Discharge Date", "Status"
-        ])
+    def _cmtc_load_admissions():
+        values, error = _cmtc_load_tab(CMTC_ADM_TAB)
+        if error:
+            st.error("⚠️ CMTC admissions could not load: "
+                     "{}".format(error))
+            return [], []
+        return _cmtc_parse_admissions(values, _cmtc_today)
 
-    tab_admit, tab_ward, tab_history = st.tabs(["📝 1. New Admission", "🛏️ 2. Active Ward Tracker", "📊 3. Discharge History"])
+    def _cmtc_load_referrals():
+        values, error = _clin_load_tab(CLIN_CMTC_TAB)
+        if error:
+            st.error("⚠️ Module 15 referral register could "
+                     "not load: {}".format(error))
+            return [], []
+        index = {}
+        if _cmtc_preset != "CMTC":
+            _mapping = df_facility_mapping
+            if _mapping is None or _mapping.empty:
+                _mapping, _err = load_tab(
+                    "facility_mapping",
+                    _sync_generation=_tab_sync_generation(
+                        "facility_mapping"))
+            index = _clin_institution_index(_mapping)
+        return _clin_parse_cmtc(values, index, _cmtc_today)
 
-    # ==========================================
-    # --- TAB 1: NEW ADMISSION FORM (UPDATED) ---
-    # ==========================================
-    with tab_admit:
-        st.subheader("📝 Register New CMTC Admission")
-        with st.form("cmtc_admission_form", clear_on_submit=True):
-            st.markdown("#### 👤 Patient Demographics")
-            
-            c1, c2, c3, c4 = st.columns(4)
-            with c1: adm_date = st.date_input("Admission Date", value=datetime.date.today())
-            with c2: child_name = st.text_input("Child Name *")
-            with c3: gender = st.selectbox("Gender", ["Male", "Female"])
-            with c4: age_months = st.number_input("Age (in Months)", min_value=0, max_value=60, step=1)
+    def _cmtc_writeback(adm, referral_rec, route):
+        """Write matched referral row; returns cells written."""
+        if referral_rec is None:
+            return 0
+        _h, fresh = _cmtc_load_referrals_fresh()
+        by_row = {r["row"]: r for r in fresh}
+        current = by_row.get(referral_rec.get("row"))
+        if current is None or _cov_name_key(
+                current.get("name", "")) != _cov_name_key(
+                referral_rec.get("name", "")):
+            st.warning("⚠️ Referral row changed since load — "
+                       "admission saved, Module 15 write-back "
+                       "skipped. Sync and check.")
+            return 0
+        updates = _cmtc_referral_writeback(
+            adm, current, route)
+        cells, skipped = _clin_write_cells(
+            CLIN_CMTC_TAB, _h,
+            [(current["row"], updates)])
+        if skipped:
+            st.info("ℹ️ Module 15 columns not in Sheet yet "
+                    "({}) — run Module 15 Admin setup so due "
+                    "dates are stored.".format(
+                        ", ".join(skipped)))
+        return cells
 
-            c5, c6, c7, c8 = st.columns(4)
-            with c5: contact = st.text_input("Guardian Contact", max_chars=10)
-            with c6: village = st.text_input("Village / Address")
-            with c7: referred_by = st.selectbox("Referred By", ["RBSK Mobile Team", "Local PHC/CHC", "Anganwadi Worker (AWW)", "ASHA", "Self/Walk-in", "Other"])
-            with c8: diagnosis = st.selectbox("Diagnosis", ["SAM", "MAM", "Medical complications"])
+    def _cmtc_load_referrals_fresh():
+        ws = get_spreadsheet().worksheet(CLIN_CMTC_TAB)
+        values = ws.get_all_values()
+        index = {}
+        if _cmtc_preset != "CMTC":
+            _mapping = df_facility_mapping
+            if _mapping is None or _mapping.empty:
+                _mapping, _err = load_tab(
+                    "facility_mapping",
+                    _sync_generation=_tab_sync_generation(
+                        "facility_mapping"))
+            index = _clin_institution_index(_mapping)
+        return _clin_parse_cmtc(values, index, _cmtc_today)
 
-            st.divider()
-            st.markdown("#### ⚖️ Baseline Clinical Vitals")
-            
-            b1, b2, b3, b4 = st.columns(4)
-            with b1: adm_weight = st.number_input("Admission Weight (kg) *", min_value=0.0, step=0.1, format="%.2f")
-            with b2: adm_height = st.number_input("Admission Height (cm)", min_value=0.0, step=0.1, format="%.1f")
-            with b3: adm_muac = st.number_input("Admission MUAC (cm)", min_value=0.0, step=0.1, format="%.1f")
-            with b4: adm_hb = st.number_input("Admission HB (g/dL)", min_value=0.0, step=0.1, format="%.1f")
+    def _cmtc_append_admissions(adm_list, source):
+        """Append admissions aligned to live header.
+        Returns (appended, header)."""
+        ws = get_spreadsheet().worksheet(CMTC_ADM_TAB)
+        header = [_clin_clean(h) for h in ws.row_values(1)]
+        if not any(header):
+            header = CMTC_ADM_HEADERS + CMTC_ADM_EXTRA_HEADERS
+            ws.update(range_name="A1", values=[header],
+                      value_input_option="RAW")
+        entered_by = current_user.get("username", "")
+        rows = []
+        for adm in adm_list:
+            if not adm.get("admission_id"):
+                adm["admission_id"] = "CMTC-{}-{}".format(
+                    (adm.get("admission_obj")
+                     or _cmtc_today).strftime("%Y%m%d"),
+                    _uuid.uuid4().hex[:6].upper())
+            rows.append(_cmtc_admission_row(
+                adm, header, entered_by, source))
+        for start in range(0, len(rows), 200):
+            chunk = rows[start:start + 200]
+            sheet_write_with_retry(
+                lambda chunk=chunk: ws.append_rows(
+                    chunk, value_input_option="RAW"),
+                "CMTC admission append")
+        return len(rows), header
 
-            st.divider()
-            st.markdown("#### 🩺 Additional Notes")
-            
-            n1, n2 = st.columns(2)
-            with n1: med_comp = st.text_input("Medical Complications (Detail)", placeholder="e.g. Diarrhea, Fever, None")
-            with n2: remarks = st.text_input("General Remarks")
-
-            if st.form_submit_button("🏥 Admit to CMTC", type="primary"):
-                if child_name == "" or adm_weight <= 0:
-                    st.error("🚨 Child Name and Admission Weight are mandatory!")
+    if _cmtc_is_admin:
+        with st.expander("🛠️ Admin setup (one time)"):
+            st.caption(
+                "Adds Team / DOB / Referral Row ID / Target / "
+                "Discharge columns to cmtc_admissions and "
+                "creates cmtc_daily_weights + "
+                "cmtc_import_log. Additive only; existing "
+                "rows untouched. Take/confirm a backup first "
+                "(nightly RBSK backup runs ~11:22pm).")
+            _cmtc_setup_ok = st.checkbox(
+                "Backup confirmed — run Module 16 setup",
+                key="cmtc_setup_ok")
+            if st.button("Run Module 16 setup",
+                         disabled=not _cmtc_setup_ok,
+                         key="cmtc_setup_run"):
+                if not _cmtc_can(current_user, "setup"):
+                    st.error("🚫 Admin only.")
                 else:
                     try:
-                        # Ensures data aligns perfectly with the 17-column Google Sheet structure
-                        new_row = [
-                            str(adm_date), child_name, gender, age_months, contact, 
-                            village, referred_by, diagnosis, adm_weight, adm_height, 
-                            adm_muac, adm_hb, med_comp, remarks, 
-                            adm_weight, "", "Admitted" # Auto-injects Ward Tracker variables
-                        ]
-                        spreadsheet.worksheet("cmtc_admissions").append_row(new_row)
-                        st.toast(f"✅ {child_name} admitted successfully!", icon="🏥")
-                        get_cmtc_ward_data.clear()
-                        import time; time.sleep(0.5); st.rerun()
-                    except Exception as e:
-                        st.error(f"⚠️ Could not save admission: {e}")
+                        _done = _cmtc_setup()
+                        _cmtc_audit(
+                            "cmtc_setup",
+                            "changes={}".format(len(_done)))
+                        st.success("✅ Setup done: " + (
+                            "; ".join(_done)
+                            or "already set up"))
+                        st.rerun()
+                    except Exception as _e:
+                        st.error("Setup failed: {}".format(_e))
 
-    # ==========================================
-    # --- TAB 2: ACTIVE WARD TRACKER ---
-    # ==========================================
-    with tab_ward:
-        st.subheader("🛏️ Active CMTC Ward (14-Day Tracker)")
-        
-        if not df_ward.empty and "Status" in df_ward.columns:
-            # Filter ONLY currently admitted children
-            active_df = df_ward[df_ward["Status"].astype(str).str.strip().str.title() == "Admitted"].copy()
-            
-            if not active_df.empty:
-                # 1. Calculate Days
-                active_df["Admission Date"] = pd.to_datetime(active_df["Admission Date"], errors='coerce')
-                today = pd.to_datetime(datetime.date.today())
-                active_df["Days Admitted"] = (today - active_df["Admission Date"]).dt.days
-                
-                # Setup display table
-                cols_to_show = ["Days Admitted", "Child Name", "Diagnosis", "Admission Weight", "Current Weight", "Status", "Discharge Date", "Remarks"]
-                
-                # Add missing columns safely
-                for col in cols_to_show:
-                    if col not in active_df.columns:
-                        active_df[col] = ""
-                        
-                display_df = active_df[cols_to_show].copy()
-
-                # 🚀 2. THE ULTIMATE TYPE FIX (Prevents StreamlitAPIException) 🚀
-                editor_df = display_df.copy()
-                
-                # Fix Numbers: Convert to float, replace empty/NaN with None
-                for col in ["Days Admitted", "Admission Weight", "Current Weight"]:
-                    editor_df[col] = pd.to_numeric(editor_df[col], errors='coerce')
-                    editor_df[col] = editor_df[col].replace({np.nan: None})
-                    
-                # Fix Dates: Convert to Date Objects, replace NaT/empty with None
-                editor_df["Discharge Date"] = pd.to_datetime(editor_df["Discharge Date"], errors='coerce').dt.date
-                editor_df["Discharge Date"] = editor_df["Discharge Date"].replace({pd.NaT: None, np.nan: None})
-
-                st.info(f"Currently monitoring **{len(editor_df)}** children in the CMTC.")
-
-                status_options = ["Admitted", "Recovered/Target Weight Achieved", "Defaulter (LAMA)", "Referred to NRC/Higher Center", "Non-Responder"]
-                read_only = ["Days Admitted", "Child Name", "Diagnosis", "Admission Weight"]
-                
-                edited_ward_df = st.data_editor(
-                    editor_df,
-                    column_config={
-                        "Days Admitted": st.column_config.NumberColumn("Day #", disabled=True),
-                        "Admission Weight": st.column_config.NumberColumn("Adm Weight (kg)", format="%.2f", disabled=True),
-                        "Current Weight": st.column_config.NumberColumn("Today's Weight (kg)", format="%.2f", step=0.1),
-                        "Status": st.column_config.SelectboxColumn("Status", options=status_options, required=True),
-                        "Discharge Date": st.column_config.DateColumn("Discharge Date"),
-                        "Remarks": st.column_config.TextColumn("Notes")
-                    },
-                    disabled=read_only,
-                    hide_index=True,
-                    use_container_width=True,
-                    key="ward_editor"
-                )
-
-                if st.button("💾 Save Ward Updates", type="primary"):
-                    with st.spinner("Syncing ward data..."):
-                        save_df = edited_ward_df.drop(columns=["Days Admitted"])
-                        
-                        # Apply updates safely using matching indices
-                        df_ward.update(save_df)
-                        
-                        # Clean back to strings for Google Sheets
-                        df_ward = df_ward.astype(str).replace(['nan', 'NaN', 'None', '<NA>', 'NaT'], "")
-                        
-                        data_to_push = [df_ward.columns.values.tolist()] + df_ward.values.tolist()
-                        sheet_write_with_retry(lambda: spreadsheet.worksheet("cmtc_admissions").update(data_to_push), "CMTC ward update")
-                        
-                        st.toast("Ward records updated safely!", icon="✅")
-                        get_cmtc_ward_data.clear()
-                        import time; time.sleep(0.5); st.rerun()
-            else:
-                st.success("The CMTC ward is currently empty. No active admissions.")
+    # ================= Today's Ward =================
+    if _cmtc_view.startswith("🛏️"):
+        _cmtc_header, _cmtc_recs = _cmtc_load_admissions()
+        _cmtc_include_unassigned = _cmtc_preset in (
+            "Super Admin", "CMTC")
+        _cmtc_ward_rows = _cmtc_ward(
+            _cmtc_recs,
+            teams=None if _cmtc_include_unassigned
+            else _cmtc_teams,
+            include_unassigned=_cmtc_include_unassigned)
+        _m = st.columns(5)
+        _m[0].metric("In ward today", len(_cmtc_ward_rows))
+        _m[1].metric("SAM", sum(
+            1 for r in _cmtc_ward_rows
+            if r["diagnosis"] == "SAM"))
+        _m[2].metric("MAM", sum(
+            1 for r in _cmtc_ward_rows
+            if r["diagnosis"] == "MAM"))
+        _m[3].metric("Day 14+ due", sum(
+            1 for r in _cmtc_ward_rows
+            if "Day 14 due" in r["flags"]))
+        _m[4].metric("No gain / loss", sum(
+            1 for r in _cmtc_ward_rows
+            if "No gain" in r["flags"]
+            or "Weight loss" in r["flags"]))
+        _legacy_n = sum(1 for r in _cmtc_recs if r["legacy"])
+        if _legacy_n and _cmtc_include_unassigned:
+            st.info(
+                "ℹ️ {} legacy admission rows have blank "
+                "status — shown as outcome not recorded, "
+                "never as discharged. Admin bulk-close is "
+                "in Discharge & Follow-up.".format(_legacy_n))
+        if _cmtc_ward_rows:
+            st.dataframe(pd.DataFrame([{
+                "Day": r["days"] if r["days"] is not None
+                else "—",
+                "Child": r["name"],
+                "Diagnosis": r["diagnosis"],
+                "Team": r["team"] or "Unassigned",
+                "Village": r["village"],
+                "Adm Wt": r["adm_weight"],
+                "Latest Wt": r["current_weight"],
+                "Target Wt": r["target_weight"] or "—",
+                "Gain g/kg/day": r["gain"]
+                if r["gain"] is not None else "—",
+                "Flags": ", ".join(r["flags"]),
+            } for r in _cmtc_ward_rows[:100]]),
+                hide_index=True, use_container_width=True)
+            if len(_cmtc_ward_rows) > 100:
+                st.caption("Showing first 100 longest-stay "
+                           "children.")
         else:
-            st.warning("No data found in 'cmtc_admissions' sheet.")
+            st.success("🎉 Ward is empty — no active "
+                       "admissions for your scope.")
+        if _cmtc_ward_rows and _cmtc_can(
+                current_user, "daily_weight"):
+            st.markdown("#### ⚖️ Daily weight")
+            _labels = {
+                "{} — Day {} — {} — adm {} kg".format(
+                    r["name"],
+                    r["days"] if r["days"] is not None else "?",
+                    r["diagnosis"], r["adm_weight"]): r
+                for r in _cmtc_ward_rows}
+            _pick = st.selectbox("Child", list(_labels),
+                                 key="cmtc_weight_pick")
+            _rec = _labels[_pick]
+            _w1, _w2, _w3 = st.columns(3)
+            with _w1:
+                _weight_date = st.date_input(
+                    "Weight date", value=_cmtc_today,
+                    key="cmtc_weight_date")
+            with _w2:
+                _weight = st.number_input(
+                    "Weight (kg)", min_value=0.0, step=0.05,
+                    format="%.2f", key="cmtc_weight_value")
+            with _w3:
+                st.caption("Admission {} kg · latest {} kg · "
+                           "target {} kg".format(
+                               _rec["adm_weight"],
+                               _rec["current_weight"],
+                               _rec["target_weight"] or "—"))
+            if st.button("💾 Save daily weight", type="primary",
+                         key="cmtc_weight_save"):
+                if not _cmtc_can(current_user, "daily_weight"):
+                    st.error("🚫 Not allowed for your role.")
+                elif _weight <= 0:
+                    st.error("Enter a weight above 0.")
+                else:
+                    _cells, _skipped = _clin_write_cells(
+                        CMTC_ADM_TAB, _cmtc_header,
+                        [(_rec["row"], {
+                            "Current Weight": _weight,
+                            "Updated At":
+                                _cmtc_today.isoformat()})])
+                    try:
+                        _ws = get_spreadsheet().worksheet(
+                            CMTC_WEIGHTS_TAB)
+                        sheet_write_with_retry(
+                            lambda: _ws.append_row([
+                                _rec["row"],
+                                _rec.get("admission_id", ""),
+                                _weight_date.isoformat(),
+                                _weight,
+                                current_user.get(
+                                    "username", ""),
+                                _cmtc_today.isoformat()],
+                                value_input_option="RAW"),
+                            "CMTC daily weight log")
+                    except Exception:
+                        st.info(
+                            "ℹ️ Weight saved on the ward "
+                            "register; daily-weights log tab "
+                            "not set up yet (Admin setup).")
+                    _cmtc_audit("cmtc_daily_weight",
+                                "children=1")
+                    _cmtc_clear_caches()
+                    st.success("✅ Weight saved.")
+                    st.rerun()
+            with st.expander("Bulk paste ward weights "
+                             "(one child per line: "
+                             "Name, weight)"):
+                _paste = st.text_area(
+                    "Paste weights", key="cmtc_weight_paste",
+                    height=140)
+                if st.button("💾 Save pasted weights",
+                             key="cmtc_weight_paste_save"):
+                    if not _cmtc_can(current_user,
+                                     "daily_weight"):
+                        st.error("🚫 Not allowed.")
+                    else:
+                        _updates, _missed = [], 0
+                        _by_name = {}
+                        for r in _cmtc_ward_rows:
+                            _by_name.setdefault(
+                                _cov_name_key(r["name"]),
+                                []).append(r)
+                        for _line in str(_paste or "") \
+                                .splitlines():
+                            _parts = [p.strip() for p in
+                                      _line.replace("=", ",")
+                                      .split(",") if p.strip()]
+                            if len(_parts) < 2:
+                                continue
+                            _val = _clin_num(_parts[-1])
+                            _cands = _by_name.get(
+                                _cov_name_key(
+                                    " ".join(_parts[:-1])),
+                                [])
+                            if _val and len(_cands) == 1:
+                                _updates.append((
+                                    _cands[0]["row"],
+                                    {"Current Weight": _val,
+                                     "Updated At":
+                                         _cmtc_today
+                                         .isoformat()}))
+                            else:
+                                _missed += 1
+                        if _updates:
+                            _clin_write_cells(
+                                CMTC_ADM_TAB, _cmtc_header,
+                                _updates)
+                            _cmtc_audit(
+                                "cmtc_daily_weight_bulk",
+                                "children={}".format(
+                                    len(_updates)))
+                            _cmtc_clear_caches()
+                        st.success(
+                            "✅ {} weights saved, {} lines "
+                            "skipped (name not unique / "
+                            "weight unreadable).".format(
+                                len(_updates), _missed))
+                        st.rerun()
+            with st.expander("📈 Weight chart"):
+                if st.button("Show chart for selected child",
+                             key="cmtc_chart_show"):
+                    _points = []
+                    if _rec.get("admission_obj") and _clin_num(
+                            _rec["adm_weight"]):
+                        _points.append({
+                            "Date": _rec["admission_obj"]
+                            .isoformat(),
+                            "Weight": _clin_num(
+                                _rec["adm_weight"])})
+                    _values, _error = _cmtc_load_tab(
+                        CMTC_WEIGHTS_TAB)
+                    if not _error and len(_values) > 1:
+                        for _row in _values[1:]:
+                            if len(_row) >= 4 and str(
+                                    _row[0]) == str(
+                                    _rec["row"]):
+                                _points.append({
+                                    "Date": _row[2],
+                                    "Weight": _clin_num(
+                                        _row[3])})
+                    if _clin_num(_rec["current_weight"]):
+                        _points.append({
+                            "Date": _cmtc_today.isoformat(),
+                            "Weight": _clin_num(
+                                _rec["current_weight"])})
+                    _points = [p for p in _points
+                               if p["Weight"]]
+                    if len(_points) >= 2:
+                        st.line_chart(pd.DataFrame(
+                            _points).set_index("Date"))
+                    else:
+                        st.info("Not enough weight points "
+                                "yet — daily weights will "
+                                "build the curve.")
+        elif _cmtc_ward_rows:
+            st.info("ℹ️ Read-only ward view for your role.")
 
-    # ==========================================
-    # --- TAB 3: DISCHARGE & ANALYTICS ---
-    # ==========================================
-    with tab_history:
-        st.subheader("📊 Discharge History & Analytics")
-        
-        if not df_ward.empty and "Status" in df_ward.columns:
-            # Filter ONLY discharged/defaulter children
-            history_df = df_ward[df_ward["Status"] != "Admitted"].copy()
-            
-            if not history_df.empty:
-                total_discharged = len(history_df)
-                recovered = len(history_df[history_df["Status"] == "Recovered/Target Weight Achieved"])
-                recovery_rate = (recovered / total_discharged) * 100 if total_discharged > 0 else 0
-                
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Total Past Admissions", total_discharged)
-                m2.metric("Successfully Recovered", recovered)
-                m3.metric("CMTC Recovery Rate", f"{recovery_rate:.1f}%")
-                
-                st.divider()
-                
-                f1, f2 = st.columns(2)
-                with f1: source_filter = st.selectbox("Filter by Referring Source", ["All"] + sorted(history_df["Referred By"].unique().tolist()))
-                with f2: status_filter = st.selectbox("Filter by Outcome", ["All"] + sorted(history_df["Status"].unique().tolist()))
-                
-                display_history = history_df.copy()
-                if source_filter != "All": display_history = display_history[display_history["Referred By"] == source_filter]
-                if status_filter != "All": display_history = display_history[display_history["Status"] == status_filter]
-                
-                st.dataframe(display_history, use_container_width=True, hide_index=True)
-                
-                csv = display_history.to_csv(index=False).encode('utf-8-sig')
-                st.download_button("⬇️ Download CMTC History", data=csv, file_name="CMTC_Discharge_History.csv", mime="text/csv")
+    # ================= Admission =================
+    elif _cmtc_view.startswith("📝"):
+        _cmtc_header, _cmtc_recs = _cmtc_load_admissions()
+        _ref_header, _ref_recs = _cmtc_load_referrals()
+        _active_keys = {
+            _cov_name_key(r["name"]) for r in _cmtc_recs
+            if r["active"]}
+        st.markdown("#### 🔗 Admit from Module 15 referral "
+                    "queue (SAM/MAM, not yet admitted)")
+        _queue = [r for r in _ref_recs
+                  if r.get("nutrition") in ("SAM", "MAM")
+                  and not r.get("resolved")
+                  and r.get("current_status") != "Admitted"]
+        _search = st.text_input(
+            "Search child / institution",
+            key="cmtc_adm_search")
+        if _search:
+            _needle = _sr_norm_text(_search)
+            _queue = [r for r in _queue if _needle in
+                      _sr_norm_text(r["name"] + " "
+                                    + r["institution"])]
+        _queue = _queue[:100]
+        _selected_ref = None
+        if _queue:
+            _labels = {
+                "{} — {} — {} — referred {}".format(
+                    r["name"], r["nutrition"],
+                    r["institution"], r["date"]): r
+                for r in _queue}
+            _pick = st.selectbox(
+                "Referred child ({} shown)".format(
+                    len(_queue)), list(_labels),
+                key="cmtc_adm_pick")
+            _selected_ref = _labels[_pick]
+            if _cov_name_key(_selected_ref["name"]) \
+                    in _active_keys:
+                st.warning(
+                    "⚠️ A child with this name is already "
+                    "active in the ward — check duplicate "
+                    "before admitting again.")
+            st.caption(
+                "DOB {} · contact {} · village {} · "
+                "screening weight {} kg · MUAC {}".format(
+                    _selected_ref["dob"] or "—",
+                    _selected_ref["contact"] or "—",
+                    _selected_ref["village"] or "—",
+                    _selected_ref["weight"] or "—",
+                    _selected_ref["muac"] or "—"))
+        else:
+            st.info("No matching SAM/MAM children waiting in "
+                    "the referral queue.")
+        _defaults = _selected_ref or {}
+        with st.form("cmtc_admission_form"):
+            st.markdown("#### 🏥 Admission details "
+                        "(pre-filled from referral when "
+                        "picked above)")
+            _c1, _c2, _c3, _c4 = st.columns(4)
+            with _c1:
+                _adm_date = st.date_input(
+                    "Admission Date", value=_cmtc_today)
+            with _c2:
+                _name = st.text_input(
+                    "Child Name *",
+                    value=_defaults.get("name", ""))
+            with _c3:
+                _gender = st.selectbox(
+                    "Gender", ["Male", "Female"])
+            with _c4:
+                _dob = st.date_input(
+                    "DOB (if known)",
+                    value=_defaults.get("dob_obj"),
+                    min_value=datetime.date(2015, 1, 1),
+                    max_value=_cmtc_today)
+            _c5, _c6, _c7, _c8 = st.columns(4)
+            with _c5:
+                _contact = st.text_input(
+                    "Guardian Contact",
+                    value=_defaults.get("contact", ""),
+                    max_chars=13)
+            with _c6:
+                _village = st.text_input(
+                    "Village",
+                    value=_defaults.get("village", ""))
+            with _c7:
+                _referred_by = st.selectbox(
+                    "Referred By",
+                    ["RBSK Mobile Team", "Local PHC/CHC",
+                     "Anganwadi Worker (AWW)", "ASHA",
+                     "Self/Walk-in", "Other"])
+            with _c8:
+                _diag_default = _defaults.get("nutrition")
+                _diagnosis = st.selectbox(
+                    "Diagnosis",
+                    ["SAM", "MAM", "Medical complications"],
+                    index=["SAM", "MAM",
+                           "Medical complications"].index(
+                        _diag_default)
+                    if _diag_default in ("SAM", "MAM") else 0)
+            _b1, _b2, _b3, _b4 = st.columns(4)
+            with _b1:
+                _adm_weight = st.number_input(
+                    "Admission Weight (kg) *", min_value=0.0,
+                    step=0.05, format="%.2f",
+                    value=float(_clin_num(
+                        _defaults.get("weight")) or 0))
+            with _b2:
+                _adm_height = st.number_input(
+                    "Admission Height (cm)", min_value=0.0,
+                    step=0.1, format="%.1f",
+                    value=float(_clin_num(
+                        _defaults.get("height")) or 0))
+            with _b3:
+                _adm_muac = st.number_input(
+                    "Admission MUAC (cm)", min_value=0.0,
+                    step=0.1, format="%.1f",
+                    value=float(_clin_num(
+                        _defaults.get("muac")) or 0))
+            with _b4:
+                _adm_hb = st.number_input(
+                    "Admission HB (g/dL)", min_value=0.0,
+                    step=0.1, format="%.1f")
+            _n1, _n2 = st.columns(2)
+            with _n1:
+                _medical = st.text_input(
+                    "Medical Complications (detail)")
+            with _n2:
+                _remarks = st.text_input("Remarks")
+            _submitted = st.form_submit_button(
+                "🏥 Admit to CMTC", type="primary")
+        if _submitted:
+            if not _cmtc_can(current_user, "admission"):
+                st.error("🚫 Admission entry is Priyanka / "
+                         "Admin only.")
+            elif not _name.strip() or _adm_weight <= 0:
+                st.error("🚨 Child Name and Admission "
+                         "Weight are mandatory.")
             else:
-                st.info("No children have been discharged yet.")
+                _age = _age_months(_dob, _adm_date) if _dob \
+                    else None
+                _suggested = classify_nutrition(
+                    _age, _gender, _adm_height or None,
+                    _adm_weight, _adm_muac or None)
+                _adm = {
+                    "admission_date": _adm_date.isoformat(),
+                    "admission_obj": _adm_date,
+                    "name": _name.strip(), "gender": _gender,
+                    "age_months": _age if _age is not None
+                    else "",
+                    "contact": _contact.strip(),
+                    "village": _village.strip(),
+                    "institution": _defaults.get(
+                        "institution", ""),
+                    "referred_by": _referred_by,
+                    "diagnosis": _diagnosis,
+                    "adm_weight": _adm_weight,
+                    "adm_height": _adm_height or "",
+                    "adm_muac": _adm_muac or "",
+                    "adm_hb": _adm_hb or "",
+                    "medical": _medical.strip(),
+                    "remarks": _remarks.strip(),
+                    "current_weight": _adm_weight,
+                    "status": "Admitted",
+                    "team": _defaults.get("team", ""),
+                    "dob": _dob.isoformat() if _dob else "",
+                    "dob_obj": _dob,
+                    "referral_row_id": str(
+                        _selected_ref["row"])
+                    if _selected_ref else "",
+                }
+                _state, _matched, _reason = (
+                    ("matched", _selected_ref,
+                     "picked from referral queue")
+                    if _selected_ref else
+                    _cmtc_match_referral(_adm, _ref_recs))
+                if _matched is not None:
+                    _adm["referral_row_id"] = str(
+                        _matched.get("row", ""))
+                    if not _adm["team"]:
+                        _adm["team"] = _matched.get(
+                            "team", "")
+                _appended, _hdr = _cmtc_append_admissions(
+                    [_adm], source="Module 16 admission")
+                _cells = _cmtc_writeback(
+                    _adm, _matched, "Module 16 admission")
+                _cmtc_audit(
+                    "cmtc_admission",
+                    "children=1; match={}".format(_state))
+                _cmtc_clear_caches()
+                st.success(
+                    "✅ {} admitted. Classifier suggestion: "
+                    "{} ({}). Module 15 referral: {} ({}).".format(
+                        _name.strip(), _suggested["status"],
+                        _suggested["reason"], _state, _reason))
+                st.rerun()
+
+    # ================= Bulk Upload =================
+    elif _cmtc_view.startswith("📥"):
+        st.markdown("#### 📥 Bulk upload Priyanka's monthly "
+                    "CMTC Excel")
+        st.caption(
+            "Upload the month's admitted-children Excel/CSV "
+            "from Priyanka. Preview first — nothing is "
+            "written until you confirm. New children are "
+            "added to the admissions register, duplicates "
+            "and invalid rows are skipped with reasons, and "
+            "every new child is auto-matched to the "
+            "Module 15 SAM/MAM referral register: matched "
+            "children become Admitted (or Post-discharge "
+            "Follow-up) in Module 15 automatically. "
+            "Ambiguous matches are never guessed.")
+        st.download_button(
+            "⬇️ Download blank template for Priyanka",
+            data=_cmtc_template_excel(),
+            file_name="CMTC_Monthly_Admissions_Template.xlsx",
+            mime="application/vnd.openxmlformats-"
+                 "officedocument.spreadsheetml.sheet",
+            key="cmtc_template_download")
+        _default_status = st.selectbox(
+            "Rows with no discharge date/status mean",
+            ["Admitted",
+             "Discharged — outcome not recorded"],
+            key="cmtc_bulk_default_status",
+            help="For a completed month's list where "
+                 "discharge columns are blank, choose "
+                 "Discharged so the ward board is not "
+                 "flooded with old admissions.")
+        _upload = st.file_uploader(
+            "Priyanka's CMTC Excel / CSV",
+            type=["xlsx", "xls", "csv"],
+            key="cmtc_bulk_file")
+        if _upload is not None:
+            try:
+                _values = _cmtc_read_upload(
+                    _upload.getvalue(), _upload.name)
+            except Exception as _e:
+                st.error("Could not read file: {}".format(_e))
+                _values = None
+            if _values is not None:
+                _adm_header, _adm_recs = \
+                    _cmtc_load_admissions()
+                _ref_header, _ref_recs = \
+                    _cmtc_load_referrals()
+                _preview = _cmtc_upload_preview(
+                    _values, _adm_recs, _ref_recs,
+                    default_status=_default_status,
+                    today=_cmtc_today)
+                if _preview.get("error"):
+                    st.error(_preview["error"])
+                else:
+                    _m = st.columns(6)
+                    _m[0].metric("Rows in file",
+                                 _preview["total"])
+                    _m[1].metric("New",
+                                 len(_preview["new"]))
+                    _m[2].metric(
+                        "Duplicates skipped",
+                        len(_preview["duplicate"]))
+                    _m[3].metric(
+                        "Invalid skipped",
+                        len(_preview["invalid"]))
+                    _m[4].metric(
+                        "Matched to Module 15",
+                        _preview["matched"])
+                    _m[5].metric(
+                        "Ambiguous / unmatched",
+                        "{} / {}".format(
+                            _preview["ambiguous"],
+                            _preview["unmatched"]))
+                    st.caption(
+                        "Period {} to {}. Matched children "
+                        "will update Module 15 automatically "
+                        "on confirm.".format(
+                            _preview["period_start"] or "—",
+                            _preview["period_end"] or "—"))
+                    if _preview["new"]:
+                        st.dataframe(pd.DataFrame([{
+                            "Child": a["name"],
+                            "Admitted": a["admission_date"],
+                            "Diagnosis": a["diagnosis"],
+                            "Status": a["status"],
+                            "Discharged":
+                                a["discharge_date"] or "—",
+                            "Module 15 match":
+                                a["match_state"],
+                            "Match basis": a["match_reason"],
+                            "Warnings": "; ".join(
+                                a["warnings"]),
+                        } for a in _preview["new"][:200]]),
+                            hide_index=True,
+                            use_container_width=True)
+                    for _label, _bucket in (
+                            ("Duplicates", "duplicate"),
+                            ("Invalid", "invalid")):
+                        if _preview[_bucket]:
+                            with st.expander(
+                                    "{} skipped ({})".format(
+                                        _label,
+                                        len(_preview[
+                                            _bucket]))):
+                                st.dataframe(pd.DataFrame([{
+                                    "File row":
+                                        a["file_row"],
+                                    "Child": a["name"],
+                                    "Admitted":
+                                        a["admission_date"],
+                                    "Reason": a.get(
+                                        "reason", ""),
+                                } for a in _preview[
+                                    _bucket][:200]]),
+                                    hide_index=True,
+                                    use_container_width=True)
+                    _confirm = st.checkbox(
+                        "Confirm bulk upload: add {} new "
+                        "children, update {} matched "
+                        "Module 15 referral rows".format(
+                            len(_preview["new"]),
+                            _preview["matched"]),
+                        key="cmtc_bulk_confirm")
+                    if st.button(
+                            "📥 Confirm bulk upload",
+                            type="primary",
+                            disabled=not (
+                                _confirm
+                                and _preview["new"]),
+                            key="cmtc_bulk_run"):
+                        if not _cmtc_can(
+                                current_user, "bulk_upload"):
+                            st.error("🚫 Bulk upload is "
+                                     "Priyanka / Admin only.")
+                        else:
+                            _batch = "CMTC-{}".format(
+                                _uuid.uuid4().hex[:8]
+                                .upper())
+                            _appended, _hdr = \
+                                _cmtc_append_admissions(
+                                    _preview["new"],
+                                    source="Bulk upload "
+                                    + _batch)
+                            _writebacks = 0
+                            for _adm in _preview["new"]:
+                                if _adm.get(
+                                        "referral_rec") \
+                                        is not None:
+                                    _writebacks += bool(
+                                        _cmtc_writeback(
+                                            _adm,
+                                            _adm[
+                                                "referral_rec"],
+                                            "bulk upload"))
+                            try:
+                                _ws = get_spreadsheet() \
+                                    .worksheet(
+                                        CMTC_IMPORT_TAB)
+                                sheet_write_with_retry(
+                                    lambda: _ws.append_row([
+                                        _batch,
+                                        _cmtc_today
+                                        .isoformat(),
+                                        current_user.get(
+                                            "username", ""),
+                                        _upload.name,
+                                        _preview["total"],
+                                        len(_preview["new"]),
+                                        len(_preview[
+                                            "duplicate"]),
+                                        len(_preview[
+                                            "invalid"]),
+                                        _preview["matched"],
+                                        _preview[
+                                            "period_start"],
+                                        _preview[
+                                            "period_end"]],
+                                        value_input_option="RAW"),
+                                    "CMTC import log")
+                            except Exception:
+                                st.info(
+                                    "ℹ️ Upload saved; "
+                                    "import-log tab not set "
+                                    "up yet (Admin setup).")
+                            _cmtc_audit(
+                                "cmtc_bulk_upload",
+                                "new={}; duplicate={}; "
+                                "invalid={}; matched={}; "
+                                "ambiguous={}".format(
+                                    len(_preview["new"]),
+                                    len(_preview[
+                                        "duplicate"]),
+                                    len(_preview[
+                                        "invalid"]),
+                                    _preview["matched"],
+                                    _preview["ambiguous"]))
+                            _cmtc_clear_caches()
+                            st.success(
+                                "✅ Bulk upload done: {} "
+                                "children added, {} "
+                                "Module 15 referral rows "
+                                "updated automatically. "
+                                "{} ambiguous and {} "
+                                "unmatched need manual "
+                                "checking in Module 15.".format(
+                                    _appended, _writebacks,
+                                    _preview["ambiguous"],
+                                    _preview["unmatched"]))
+                            st.rerun()
+
+    # ================= Discharge & Follow-up =================
+    elif _cmtc_view.startswith("🏠"):
+        _cmtc_header, _cmtc_recs = _cmtc_load_admissions()
+        _ward = _cmtc_ward(_cmtc_recs)
+        if _ward:
+            _labels = {
+                "{} — Day {} — {} — adm {} kg".format(
+                    r["name"],
+                    r["days"] if r["days"] is not None else "?",
+                    r["diagnosis"], r["adm_weight"]): r
+                for r in _ward}
+            _pick = st.selectbox("Child to discharge",
+                                 list(_labels),
+                                 key="cmtc_dis_pick")
+            _rec = _labels[_pick]
+            _d1, _d2, _d3, _d4 = st.columns(4)
+            with _d1:
+                _dis_date = st.date_input(
+                    "Discharge Date *", value=_cmtc_today,
+                    key="cmtc_dis_date")
+            with _d2:
+                _outcome_options = [
+                    o for o in CMTC_OUTCOMES
+                    if o != "Death" or _cmtc_can(
+                        current_user, "death")]
+                _outcome = st.selectbox(
+                    "Outcome", _outcome_options,
+                    key="cmtc_dis_outcome")
+            with _d3:
+                _dis_weight = st.number_input(
+                    "Discharge Weight (kg)", min_value=0.0,
+                    step=0.05, format="%.2f",
+                    value=float(_clin_num(
+                        _rec["current_weight"]) or 0),
+                    key="cmtc_dis_weight")
+            with _d4:
+                _dis_muac = st.number_input(
+                    "Discharge MUAC (cm)", min_value=0.0,
+                    step=0.1, format="%.1f",
+                    key="cmtc_dis_muac")
+            _dis_remarks = st.text_input(
+                "Discharge remarks", key="cmtc_dis_remarks")
+            st.caption(
+                "On save, the matched Module 15 referral "
+                "becomes Post-discharge Follow-up due in "
+                "7 days for the team ANM (then 14/21/28 "
+                "days, monthly x2). Death outcome is "
+                "Admin only.")
+            if st.button("🏠 Save discharge", type="primary",
+                         key="cmtc_dis_save"):
+                if not _cmtc_can(current_user, "discharge"):
+                    st.error("🚫 Discharge entry is Priyanka "
+                             "/ Admin only.")
+                elif _outcome == "Death" and not _cmtc_can(
+                        current_user, "death"):
+                    st.error("🚫 Death outcome is Admin only.")
+                elif _rec.get("admission_obj") and \
+                        _dis_date < _rec["admission_obj"]:
+                    st.error("Discharge date is before "
+                             "admission date.")
+                else:
+                    _old_remarks = _rec.get("remarks", "")
+                    _note = "[{} {}] {}".format(
+                        _dis_date.isoformat(), _outcome,
+                        _dis_remarks.strip()).strip()
+                    _merged = ((_old_remarks + " | " + _note)
+                               .strip(" |")
+                               if _old_remarks else _note)
+                    _cells, _skipped = _clin_write_cells(
+                        CMTC_ADM_TAB, _cmtc_header,
+                        [(_rec["row"], {
+                            "Status": _outcome,
+                            "Outcome": _outcome,
+                            "Discharge Date":
+                                _dis_date.isoformat(),
+                            "Discharge Weight":
+                                _dis_weight or "",
+                            "Discharge MUAC":
+                                _dis_muac or "",
+                            "Current Weight":
+                                _dis_weight
+                                or _rec["current_weight"],
+                            "Remarks": _merged[:900],
+                            "Updated At":
+                                _cmtc_today.isoformat()})])
+                    _adm = dict(
+                        _rec, status=_outcome,
+                        outcome=_outcome,
+                        discharge_date=_dis_date.isoformat(),
+                        discharge_obj=_dis_date)
+                    _ref_header, _ref_recs = \
+                        _cmtc_load_referrals()
+                    _state, _matched, _reason = \
+                        _cmtc_match_referral(_adm, _ref_recs)
+                    _cells2 = _cmtc_writeback(
+                        _adm, _matched, "Module 16 discharge")
+                    _cmtc_audit(
+                        "cmtc_discharge",
+                        "children=1; outcome={}; match={}"
+                        .format(_outcome, _state))
+                    _cmtc_clear_caches()
+                    st.success(
+                        "✅ Discharge saved. Module 15 "
+                        "referral: {} ({}).".format(
+                            _state, _reason))
+                    st.rerun()
+        else:
+            st.success("🎉 Ward is empty — nobody to "
+                       "discharge.")
+        if _cmtc_is_admin:
+            with st.expander("🧹 Admin bulk-close old "
+                             "admissions"):
+                st.caption(
+                    "Closes stale Admitted + blank-status "
+                    "legacy rows before the cutoff as "
+                    "Discharged — outcome not recorded. "
+                    "Recovery is NOT invented and discharge "
+                    "date stays blank. Matched Module 15 "
+                    "referrals are marked Discharged with "
+                    "their admission date.")
+                _cutoff = st.date_input(
+                    "Admitted before (cutoff)",
+                    value=datetime.date(2026, 12, 1),
+                    key="cmtc_bulk_close_cutoff")
+                _preview = _cmtc_bulk_close_preview(
+                    _cmtc_recs, _cutoff)
+                st.write(
+                    "**{} admissions will close.** Held: "
+                    "{} recent, {} already closed, {} "
+                    "undated.".format(
+                        len(_preview["close"]),
+                        _preview["held"]["recent"],
+                        _preview["held"]["already_closed"],
+                        _preview["held"]["undated"]))
+                _confirm = st.checkbox(
+                    "Confirm bulk-close {} admissions "
+                    "before {}".format(
+                        len(_preview["close"]),
+                        _cutoff.isoformat()),
+                    key="cmtc_bulk_close_confirm")
+                if st.button(
+                        "Bulk-close old admissions",
+                        disabled=not (
+                            _confirm and _preview["close"]),
+                        key="cmtc_bulk_close_run"):
+                    if not _cmtc_can(current_user,
+                                     "bulk_close"):
+                        st.error("🚫 Admin only.")
+                    else:
+                        _updates = [(
+                            r["row"], {
+                                "Status": "Discharged — "
+                                "outcome not recorded",
+                                "Outcome": "Discharged — "
+                                "outcome not recorded",
+                                "Updated At":
+                                    _cmtc_today.isoformat()})
+                            for r in _preview["close"]]
+                        _cells, _skipped = _clin_write_cells(
+                            CMTC_ADM_TAB, _cmtc_header,
+                            _updates)
+                        _ref_header, _ref_recs = \
+                            _cmtc_load_referrals()
+                        _matched_n = 0
+                        for _rec in _preview["close"]:
+                            _adm = dict(
+                                _rec,
+                                status="Discharged — "
+                                "outcome not recorded",
+                                outcome="Discharged — "
+                                "outcome not recorded",
+                                discharge_obj=None,
+                                discharge_date="")
+                            _state, _matched, _reason = \
+                                _cmtc_match_referral(
+                                    _adm, _ref_recs)
+                            if _matched is not None:
+                                # Old stale admission: mark
+                                # referral Discharged (no
+                                # follow-up due invented).
+                                _wb = _cmtc_referral_writeback(
+                                    _adm, _matched,
+                                    "bulk-close old admission")
+                                _wb["Current Status"] = \
+                                    "Discharged"
+                                _wb["Due Date"] = ""
+                                _clin_write_cells(
+                                    CLIN_CMTC_TAB,
+                                    _ref_header,
+                                    [(_matched["row"], _wb)])
+                                _matched_n += 1
+                        _cmtc_audit(
+                            "cmtc_bulk_close",
+                            "closed={}; matched={}".format(
+                                len(_preview["close"]),
+                                _matched_n))
+                        _cmtc_clear_caches()
+                        st.success(
+                            "✅ {} old admissions closed; "
+                            "{} matched Module 15 "
+                            "referrals updated.".format(
+                                len(_preview["close"]),
+                                _matched_n))
+                        st.rerun()
+
+    # ================= Reports =================
+    elif _cmtc_view.startswith("📊"):
+        st.markdown("#### 📊 Monthly CMTC report "
+                    "(aggregate only)")
+        st.caption(
+            "Admissions, exits by outcome, recovery rate "
+            "(recovered / exits with recorded outcome, LAMA "
+            "separate), median stay and weight gain, and "
+            "referral-to-admission conversion (matched "
+            "admissions / SAM+MAM referrals). Legacy "
+            "blank-status rows are never counted as exits. "
+            "No child names or contacts in downloads.")
+        if st.button("Generate monthly report",
+                     type="primary", key="cmtc_report_run"):
+            _adm_header, _adm_recs = _cmtc_load_admissions()
+            _ref_header, _ref_recs = _cmtc_load_referrals()
+            if _cmtc_preset == "MO":
+                _adm_recs = [r for r in _adm_recs
+                             if r.get("team") in _cmtc_teams]
+                _ref_recs = [r for r in _ref_recs
+                             if r.get("team") in _cmtc_teams]
+            _rows = _cmtc_monthly_report(
+                _adm_recs, _ref_recs, months=12,
+                today=_cmtc_today)
+            st.session_state["cmtc_report_rows"] = _rows
+            _cmtc_audit("cmtc_report_generated",
+                        "months={}".format(len(_rows)))
+        _rows = st.session_state.get("cmtc_report_rows")
+        if _rows:
+            st.dataframe(pd.DataFrame([{
+                "Month": r["month"],
+                "Admissions": r["admissions"],
+                "SAM": r["sam"], "MAM": r["mam"],
+                "Exits": r["exits"],
+                "Recovered": r["recovered"],
+                "LAMA": r["lama"],
+                "Recovery %": r["recovery_rate"],
+                "Median stay": r["median_stay_days"],
+                "Median gain": r["median_gain"],
+                "Referrals": r["referrals"],
+                "Matched adm": r["matched_admissions"],
+                "Conversion %": r["conversion"],
+            } for r in _rows]), hide_index=True,
+                use_container_width=True)
+            _dl1, _dl2 = st.columns(2)
+            with _dl1:
+                st.download_button(
+                    "⬇️ Excel report",
+                    data=_cmtc_report_excel(
+                        _rows, "CMTC Monthly Report",
+                        _cmtc_today),
+                    file_name="CMTC_Monthly_Report.xlsx",
+                    mime="application/vnd.openxmlformats-"
+                         "officedocument.spreadsheetml.sheet",
+                    key="cmtc_report_excel")
+            with _dl2:
+                try:
+                    st.download_button(
+                        "⬇️ PDF report",
+                        data=_cmtc_report_pdf(
+                            _rows, "CMTC Monthly Report",
+                            _cmtc_today),
+                        file_name="CMTC_Monthly_Report.pdf",
+                        mime="application/pdf",
+                        key="cmtc_report_pdf")
+                except Exception as _e:
+                    st.info("PDF unavailable: {}".format(_e))
+
 
 # ==========================================
 # MODULE 14: TECHO AUTOMATION CONTROL CENTRE (Super Admin only)
@@ -17213,9 +19150,12 @@ elif menu == CLIN_MENU:
         with _f1:
             _clin_f_status = st.multiselect(
                 "Status", ["Pending", "Counselled", "Admitted",
-                           "LAMA/Refused"],
+                           "LAMA/Refused",
+                           "Post-discharge Follow-up"],
                 default=["Pending", "Counselled", "Admitted",
-                         "LAMA/Refused"], key="clin_f_status")
+                         "LAMA/Refused",
+                         "Post-discharge Follow-up"],
+                key="clin_f_status")
         with _f2:
             _clin_f_nutrition = st.multiselect(
                 "SAM / MAM", ["SAM", "MAM"],
