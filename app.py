@@ -3027,7 +3027,7 @@ MODULE_TABS = {
     "2. Child Screening": ("df_aw_master", "df_all_students"),
     "3. 4D Defect Registry": ("df_4d", "df_directory", "df_aw_master"),
     "4. Visual Analysis": ("df_q_perf", "df_q_loc", "df_q_demo", "df_team_4d"),
-    "5. HBNC Newborn Visit": (),
+    "5. HBNC Newborn Visit": ("df_facility_mapping",),
     "6. Success Story Builder": (),
     "7. Anemia Tracker": (),
     "8. School Directory": ("df_directory",),
@@ -6543,6 +6543,528 @@ def classify_anemia(age_months, sex, hb_value):
     return {"label": label, "display": "{} {}".format(icon, label),
             "reason": "{}: Hb {} g/dL, {} band".format(label, hb, band)}
 
+# ==========================================
+# MODULE 5: HBNC / NEWBORN REGISTRY (phase 1)
+# One row per newborn (newborn_registry) + one row per contact
+# (newborn_contacts). Delivery point / field / register /
+# telephonic are contact SOURCES on the same child, so live vs
+# register vs telephonic is always labelled. Atal Sneh fortnight
+# and Module 12 Form I/II previews come from these two tabs only.
+# No TTL anywhere; manual Sync refetches. Audit details carry
+# counts/periods only, never names, contacts or health values.
+# ==========================================
+NB_REGISTRY_TAB = "newborn_registry"
+NB_CONTACTS_TAB = "newborn_contacts"
+NB_IMPORT_TAB = "newborn_import_log"
+NB_REGISTRY_FIELDS = [
+    "registry_id", "techo_id", "mcts_id", "child_name", "mother_name",
+    "father_name", "contact_number", "dob", "birth_time", "gender",
+    "village", "sub_centre", "phc", "team", "delivery_point",
+    "facility_type", "sector", "delivery_type", "live_birth",
+    "birth_weight_kg", "gestation_weeks", "preterm", "primary_defect",
+    "other_defect", "inborn_referred", "sncu_admission", "identified_at",
+    "identified_by", "confirmation_status", "confirmation_date",
+    "management_type", "treatment_facility", "referral_facility",
+    "status", "death_date", "death_place", "death_cause", "asha_anm",
+    "high_risk", "risk_reasons", "created_at", "created_by",
+    "updated_at", "updated_by", "import_batch",
+]
+NB_CONTACT_FIELDS = [
+    "contact_id", "registry_id", "techo_id", "contact_date", "source",
+    "staff", "team", "weight_kg", "feeding", "danger_signs",
+    "defect_found", "action", "referral_facility", "referral_date",
+    "referral_completed_date", "referral_outcome", "next_due_date",
+    "call_outcome", "remarks", "created_at", "created_by",
+]
+NB_IMPORT_FIELDS = [
+    "batch_id", "imported_at", "imported_by", "file_name", "rows_total",
+    "rows_new", "rows_duplicate", "rows_invalid", "period_start",
+    "period_end",
+]
+NB_SOURCES = (
+    "Screened live at delivery point",
+    "Screened live in field",
+    "Register data (not seen)",
+    "Telephonic via health worker",
+    "Telephonic direct to family",
+)
+NB_DEFECTS = (
+    "Neural Tube Defect", "Down Syndrome", "Cleft Lip & Palate",
+    "Clubfoot", "Developmental Dysplasia of Hip",
+    "Congenital Cataract", "Congenital Deafness",
+    "Congenital Heart Disease", "Retinopathy of Prematurity",
+    "Other congenital defect",
+)
+NB_FACILITY_TYPES = ("PHC", "CHC", "SDH", "Private", "Home", "Other")
+NB_DANGER_SIGNS = (
+    "Not feeding", "Convulsions", "Fast breathing / chest indrawing",
+    "Fever", "Hypothermia (cold body)", "Jaundice",
+    "Umbilical infection", "Lethargy / unconscious",
+)
+NB_HBNC_SCHEDULE_DAYS = (1, 3, 7, 14, 21, 28, 42)
+NB_TEAMS = ("1240309", "1240315")
+
+
+def _nb_clean(value):
+    text = str(value or "").strip()
+    return "" if text.lower() in ("nan", "none", "nat", "<na>") else text
+
+
+def _nb_can(user, action):
+    """Module 5 access, enforced in code. Super Admin all; MO own
+    team incl. audited line list + reports; ANM own-team entry/due;
+    THO aggregate only (preset does not open Module 5 today);
+    Pharmacist/CMTC/Viewer none."""
+    preset = str((user or {}).get("preset", "")).strip()
+    action = str(action or "").strip().lower()
+    if preset == "Super Admin":
+        return action in ("view", "entry", "import", "setup",
+                          "line_list", "reports", "legacy_download")
+    if preset == "MO":
+        return action in ("view", "entry", "import", "line_list",
+                          "reports", "legacy_download")
+    if preset == "ANM":
+        return action in ("view", "entry")
+    if preset == "THO":
+        return action in ("view", "reports")
+    return False
+
+
+def _nb_allowed_teams(user, choice=""):
+    preset = str((user or {}).get("preset", "")).strip()
+    if preset in ("Super Admin", "THO"):
+        chosen = _m2_team_id(choice)
+        return (chosen,) if chosen else NB_TEAMS
+    team = _m2_team_id((user or {}).get("team", ""))
+    return (team,) if team else ()
+
+
+def _nb_sector(facility_type):
+    ft = _nb_clean(facility_type)
+    if ft == "Private":
+        return "Private"
+    if ft == "Home":
+        return "Home"
+    return "Government"
+
+
+def _nb_risk(rec):
+    """High-risk newborn flag + reasons (infant-death prevention)."""
+    reasons = []
+    try:
+        weight = float(rec.get("birth_weight_kg") or 0)
+    except (TypeError, ValueError):
+        weight = 0
+    if 0 < weight < 1.5:
+        reasons.append("VLBW <1500g")
+    elif 0 < weight < 2.5:
+        reasons.append("LBW <2500g")
+    if _nb_clean(rec.get("preterm")).lower() in ("yes", "true", "1"):
+        reasons.append("Preterm")
+    defect = _nb_clean(rec.get("primary_defect"))
+    if defect and defect.lower() != "none":
+        reasons.append("Birth defect")
+    if _nb_clean(rec.get("facility_type")) == "Home":
+        reasons.append("Home delivery")
+    return ("Yes" if reasons else "No"), "; ".join(reasons)
+
+
+def _nb_records(frame_or_records):
+    if frame_or_records is None:
+        return []
+    if hasattr(frame_or_records, "to_dict"):
+        if getattr(frame_or_records, "empty", True):
+            return []
+        rows = frame_or_records.to_dict("records")
+    else:
+        rows = list(frame_or_records or [])
+    return [{str(k).strip().lower(): _nb_clean(v)
+             for k, v in dict(r).items()} for r in rows]
+
+
+def _nb_dedupe_key(rec):
+    techo = _nb_clean(rec.get("techo_id"))
+    if techo:
+        return "techo:" + techo.lower()
+    mcts = _nb_clean(rec.get("mcts_id"))
+    if mcts:
+        return "mcts:" + mcts.lower()
+    dob = _rep_parse_date(rec.get("dob"))
+    name = _sr_norm_text(rec.get("child_name") or rec.get("mother_name"))
+    village = _sr_norm_text(rec.get("village"))
+    if name and dob:
+        return "name:{}|{}|{}".format(name, dob.isoformat(), village)
+    return ""
+
+
+def _nb_find_duplicate(registry, candidate):
+    key = _nb_dedupe_key(candidate)
+    if not key:
+        return None
+    for rec in registry or []:
+        if _nb_dedupe_key(rec) == key:
+            return rec
+    return None
+
+
+def _nb_next_due(rec, contacts, today=None):
+    """Next HBNC due date from schedule day 1/3/7/14/21/28/42.
+    A contact on/after a scheduled day covers that slot. Death /
+    migrated / lost closes follow-up. Returns (due_date, label)."""
+    today = today or datetime.date.today()
+    status = _nb_clean(rec.get("status")).lower()
+    if status in ("death", "migrated", "lost to follow-up"):
+        return None, "Closed"
+    dob = _rep_parse_date(rec.get("dob"))
+    if not dob:
+        return None, "DOB missing"
+    contact_dates = sorted(
+        d for d in (_rep_parse_date(c.get("contact_date"))
+                    for c in contacts or []) if d)
+    for day in NB_HBNC_SCHEDULE_DAYS:
+        due = dob + datetime.timedelta(days=day)
+        if any(cd >= due - datetime.timedelta(days=1)
+               for cd in contact_dates):
+            continue
+        if due < today:
+            return due, "Overdue {}d".format((today - due).days)
+        if due == today:
+            return due, "Due today"
+        return due, "Due in {}d".format((due - today).days)
+    return None, "HBNC complete (42d)"
+
+
+def _nb_village_geo(mapping_records, village):
+    """Village -> (sub_centre, phc, team) from facility_mapping.
+    Majority value wins; blank when village unmapped."""
+    target = _sr_norm_text(village)
+    votes = {}
+    for rec in mapping_records or []:
+        if _sr_norm_text(rec.get("village")) != target or not target:
+            continue
+        key = (_nb_clean(rec.get("sub_centre")),
+               _nb_clean(rec.get("phc")),
+               _m2_team_id(rec.get("team", "")))
+        votes[key] = votes.get(key, 0) + 1
+    if not votes:
+        return "", "", ""
+    return max(votes.items(), key=lambda kv: kv[1])[0]
+
+
+_NB_IMPORT_ALIASES = {
+    "techo_id": ("techo id", "techo_id", "techoid", "techo+ id"),
+    "mcts_id": ("mcts id", "mcts_id", "e-mamta id", "emamta id",
+                "mcts/e-mamta id"),
+    "child_name": ("child name", "child_name", "baby name", "name"),
+    "mother_name": ("mother name", "mother_name", "mother"),
+    "father_name": ("father name", "father_name", "father"),
+    "contact_number": ("contact number", "contact", "mobile",
+                       "phone", "mobile number"),
+    "dob": ("dob", "date of birth", "birth date", "delivery date"),
+    "gender": ("gender", "sex"),
+    "village": ("village", "village name", "location"),
+    "delivery_point": ("delivery point", "facility", "hospital",
+                       "place of delivery"),
+    "facility_type": ("facility type", "facility_type"),
+    "delivery_type": ("delivery type", "type of delivery"),
+    "live_birth": ("live birth", "live_birth", "birth outcome"),
+    "birth_weight_kg": ("birth weight", "birth weight (kg)", "weight"),
+    "team": ("team", "team id"),
+    "primary_defect": ("defect", "birth defect", "disease/defect",
+                       "primary defect"),
+}
+
+
+def _nb_import_preview(rows, registry, mapping_records=()):
+    """Classify live-birth import rows: new / duplicate / invalid.
+    Pure: returns (prepared_new, duplicates, invalid) with reasons.
+    Dedupe by Techo ID, then MCTS, then name+DOB+village, against
+    the registry and within the file itself."""
+    prepared, duplicates, invalid = [], [], []
+    seen = {_nb_dedupe_key(r) for r in registry or []}
+    seen.discard("")
+    for raw in rows or []:
+        rec = {}
+        lowered = {_nb_clean(k).lower(): _nb_clean(v)
+                   for k, v in dict(raw).items()}
+        for field, aliases in _NB_IMPORT_ALIASES.items():
+            for alias in aliases:
+                if lowered.get(alias):
+                    rec[field] = lowered[alias]
+                    break
+        dob = _rep_parse_date(rec.get("dob"))
+        if not dob:
+            invalid.append((rec, "DOB missing/unparseable"))
+            continue
+        if not (rec.get("child_name") or rec.get("mother_name")):
+            invalid.append((rec, "Child/mother name missing"))
+            continue
+        rec["dob"] = dob.isoformat()
+        gender = _rep_gender(rec.get("gender"))
+        rec["gender"] = {"male": "Male", "female": "Female"}.get(
+            gender, _nb_clean(rec.get("gender")) or "Unknown")
+        if not rec.get("facility_type"):
+            point = _nb_clean(rec.get("delivery_point")).lower()
+            rec["facility_type"] = (
+                "SDH" if "sdh" in point or "sub district" in point
+                else "CHC" if "chc" in point
+                else "PHC" if "phc" in point
+                else "Home" if "home" in point
+                else "Private" if point else "Other")
+        rec["sector"] = _nb_sector(rec["facility_type"])
+        if not rec.get("live_birth"):
+            rec["live_birth"] = "Live birth"
+        sub, phc, team = _nb_village_geo(mapping_records,
+                                         rec.get("village"))
+        rec.setdefault("sub_centre", sub)
+        rec.setdefault("phc", phc)
+        if not _m2_team_id(rec.get("team", "")):
+            rec["team"] = team
+        else:
+            rec["team"] = _m2_team_id(rec["team"])
+        rec["high_risk"], rec["risk_reasons"] = _nb_risk(rec)
+        rec["status"] = rec.get("status") or "Alive"
+        key = _nb_dedupe_key(rec)
+        if key and key in seen:
+            duplicates.append((rec, "Already in registry/file"))
+            continue
+        if key:
+            seen.add(key)
+        prepared.append(rec)
+    return prepared, duplicates, invalid
+
+
+def _nb_contacts_by_registry(contacts):
+    grouped = {}
+    for contact in contacts or []:
+        grouped.setdefault(_nb_clean(contact.get("registry_id")),
+                           []).append(contact)
+    return grouped
+
+
+def _nb_atal_aggregate(registry, contacts, start, end):
+    """Atal Sneh fortnight aggregate by birth date in [start, end].
+    Screened headline = live delivery-point + register (split in
+    bridge); telephonic shown beside, never hidden. Home/other
+    deliveries cannot enter U-AB, so they are bridge-only."""
+    grouped = _nb_contacts_by_registry(contacts)
+    sectors = {}
+    for sector in ("Private", "Government"):
+        sectors[sector] = {
+            "deliveries": 0, "live_births": 0, "screened": 0,
+            "screened_live": 0, "screened_register": 0,
+            "telephonic_only": 0, "missed": 0, "referred": 0,
+            "defects": {d: 0 for d in NB_DEFECTS},
+        }
+    facility_gender = {(ft, g): 0 for ft in
+                       ("PHC", "CHC", "SDH", "Private")
+                       for g in ("Male", "Female")}
+    bridge = {"home_other": 0, "unknown_gender": 0, "stillbirths": 0,
+              "deaths": 0}
+    for rec in registry or []:
+        dob = _rep_parse_date(rec.get("dob"))
+        if not dob or not (start <= dob <= end):
+            continue
+        sector = _nb_clean(rec.get("sector")) or _nb_sector(
+            rec.get("facility_type"))
+        if sector not in sectors:
+            bridge["home_other"] += 1
+            continue
+        bucket = sectors[sector]
+        bucket["deliveries"] += 1
+        ft = _nb_clean(rec.get("facility_type"))
+        gender = _nb_clean(rec.get("gender")).title()
+        if (ft, gender) in facility_gender:
+            facility_gender[(ft, gender)] += 1
+        elif gender not in ("Male", "Female"):
+            bridge["unknown_gender"] += 1
+        if _nb_clean(rec.get("live_birth")).lower().startswith("still"):
+            bridge["stillbirths"] += 1
+            continue
+        bucket["live_births"] += 1
+        if _nb_clean(rec.get("status")).lower() == "death":
+            bridge["deaths"] += 1
+        defect = _nb_clean(rec.get("primary_defect"))
+        if defect in bucket["defects"]:
+            bucket["defects"][defect] += 1
+        child_contacts = grouped.get(
+            _nb_clean(rec.get("registry_id")), [])
+        sources = {_nb_clean(c.get("source")) for c in child_contacts}
+        live = "Screened live at delivery point" in sources
+        register = "Register data (not seen)" in sources
+        telephonic = bool(sources & {
+            "Telephonic via health worker",
+            "Telephonic direct to family"})
+        if live:
+            bucket["screened_live"] += 1
+        if register and not live:
+            bucket["screened_register"] += 1
+        if live or register:
+            bucket["screened"] += 1
+        elif telephonic:
+            bucket["telephonic_only"] += 1
+        else:
+            bucket["missed"] += 1
+        referred = bool(_nb_clean(rec.get("referral_facility"))) or any(
+            _nb_clean(c.get("referral_facility"))
+            or _nb_clean(c.get("action")).lower() == "referred"
+            for c in child_contacts)
+        if referred and defect in bucket["defects"]:
+            bucket["referred"] += 1
+    return {"sectors": sectors, "facility_gender": facility_gender,
+            "bridge": bridge, "start": start, "end": end}
+
+
+def _nb_atal_cells(aggregate):
+    """Exact Atal Sneh input cells (Visavadar rows 26 private /
+    27 government, U26:AB26 facility x gender)."""
+    cells = {}
+    fg = aggregate["facility_gender"]
+    order = [("PHC", "Male"), ("PHC", "Female"), ("CHC", "Male"),
+             ("CHC", "Female"), ("SDH", "Male"), ("SDH", "Female"),
+             ("Private", "Male"), ("Private", "Female")]
+    for idx, key in enumerate(order):
+        col = chr(ord("U") + idx) if idx < 6 else ("AA" if idx == 6
+                                                   else "AB")
+        cells["{}26".format(col)] = fg.get(key, 0)
+    for sector, row in (("Private", 26), ("Government", 27)):
+        bucket = aggregate["sectors"][sector]
+        cells["E{}".format(row)] = bucket["live_births"]
+        cells["F{}".format(row)] = bucket["screened"]
+        for idx, defect in enumerate(NB_DEFECTS):
+            cells["{}{}".format(chr(ord("H") + idx), row)] = \
+                bucket["defects"].get(defect, 0)
+        cells["R{}".format(row)] = bucket["referred"]
+    return cells
+
+
+def _nb_atal_sheet_name(start, end):
+    months = ("JAN", "FEB", "MAR", "APRIL", "MAY", "JUN", "JULY",
+              "AUG", "SEP", "OCT", "NOV", "DEC")
+    label = months[start.month - 1]
+    half = "01 to 15" if start.day <= 15 else "16 to 31"
+    return half, label
+
+
+def _nb_write_atal_workbook(template_bytes, aggregate):
+    """Write only Visavadar fortnight input cells into a copy of
+    the district workbook; formulas/month/cumulative untouched.
+    Repairs the E28 double-count and stale period header on the
+    written sheet. Returns (bytes, sheet_name)."""
+    import io as _io
+    from openpyxl import load_workbook as _load_wb
+    wb = _load_wb(_io.BytesIO(template_bytes))
+    start, end = aggregate["start"], aggregate["end"]
+    half, label = _nb_atal_sheet_name(start, end)
+    candidates = [n for n in wb.sheetnames
+                  if half in n and label in n.upper()]
+    if not candidates:
+        raise ValueError(
+            "Fortnight sheet for {} {} not found in workbook "
+            "(sheets: {})".format(half, label, ", ".join(wb.sheetnames)))
+    ws = wb[candidates[0]]
+    for cell, value in _nb_atal_cells(aggregate).items():
+        ws[cell] = int(value)
+    ws["E28"] = "=E26+E27"
+    ws["M1"] = "{} to {}".format(start.strftime("%d/%m/%Y"),
+                                 end.strftime("%d/%m/%Y"))
+    fy_start = start.year if start.month >= 4 else start.year - 1
+    ws["O2"] = "વર્ષ : {}-{}".format(fy_start, str(fy_start + 1)[-2:])
+    try:
+        wb.calculation.fullCalcOnLoad = True
+    except Exception:
+        pass
+    out = _io.BytesIO()
+    wb.save(out)
+    return out.getvalue(), candidates[0]
+
+
+def _nb_form12_preview(registry, contacts, year, month):
+    """Module 12 Form I/II draft from registry, by contact/birth
+    month. Keys match REP_MANUAL_FIELDS so Module 12 can adopt
+    them as prefill with manual override. Form I = births at
+    delivery points (live+register split in bridge); Form II =
+    unique children with field/telephonic HBNC contact in month."""
+    grouped = _nb_contacts_by_registry(contacts)
+    values = {key: 0 for key, _label in REP_MANUAL_FIELDS
+              if key.startswith(("form1_", "form2_"))}
+    bridge = {"form1_live": 0, "form1_register": 0,
+              "form1_missed": 0, "form2_telephonic": 0,
+              "form2_field": 0, "unassigned_team": 0}
+    for rec in registry or []:
+        team = _m2_team_id(rec.get("team", ""))
+        gender = _rep_gender(rec.get("gender"))
+        dob = _rep_parse_date(rec.get("dob"))
+        child_contacts = grouped.get(
+            _nb_clean(rec.get("registry_id")), [])
+        if dob and dob.year == year and dob.month == month and \
+                _nb_clean(rec.get("facility_type")) != "Home":
+            if not team:
+                bridge["unassigned_team"] += 1
+            elif gender:
+                values["form1_deliveries_{}_{}".format(
+                    team, gender)] += 1
+            defect = _nb_clean(rec.get("primary_defect"))
+            if team and defect and defect.lower() != "none":
+                values["form1_identified_{}".format(team)] += 1
+            sources = {_nb_clean(c.get("source"))
+                       for c in child_contacts}
+            if "Screened live at delivery point" in sources:
+                bridge["form1_live"] += 1
+            elif "Register data (not seen)" in sources:
+                bridge["form1_register"] += 1
+            else:
+                bridge["form1_missed"] += 1
+        month_contacts = [
+            c for c in child_contacts
+            if (lambda d: d and d.year == year and d.month == month)(
+                _rep_parse_date(c.get("contact_date")))]
+        hbnc = [c for c in month_contacts if _nb_clean(
+            c.get("source")) in (
+                "Screened live in field",
+                "Telephonic via health worker",
+                "Telephonic direct to family")]
+        if hbnc:
+            if not team:
+                bridge["unassigned_team"] += 1
+            elif gender:
+                values["form2_deliveries_{}_{}".format(
+                    team, gender)] += 1
+            defect = _nb_clean(rec.get("primary_defect"))
+            if team and defect and defect.lower() != "none":
+                values["form2_identified_{}".format(team)] += 1
+            if any("Telephonic" in _nb_clean(c.get("source"))
+                   for c in hbnc):
+                bridge["form2_telephonic"] += 1
+            if any(_nb_clean(c.get("source")) ==
+                   "Screened live in field" for c in hbnc):
+                bridge["form2_field"] += 1
+    return values, bridge
+
+
+def _nb_ensure_tabs():
+    """Create registry/contacts/import tabs if missing. Admin
+    setup button only, never automatic."""
+    created = []
+    sheet = get_spreadsheet()
+    titles = [ws.title for ws in sheet.worksheets()]
+    for tab, fields, rows in (
+            (NB_REGISTRY_TAB, NB_REGISTRY_FIELDS, 5000),
+            (NB_CONTACTS_TAB, NB_CONTACT_FIELDS, 10000),
+            (NB_IMPORT_TAB, NB_IMPORT_FIELDS, 500)):
+        if tab not in titles:
+            ws = sheet.add_worksheet(title=tab, rows=rows,
+                                     cols=len(fields))
+            ws.update(range_name="A1", values=[fields],
+                      value_input_option="RAW")
+            created.append(tab)
+    return created
+
+
+def _nb_row_values(fields, rec):
+    return [_nb_clean(rec.get(field, "")) for field in fields]
+
+
 def clear_module_caches(menu_choice):
     """Targeted Sync: refetch only the current module's data.
 
@@ -6577,6 +7099,16 @@ def clear_module_caches(menu_choice):
         tab_gens = dict(st.session_state.get(
             "_tab_sync_generations", {}))
         tab_gens["nqas_evidence"] = tab_gens.get("nqas_evidence", 0) + 1
+        st.session_state["_tab_sync_generations"] = tab_gens
+    if menu_choice == "5. HBNC Newborn Visit":
+        # Registry/contacts/import tabs load lazily inside Module 5;
+        # manual Sync and saves refetch them. No TTL.
+        tab_gens = dict(st.session_state.get(
+            "_tab_sync_generations", {}))
+        for _nb_tab in ("newborn_registry", "newborn_contacts",
+                        "newborn_import_log", "hbnc_screenings",
+                        "hbnc_telephonic"):
+            tab_gens[_nb_tab] = tab_gens.get(_nb_tab, 0) + 1
         st.session_state["_tab_sync_generations"] = tab_gens
     if menu_choice == "16. CMTC Inpatient Tracker":
         get_cmtc_referral_df.clear()
@@ -9589,260 +10121,649 @@ elif menu == "4. Visual Analysis":
         else:
             st.warning("⚠️ Could not locate the 'Team_4D_Report' sheet. Make sure you spelled the sheet name exactly as 'Team_4D_Report' in Google Sheets!")
 
-# ==========================================
-# MODULE 5: HBNC NEWBORN VISIT (Zero-Lag Micro-Cache)
-# ==========================================
 elif menu == "5. HBNC Newborn Visit":
-    render_header("HBNC Newborn Visit", "Track physical visits and telephonic Techo consultations", "👶", "#f472b6")
-    
-    @st.cache_data(ttl=600, max_entries=1)
-    def get_hbnc_logs(_sync_generation=0):
-        try:
-            return pd.DataFrame(spreadsheet.worksheet("hbnc_screenings").get_all_records()), None
-        except Exception as e:
-            return pd.DataFrame(), str(e)
-        
-    df_hbnc_live, _load_err = get_hbnc_logs(_module_sync_generation(menu))
-    _report_load_error("hbnc_screenings", "HBNC screenings", _load_err)
+    render_header("HBNC Newborn Visit",
+                  "Newborn registry, due list, telephonic queue, "
+                  "Atal Sneh + Form I/II", "👶", "#f472b6")
+    _nb_user = current_user
+    if not _nb_can(_nb_user, "view"):
+        st.error("🚫 Module 5 is not available for your role.")
+        st.stop()
+    _nb_registry_df, _nb_reg_err = load_tab(
+        NB_REGISTRY_TAB,
+        _sync_generation=_tab_sync_generation(NB_REGISTRY_TAB))
+    _nb_contacts_df, _nb_con_err = load_tab(
+        NB_CONTACTS_TAB,
+        _sync_generation=_tab_sync_generation(NB_CONTACTS_TAB))
+    _nb_tabs_missing = bool(_nb_reg_err or _nb_con_err)
+    if _nb_tabs_missing:
+        st.warning(
+            "⚠️ Newborn registry tabs are not set up yet "
+            "(newborn_registry / newborn_contacts). Legacy records "
+            "below stay readable; no data is changed by setup.")
+        if _nb_can(_nb_user, "setup"):
+            _nb_setup_confirm = st.checkbox(
+                "I have a master Sheet backup; create the three "
+                "newborn tabs", key="nb_setup_confirm")
+            if st.button("🛠️ Create newborn registry tabs",
+                         disabled=not _nb_setup_confirm):
+                try:
+                    _created = _nb_ensure_tabs()
+                    _auth_audit("newborn_tabs_setup", menu,
+                                "created={}".format(
+                                    ",".join(_created) or "none"))
+                    st.success("Created: {}".format(
+                        ", ".join(_created) or "already present"))
+                    clear_module_caches(menu)
+                    st.rerun()
+                except Exception as _e:
+                    st.error("Setup failed: {}".format(_e))
+    _nb_registry = _nb_records(_nb_registry_df)
+    _nb_contacts = _nb_records(_nb_contacts_df)
+    _nb_grouped = _nb_contacts_by_registry(_nb_contacts)
+    _nb_mapping = _fac_parse_mapping(df_facility_mapping)
+    _nb_team_choice = ""
+    if str(_nb_user.get("preset", "")) == "Super Admin":
+        _nb_team_choice = st.selectbox(
+            "Team", ["Both teams", "1240315", "1240309"],
+            key="nb_team_choice")
+        if _nb_team_choice == "Both teams":
+            _nb_team_choice = ""
+    _nb_teams = _nb_allowed_teams(_nb_user, _nb_team_choice)
+    _nb_visible = [r for r in _nb_registry
+                   if _m2_team_id(r.get("team", "")) in _nb_teams
+                   or not _m2_team_id(r.get("team", ""))]
+    _nb_view = st.radio(
+        "View",
+        ["🎯 Due & High-Risk", "📝 Newborn Entry",
+         "📞 Telephonic Queue", "⬆️ Import Live Births",
+         "📊 Reports: Atal Sneh + Form I/II", "🗂️ Legacy Records"],
+        horizontal=True, key="nb_view")
 
-    tab_physical, tab_telephonic = st.tabs(["🏠 1. Physical Field Visits", "📞 2. Telephonic Techo Queue"])
-    
-    # ==========================================
-    # --- TAB 1: PHYSICAL FIELD VISITS ---
-    # ==========================================
-    with tab_physical:
-        st.subheader("📝 Log Physical Visit")
-        with st.form("hbnc_form", clear_on_submit=True):
-            st.markdown("#### 👶 Details")
-            c1, c2, c3 = st.columns(3)
-            with c1: visit_date = st.date_input("Date of Visit")
-            with c2: child_name = st.text_input("Child's Name *")
-            with c3: techo_id = st.text_input("Techo ID")
-                
-            c4, c5, c6 = st.columns(3)
-            with c4: parent_name = st.text_input("Parent's Name *")
-            with c5: contact_number = st.text_input("Contact Number", max_chars=10)
-            with c6: village_name = st.text_input("Village Name") 
-
-            st.divider()
-            st.markdown("#### 🏥 Birth History")
-            b1, b2, b3, b4, b5 = st.columns(5)
-            with b1: dob = st.date_input("Date of Birth")
-            with b2: gender = st.selectbox("Gender", ["Male", "Female"])
-            with b3: birth_weight = st.number_input("Birth Weight (kg)", min_value=0.0, step=0.1)
-            with b4: delivery_type = st.selectbox("Delivery Type", ["Normal Delivery (ND)", "C-Section (LSCS)", "Instrumental"])
-            with b5: delivery_point = st.selectbox("Delivery Point", ["Vatsalya Hospital", "SDH Visavadar", "Jay Ambe Hospital", "Junagadh Civil Hospital", "CHC/PHC", "Home Delivery", "Other Private Hospital"])
-
-            st.divider()
-            disease = st.text_input("🦠 Disease / Defect Identified?", placeholder="e.g., Cleft lip, None")
-            observations = st.text_area("📝 Clinical Observations", height=100)
-
-            if st.form_submit_button("💾 Save HBNC Record"):
-                if child_name == "" or parent_name == "":
-                    st.error("🚨 Enter Child and Parent Name.")
-                else:
-                    try:
-                        spreadsheet.worksheet("hbnc_screenings").append_row([
-                            str(visit_date), child_name, parent_name, contact_number, 
-                            str(dob), birth_weight, delivery_type, delivery_point, 
-                            techo_id, disease, observations, village_name, gender
-                        ])
-                        st.toast(f"✅ Recorded Visit for {child_name}.", icon="🎉")
-                        get_hbnc_logs.clear() 
-                        import time
-                        time.sleep(0.5)
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"⚠️ Error: {e}")
-                        
-        st.divider()
-        st.subheader("📋 Recent Physical HBNC Records & Analytics")
-        
-        # Data Cleanup to prevent crashes
-        if not df_hbnc_live.empty:
-            df_hbnc_live.columns = df_hbnc_live.columns.astype(str).str.strip()
-            df_hbnc_live = df_hbnc_live.fillna("")
-
-            # 🚀 NEW: MASTER TIME PERIOD FILTER (Cascades to all other elements)
-            def get_col(df, keywords):
-                for c in df.columns:
-                    if any(k.lower() in str(c).lower() for k in keywords): return c
-                return None
-            
-            date_col = get_col(df_hbnc_live, ["visit date", "date"])
-            working_df = df_hbnc_live.copy()
-            
-            if date_col:
-                # Convert text dates to actual computer dates for math
-                working_df['_parsed_date'] = pd.to_datetime(working_df[date_col], dayfirst=True, errors='coerce').dt.date
-                valid_dates = working_df['_parsed_date'].dropna()
-                
-                if not valid_dates.empty:
-                    min_date = valid_dates.min()
-                    max_date = valid_dates.max()
-                    
-                    st.markdown("##### 🗓️ Filter by Time Period")
-                    date_range = st.date_input("Select Visit Date Range (Start & End)", value=(min_date, max_date), min_value=min_date, max_value=max_date)
-                    
-                    # Apply Date Filter if two dates are selected
-                    if len(date_range) == 2:
-                        start_date, end_date = date_range
-                        working_df = working_df[(working_df['_parsed_date'] >= start_date) & (working_df['_parsed_date'] <= end_date)]
-                        
-                # Cleanup temp column
-                if '_parsed_date' in working_df.columns:
-                    working_df = working_df.drop(columns=['_parsed_date'])
-
-            st.divider()
-
-            # Safe unique value extractor (Now uses Date-Filtered working_df!)
-            def get_filter_options(col_name):
-                if not working_df.empty and col_name in working_df.columns:
-                    vals = [str(x).strip() for x in working_df[col_name].unique() if str(x).strip() != ""]
-                    return ["All"] + sorted(vals)
-                return ["All"]
-
-            # 🚀 THE FIX: Pinned Filters that NEVER disappear
-            st.markdown("##### 🔍 View Detailed Records")
-            f1, f2, f3 = st.columns(3)
-            with f1: filter_del_type = st.selectbox("Delivery Type", get_filter_options("Delivery Type"))
-            with f2: filter_del_point = st.selectbox("Delivery Point", get_filter_options("Delivery Point"))
-            with f3: filter_gender = st.selectbox("Gender", get_filter_options("Gender"))
-
-            # Analytics and Dataframe Rendering
-            if not working_df.empty:
-                # 🏥 Demographics Table
-                if all(c in working_df.columns for c in ["Delivery Point", "Gender", "Delivery Type"]):
-                    st.markdown("##### 🏥 Hospital-wise Demographics & Delivery Analysis")
-                    hbnc_stats = working_df.groupby("Delivery Point").apply(
-                        lambda x: pd.Series({
-                            "Total Deliveries": len(x),
-                            "Male 👦": (x["Gender"].astype(str).str.strip().str.title() == "Male").sum(),
-                            "Female 👧": (x["Gender"].astype(str).str.strip().str.title() == "Female").sum(),
-                            "Normal (ND) 🟢": x["Delivery Type"].astype(str).str.contains("Normal", case=False, na=False).sum(),
-                            "C-Section (LSCS) 🔴": x["Delivery Type"].astype(str).str.contains("C-Section|LSCS", case=False, na=False).sum()
-                        })
-                    ).reset_index()
-                    hbnc_stats = hbnc_stats.sort_values("Total Deliveries", ascending=False).reset_index(drop=True)
-                    st.dataframe(hbnc_stats, use_container_width=True, hide_index=True)
-                    st.divider()
-
-                # 🎯 Apply Dropdown Filters to the Dataframe
-                filtered_hbnc = working_df.copy()
-                if filter_del_type != "All":
-                    filtered_hbnc = filtered_hbnc[filtered_hbnc["Delivery Type"].astype(str).str.strip() == filter_del_type]
-                if filter_del_point != "All":
-                    filtered_hbnc = filtered_hbnc[filtered_hbnc["Delivery Point"].astype(str).str.strip() == filter_del_point]
-                if filter_gender != "All":
-                    filtered_hbnc = filtered_hbnc[filtered_hbnc["Gender"].astype(str).str.strip() == filter_gender]
-
-                st.dataframe(filtered_hbnc, use_container_width=True)
-                
-                csv_hbnc = filtered_hbnc.to_csv(index=False).encode('utf-8-sig')
-                st.download_button(label="⬇️ Download Physical Visit Data", data=csv_hbnc, file_name="HBNC_Physical_Visits.csv", mime="text/csv")
-            else:
-                st.info("No records found for the selected dates.")
+    if _nb_view == "🎯 Due & High-Risk":
+        _today = datetime.date.today()
+        _rows = []
+        for _rec in _nb_visible:
+            _child_contacts = _nb_grouped.get(
+                _nb_clean(_rec.get("registry_id")), [])
+            _due, _label = _nb_next_due(_rec, _child_contacts, _today)
+            _referral_pending = any(
+                _nb_clean(c.get("referral_facility")) and not
+                _nb_clean(c.get("referral_completed_date"))
+                for c in _child_contacts)
+            _rows.append({
+                "Registry ID": _rec.get("registry_id", ""),
+                "Child": _rec.get("child_name", ""),
+                "Mother": _rec.get("mother_name", ""),
+                "DOB": _rec.get("dob", ""),
+                "Village": _rec.get("village", ""),
+                "Team": _rec.get("team", ""),
+                "High-risk": _rec.get("high_risk", ""),
+                "Risk": _rec.get("risk_reasons", ""),
+                "Next due": str(_due or ""),
+                "Status": _label,
+                "Referral pending": "Yes" if _referral_pending else "",
+                "Contact": _rec.get("contact_number", ""),
+                "_sort": (0 if _referral_pending else 1,
+                          0 if _rec.get("high_risk") == "Yes" else 1,
+                          str(_due or "9999-12-31")),
+            })
+        _rows.sort(key=lambda r: r["_sort"])
+        for _r in _rows:
+            _r.pop("_sort", None)
+        _overdue = sum(1 for r in _rows
+                       if r["Status"].startswith("Overdue"))
+        _high = sum(1 for r in _rows if r["High-risk"] == "Yes")
+        st.markdown(
+            "**{} newborns · {} overdue · {} high-risk** "
+            "(referral-pending and high-risk first)".format(
+                len(_rows), _overdue, _high))
+        if _rows:
+            st.dataframe(pd.DataFrame(_rows),
+                         use_container_width=True, hide_index=True)
+            if _nb_can(_nb_user, "line_list"):
+                st.download_button(
+                    "⬇️ Download due list (audited)",
+                    pd.DataFrame(_rows).to_csv(
+                        index=False).encode("utf-8-sig"),
+                    file_name="newborn_due_list.csv", mime="text/csv",
+                    on_click=lambda: _auth_audit(
+                        "newborn_due_downloaded", menu,
+                        "rows={}".format(len(_rows))))
         else:
-            st.info("No physical visit data found yet. Start by logging a visit above!")
+            st.info("No newborns in registry yet for your team. "
+                    "Use Newborn Entry or Import Live Births.")
 
-    # ==========================================
-    # --- TAB 2: TELEPHONIC TECHO QUEUE (FIXED & UNTOUCHED) ---
-    # ==========================================
-    with tab_telephonic:
-        st.subheader("📞 Techo Consultation Queue")
-        
-        try:
-            # 1. SMART PERSISTENCE: Use Session State to prevent losing edits when filtering
-            if 'techo_df' not in st.session_state:
-                tele_sheet = spreadsheet.worksheet("hbnc_telephonic")
-                raw_data = tele_sheet.get_all_records()
-                if raw_data:
-                    df = pd.DataFrame(raw_data).fillna("").replace(['nan', 'NaN', 'NaT', 'None'], "")
-                    # Add necessary columns if missing
-                    if "Call Status" not in df.columns: df["Call Status"] = "Pending"
-                    if "Staff Remarks" not in df.columns: df["Staff Remarks"] = ""
-                    
-                    # ✂️ LOCATION TRIMMER: Extracts only the last two levels of the location
-                    if "Location" in df.columns:
-                        df["Location"] = df["Location"].astype(str).apply(
-                            lambda x: " > ".join([p.strip() for p in x.split('>')[-2:]]) if '>' in x else x.strip()
-                        )
-                        
-                    st.session_state['techo_df'] = df
-                else:
-                    st.session_state['techo_df'] = pd.DataFrame()
+    elif _nb_view == "📝 Newborn Entry":
+        if not _nb_can(_nb_user, "entry") or _nb_tabs_missing:
+            st.info("Entry needs the registry tabs set up first "
+                    "(Super Admin) and an entry role.")
+        else:
+            _villages = sorted({_nb_clean(m.get("village"))
+                                for m in _nb_mapping
+                                if _nb_clean(m.get("village"))})
+            with st.form("nb_entry_form"):
+                st.markdown("#### 👶 Newborn")
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    _child = st.text_input("Child name")
+                    _mother = st.text_input("Mother name *")
+                    _father = st.text_input("Father name")
+                with c2:
+                    _dob = st.date_input("Date of birth")
+                    _gender = st.selectbox(
+                        "Gender", ["Male", "Female", "Other",
+                                   "Unknown"])
+                    _weight = st.number_input(
+                        "Birth weight (kg, 0 = unknown)",
+                        min_value=0.0, max_value=8.0, step=0.1)
+                with c3:
+                    _techo = st.text_input("Techo ID")
+                    _mcts = st.text_input("MCTS / e-Mamta ID")
+                    _contact_no = st.text_input("Contact number",
+                                                max_chars=10)
+                c4, c5, c6 = st.columns(3)
+                with c4:
+                    _village = st.selectbox(
+                        "Village", [""] + _villages) if _villages \
+                        else st.text_input("Village")
+                    _asha = st.text_input("ASHA / ANM of village")
+                with c5:
+                    _point = st.selectbox("Delivery point", [
+                        "SDH Visavadar", "CHC/PHC", "Vatsalya Hospital",
+                        "Jay Ambe Hospital", "Junagadh Civil Hospital",
+                        "Home Delivery", "Other Private Hospital",
+                        "Other"])
+                    _ftype = st.selectbox("Facility type",
+                                          list(NB_FACILITY_TYPES))
+                with c6:
+                    _dtype = st.selectbox("Delivery type", [
+                        "Normal Delivery (ND)", "C-Section (LSCS)",
+                        "Instrumental"])
+                    _live = st.selectbox(
+                        "Birth outcome", ["Live birth", "Stillbirth"])
+                    _preterm = st.selectbox("Preterm?", ["No", "Yes",
+                                                         "Unknown"])
+                _defect = st.selectbox(
+                    "Primary birth defect",
+                    ["None"] + list(NB_DEFECTS))
+                st.markdown("#### 📋 First contact")
+                k1, k2, k3 = st.columns(3)
+                with k1:
+                    _source = st.selectbox("Source", list(NB_SOURCES))
+                    _cdate = st.date_input("Contact date")
+                with k2:
+                    _danger = st.multiselect("Danger signs",
+                                             list(NB_DANGER_SIGNS))
+                    _feeding = st.selectbox(
+                        "Feeding", ["", "Breastfeeding well",
+                                    "Poor feeding", "Not feeding"])
+                with k3:
+                    _action = st.selectbox(
+                        "Action", ["Counselled", "Referred",
+                                   "Admitted", "No action needed"])
+                    _ref_fac = st.text_input("Referral facility")
+                _remarks = st.text_area("Remarks", height=70)
+                _dup_confirm = st.checkbox(
+                    "Save even if a matching newborn already exists")
+                if st.form_submit_button("💾 Save newborn + contact"):
+                    _sub, _phc, _vteam = _nb_village_geo(
+                        _nb_mapping, _village)
+                    _team = _nb_teams[0] if len(_nb_teams) == 1 \
+                        else (_vteam or "1240315")
+                    _rec = {
+                        "registry_id": "NB-{}".format(
+                            _uuid.uuid4().hex[:10].upper()),
+                        "techo_id": _techo, "mcts_id": _mcts,
+                        "child_name": _child, "mother_name": _mother,
+                        "father_name": _father,
+                        "contact_number": _contact_no,
+                        "dob": str(_dob), "gender": _gender,
+                        "village": _village, "sub_centre": _sub,
+                        "phc": _phc, "team": _team,
+                        "delivery_point": _point,
+                        "facility_type": _ftype,
+                        "sector": _nb_sector(_ftype),
+                        "delivery_type": _dtype, "live_birth": _live,
+                        "birth_weight_kg": _weight or "",
+                        "preterm": _preterm,
+                        "primary_defect": _defect,
+                        "referral_facility": _ref_fac,
+                        "status": "Alive", "asha_anm": _asha,
+                        "created_at": _auth_now_str(),
+                        "created_by": _nb_user.get("username", ""),
+                        "updated_at": _auth_now_str(),
+                        "updated_by": _nb_user.get("username", ""),
+                    }
+                    _rec["high_risk"], _rec["risk_reasons"] = \
+                        _nb_risk(_rec)
+                    _dup = _nb_find_duplicate(_nb_registry, _rec)
+                    if not _mother.strip():
+                        st.error("🚨 Mother name is required.")
+                    elif _dob > datetime.date.today():
+                        st.error("🚨 Date of birth cannot be future.")
+                    elif _cdate < _dob:
+                        st.error("🚨 Contact date is before DOB.")
+                    elif _dup and not _dup_confirm:
+                        st.warning(
+                            "⚠️ Possible duplicate already in "
+                            "registry (ID {}). Tick the confirm box "
+                            "only if this is a different child.".format(
+                                _dup.get("registry_id", "")))
+                    else:
+                        _contact = {
+                            "contact_id": "NBC-{}".format(
+                                _uuid.uuid4().hex[:10].upper()),
+                            "registry_id": _rec["registry_id"],
+                            "techo_id": _techo,
+                            "contact_date": str(_cdate),
+                            "source": _source,
+                            "staff": _nb_user.get("full_name", ""),
+                            "team": _team,
+                            "feeding": _feeding,
+                            "danger_signs": "; ".join(_danger),
+                            "defect_found": _defect,
+                            "action": _action,
+                            "referral_facility": _ref_fac,
+                            "referral_date": str(_cdate)
+                            if _action == "Referred" else "",
+                            "remarks": _remarks,
+                            "created_at": _auth_now_str(),
+                            "created_by": _nb_user.get("username", ""),
+                        }
+                        _due, _label = _nb_next_due(
+                            _rec, [_contact])
+                        _contact["next_due_date"] = str(_due or "")
+                        try:
+                            sheet_write_with_retry(
+                                lambda: spreadsheet.worksheet(
+                                    NB_REGISTRY_TAB).append_row(
+                                    _nb_row_values(
+                                        NB_REGISTRY_FIELDS, _rec),
+                                    value_input_option="RAW"),
+                                "newborn registry save")
+                            sheet_write_with_retry(
+                                lambda: spreadsheet.worksheet(
+                                    NB_CONTACTS_TAB).append_row(
+                                    _nb_row_values(
+                                        NB_CONTACT_FIELDS, _contact),
+                                    value_input_option="RAW"),
+                                "newborn contact save")
+                            _auth_audit(
+                                "newborn_saved", menu,
+                                "source={} high_risk={}".format(
+                                    _source, _rec["high_risk"]))
+                            st.toast("✅ Newborn saved.", icon="🎉")
+                            clear_module_caches(menu)
+                            st.rerun()
+                        except Exception as _e:
+                            st.error("⚠️ Save failed: {}".format(_e))
+            st.divider()
+            st.markdown("#### ➕ Add contact to existing newborn")
+            _options = {
+                "{} · {} · {}".format(
+                    r.get("registry_id", ""),
+                    r.get("child_name") or r.get("mother_name", ""),
+                    r.get("dob", "")): r
+                for r in _nb_visible}
+            if _options:
+                _picked = st.selectbox("Newborn", list(_options),
+                                       key="nb_pick")
+                _target = _options[_picked]
+                with st.form("nb_contact_form"):
+                    k1, k2, k3 = st.columns(3)
+                    with k1:
+                        _source2 = st.selectbox(
+                            "Source", list(NB_SOURCES))
+                        _cdate2 = st.date_input("Contact date",
+                                                key="nb_cdate2")
+                    with k2:
+                        _danger2 = st.multiselect(
+                            "Danger signs", list(NB_DANGER_SIGNS),
+                            key="nb_danger2")
+                        _call = st.selectbox("Call outcome", [
+                            "", "Completed", "Not reachable",
+                            "Call later", "Switched off",
+                            "Wrong number"])
+                    with k3:
+                        _action2 = st.selectbox("Action", [
+                            "Counselled", "Referred", "Admitted",
+                            "No action needed"], key="nb_action2")
+                        _ref2 = st.text_input("Referral facility",
+                                              key="nb_ref2")
+                    _remarks2 = st.text_area("Remarks", height=70,
+                                             key="nb_remarks2")
+                    if st.form_submit_button("💾 Save contact"):
+                        _contact2 = {
+                            "contact_id": "NBC-{}".format(
+                                _uuid.uuid4().hex[:10].upper()),
+                            "registry_id": _target.get(
+                                "registry_id", ""),
+                            "techo_id": _target.get("techo_id", ""),
+                            "contact_date": str(_cdate2),
+                            "source": _source2,
+                            "staff": _nb_user.get("full_name", ""),
+                            "team": _target.get("team", ""),
+                            "danger_signs": "; ".join(_danger2),
+                            "action": _action2,
+                            "referral_facility": _ref2,
+                            "referral_date": str(_cdate2)
+                            if _action2 == "Referred" else "",
+                            "call_outcome": _call,
+                            "remarks": _remarks2,
+                            "created_at": _auth_now_str(),
+                            "created_by": _nb_user.get("username", ""),
+                        }
+                        try:
+                            sheet_write_with_retry(
+                                lambda: spreadsheet.worksheet(
+                                    NB_CONTACTS_TAB).append_row(
+                                    _nb_row_values(
+                                        NB_CONTACT_FIELDS, _contact2),
+                                    value_input_option="RAW"),
+                                "newborn contact save")
+                            _auth_audit(
+                                "newborn_contact_saved", menu,
+                                "source={}".format(_source2))
+                            st.toast("✅ Contact saved.", icon="🎉")
+                            clear_module_caches(menu)
+                            st.rerun()
+                        except Exception as _e:
+                            st.error("⚠️ Save failed: {}".format(_e))
 
-            working_df = st.session_state['techo_df']
+    elif _nb_view == "📞 Telephonic Queue":
+        _queue = []
+        for _rec in _nb_visible:
+            _child_contacts = _nb_grouped.get(
+                _nb_clean(_rec.get("registry_id")), [])
+            _done = any(
+                _nb_clean(c.get("call_outcome")) == "Completed"
+                or _nb_clean(c.get("source")) in (
+                    "Screened live in field",
+                    "Screened live at delivery point")
+                for c in _child_contacts)
+            if not _done and _nb_clean(
+                    _rec.get("status")).lower() not in (
+                    "death", "migrated", "lost to follow-up"):
+                _attempts = sum(
+                    1 for c in _child_contacts
+                    if "Telephonic" in _nb_clean(c.get("source")))
+                _queue.append({
+                    "Registry ID": _rec.get("registry_id", ""),
+                    "Child": _rec.get("child_name", ""),
+                    "Mother": _rec.get("mother_name", ""),
+                    "DOB": _rec.get("dob", ""),
+                    "Village": _rec.get("village", ""),
+                    "ASHA/ANM": _rec.get("asha_anm", ""),
+                    "Contact": _rec.get("contact_number", ""),
+                    "High-risk": _rec.get("high_risk", ""),
+                    "Call attempts": _attempts,
+                })
+        st.markdown("**{} newborns awaiting telephonic/field "
+                    "HBNC contact.** Record each call in Newborn "
+                    "Entry → Add contact (source Telephonic, call "
+                    "outcome) so the call date is preserved.".format(
+                        len(_queue)))
+        if _queue:
+            st.dataframe(pd.DataFrame(_queue),
+                         use_container_width=True, hide_index=True)
 
-            if not working_df.empty:
-                # 2. FILTER CONTROLS
-                col_filt1, col_filt2 = st.columns([6, 4])
-                with col_filt1:
-                    hide_completed = st.checkbox("🙈 Hide 'Completed ✅' names from list", value=False)
-                
-                with col_filt2:
-                    if st.button("🔄 Refresh from Sheets"):
-                        del st.session_state['techo_df']
-                        st.rerun()
+    elif _nb_view == "⬆️ Import Live Births":
+        if not _nb_can(_nb_user, "import") or _nb_tabs_missing:
+            st.info("Import needs registry tabs set up and an "
+                    "MO/Admin role.")
+        else:
+            _upload = st.file_uploader(
+                "Live-birth list (CSV or Excel, ~15 days)",
+                type=["csv", "xlsx", "xls"], key="nb_import_file")
+            if _upload is not None:
+                try:
+                    if _upload.name.lower().endswith(".csv"):
+                        _frame = pd.read_csv(_upload, dtype=str)
+                    else:
+                        _frame = pd.read_excel(_upload, dtype=str)
+                    _frame = _frame.fillna("")
+                    _new, _dups, _invalid = _nb_import_preview(
+                        _frame.to_dict("records"), _nb_registry,
+                        _nb_mapping)
+                    st.markdown(
+                        "**{} rows: {} new · {} duplicate · {} "
+                        "invalid**".format(len(_frame), len(_new),
+                                           len(_dups), len(_invalid)))
+                    if _invalid:
+                        st.warning("Invalid reasons: {}".format(
+                            "; ".join(sorted({r for _x, r in
+                                              _invalid}))))
+                    if _new:
+                        st.dataframe(pd.DataFrame(_new),
+                                     use_container_width=True,
+                                     hide_index=True)
+                        _confirm = st.checkbox(
+                            "Import these {} new newborns".format(
+                                len(_new)), key="nb_import_confirm")
+                        if st.button("⬆️ Import new rows",
+                                     disabled=not _confirm):
+                            _batch = "IMP-{}".format(
+                                _uuid.uuid4().hex[:8].upper())
+                            _rows_out = []
+                            for _rec in _new:
+                                _rec = dict(_rec)
+                                _rec["registry_id"] = "NB-{}".format(
+                                    _uuid.uuid4().hex[:10].upper())
+                                _rec["created_at"] = _auth_now_str()
+                                _rec["created_by"] = _nb_user.get(
+                                    "username", "")
+                                _rec["import_batch"] = _batch
+                                _rows_out.append(_nb_row_values(
+                                    NB_REGISTRY_FIELDS, _rec))
+                            try:
+                                sheet_write_with_retry(
+                                    lambda: spreadsheet.worksheet(
+                                        NB_REGISTRY_TAB).append_rows(
+                                        _rows_out,
+                                        value_input_option="RAW"),
+                                    "newborn import")
+                                _dobs = sorted(
+                                    r["dob"] for r in _new)
+                                sheet_write_with_retry(
+                                    lambda: spreadsheet.worksheet(
+                                        NB_IMPORT_TAB).append_row(
+                                        _nb_row_values(
+                                            NB_IMPORT_FIELDS, {
+                                                "batch_id": _batch,
+                                                "imported_at":
+                                                    _auth_now_str(),
+                                                "imported_by":
+                                                    _nb_user.get(
+                                                        "username", ""),
+                                                "file_name":
+                                                    _upload.name,
+                                                "rows_total":
+                                                    len(_frame),
+                                                "rows_new": len(_new),
+                                                "rows_duplicate":
+                                                    len(_dups),
+                                                "rows_invalid":
+                                                    len(_invalid),
+                                                "period_start":
+                                                    _dobs[0],
+                                                "period_end":
+                                                    _dobs[-1],
+                                            }),
+                                        value_input_option="RAW"),
+                                    "newborn import log")
+                                _auth_audit(
+                                    "newborn_imported", menu,
+                                    "batch={} new={} dup={} "
+                                    "invalid={}".format(
+                                        _batch, len(_new),
+                                        len(_dups), len(_invalid)))
+                                st.success(
+                                    "Imported {} newborns "
+                                    "(batch {}).".format(
+                                        len(_new), _batch))
+                                clear_module_caches(menu)
+                                st.rerun()
+                            except Exception as _e:
+                                st.error("Import failed: {}".format(_e))
+                except Exception as _e:
+                    st.error("Could not read file: {}".format(_e))
 
-                # 3. APPLY HIDE LOGIC
-                display_df = working_df.copy()
-                if hide_completed:
-                    # Filter out anything that contains "Completed"
-                    display_df = display_df[~display_df["Call Status"].str.contains("Completed", na=False)]
-
-                # 4. INJECT SERIAL NUMBER (Always 1 to N based on what's visible)
-                display_df.insert(0, "S.No", range(1, len(display_df) + 1))
-                
-                st.write(f"Showing **{len(display_df)}** records.")
-
-                # 5. DATA EDITOR
-                status_options = ["Pending", "Completed ✅", "Not Reachable 📵", "Call Later ⏳", "Switched Off", "Wrong Number"]
-                # Prevent editing original columns, only status and remarks
-                read_only_cols = [c for c in display_df.columns if c not in ["Call Status", "Staff Remarks"]]
-
-                edited_df = st.data_editor(
-                    display_df,
-                    column_config={
-                        "S.No": st.column_config.NumberColumn("No.", width="small"),
-                        "Call Status": st.column_config.SelectboxColumn("Call Outcome", options=status_options, required=True),
-                        "Staff Remarks": st.column_config.TextColumn("Notes", width="large"),
-                    },
-                    disabled=read_only_cols,
-                    hide_index=True,
-                    use_container_width=True,
-                    key="techo_editor"
-                )
-
-                # 6. SYNC EDITS BACK TO SESSION STATE
-                # We drop S.No and update the master state using indices
-                if not edited_df.equals(display_df):
-                    updates = edited_df.drop(columns=["S.No"])
-                    st.session_state['techo_df'].update(updates)
-
-                # 7. BULK SAVE TO GOOGLE SHEETS
-                if st.button("💾 Push All Changes to Cloud", type="primary"):
-                    with st.spinner("Uploading updated list..."):
-                        final_to_push = st.session_state['techo_df'].copy()
-                        
-                        import datetime
-                        final_to_push['Last Update'] = datetime.date.today().strftime("%d-%m-%Y")
-                        
-                        # Convert all to string for GSheets compatibility
-                        final_to_push = final_to_push.astype(str).replace(['nan', 'NaN', 'None'], "")
-                        
-                        data_to_push = [final_to_push.columns.values.tolist()] + final_to_push.values.tolist()
-                        sheet_write_with_retry(lambda: spreadsheet.worksheet("hbnc_telephonic").update(data_to_push), "HBNC telephonic update")
-                        
-                        st.toast("Cloud Database Synchronized!", icon="☁️")
-                        import time
-                        time.sleep(1)
-                        st.rerun()
+    elif _nb_view == "📊 Reports: Atal Sneh + Form I/II":
+        if not _nb_can(_nb_user, "reports"):
+            st.info("Reports are MO/Admin only.")
+        else:
+            st.markdown("#### 🍼 Atal Sneh fortnight (Visavadar)")
+            _today = datetime.date.today()
+            _half = st.selectbox(
+                "Fortnight", ["1–15", "16–month end"],
+                index=0 if _today.day <= 15 else 1,
+                key="nb_atal_half")
+            _month_pick = st.date_input(
+                "Any date in report month", value=_today,
+                key="nb_atal_month")
+            import calendar as _calendar
+            _last = _calendar.monthrange(
+                _month_pick.year, _month_pick.month)[1]
+            if _half == "1–15":
+                _start = _month_pick.replace(day=1)
+                _end = _month_pick.replace(day=15)
             else:
-                st.warning("No data found in 'hbnc_telephonic' sheet.")
-                
-        except Exception as e:
-            st.error(f"❌ Module Error: {e}")
+                _start = _month_pick.replace(day=16)
+                _end = _month_pick.replace(day=_last)
+            _agg = _nb_atal_aggregate(_nb_registry, _nb_contacts,
+                                      _start, _end)
+            _cells = _nb_atal_cells(_agg)
+            st.markdown(
+                "Period **{} to {}** · screened headline = live "
+                "delivery-point + register, split below; "
+                "telephonic-only and missed stay visible.".format(
+                    _start, _end))
+            _preview_rows = []
+            for _sector in ("Private", "Government"):
+                _b = _agg["sectors"][_sector]
+                _preview_rows.append({
+                    "Sector": _sector,
+                    "Deliveries": _b["deliveries"],
+                    "Live births (E)": _b["live_births"],
+                    "Screened (F)": _b["screened"],
+                    "of which live": _b["screened_live"],
+                    "of which register": _b["screened_register"],
+                    "Telephonic only": _b["telephonic_only"],
+                    "Missed": _b["missed"],
+                    "Defect children (G)": sum(
+                        _b["defects"].values()),
+                    "Referred (R)": _b["referred"],
+                })
+            st.dataframe(pd.DataFrame(_preview_rows),
+                         use_container_width=True, hide_index=True)
+            st.caption(
+                "Bridge: home/other deliveries {}, unknown gender "
+                "{}, stillbirths {}, deaths {}. Exact input cells: "
+                "{}".format(
+                    _agg["bridge"]["home_other"],
+                    _agg["bridge"]["unknown_gender"],
+                    _agg["bridge"]["stillbirths"],
+                    _agg["bridge"]["deaths"],
+                    ", ".join("{}={}".format(k, v) for k, v in
+                              sorted(_cells.items()))))
+            _errors = []
+            for _sector in ("Private", "Government"):
+                _b = _agg["sectors"][_sector]
+                if _b["live_births"] > _b["deliveries"]:
+                    _errors.append("{} live > deliveries".format(
+                        _sector))
+                if _b["screened"] > _b["live_births"]:
+                    _errors.append("{} screened > live".format(
+                        _sector))
+                if _b["referred"] > sum(_b["defects"].values()):
+                    _errors.append("{} referred > defects".format(
+                        _sector))
+            if _errors:
+                st.error("Validation: " + "; ".join(_errors))
+            _template = st.file_uploader(
+                "District Atal Sneh workbook copy (.xlsx) — only "
+                "Visavadar rows 26–27 are written",
+                type=["xlsx"], key="nb_atal_template")
+            if _template is not None and not _errors:
+                try:
+                    _out_bytes, _sheet_name = _nb_write_atal_workbook(
+                        _template.getvalue(), _agg)
+                    st.download_button(
+                        "⬇️ Download Atal Sneh workbook ({})".format(
+                            _sheet_name),
+                        _out_bytes,
+                        file_name="ATAL_SNEH_{}_{}.xlsx".format(
+                            _start.isoformat(), _end.isoformat()),
+                        mime="application/vnd.openxmlformats-"
+                             "officedocument.spreadsheetml.sheet",
+                        on_click=lambda: _auth_audit(
+                            "atal_sneh_downloaded", menu,
+                            "period={}..{}".format(_start, _end)))
+                except Exception as _e:
+                    st.error("Workbook generation failed: {}".format(_e))
+            st.divider()
+            st.markdown("#### 📄 Module 12 Form I / II draft")
+            _values, _bridge = _nb_form12_preview(
+                _nb_registry, _nb_contacts,
+                _month_pick.year, _month_pick.month)
+            _labels = dict(REP_MANUAL_FIELDS)
+            st.dataframe(pd.DataFrame([
+                {"Module 12 manual field": _labels.get(k, k),
+                 "Key": k, "Registry draft": v}
+                for k, v in _values.items()]),
+                use_container_width=True, hide_index=True)
+            st.caption(
+                "Bridge: Form I live {}, register {}, missed {}; "
+                "Form II telephonic {}, field {}; unassigned team "
+                "{}. Preview only — Module 12 manual override "
+                "still applies, nothing is sent.".format(
+                    _bridge["form1_live"], _bridge["form1_register"],
+                    _bridge["form1_missed"],
+                    _bridge["form2_telephonic"],
+                    _bridge["form2_field"],
+                    _bridge["unassigned_team"]))
+            st.download_button(
+                "⬇️ Download Form I/II draft CSV",
+                pd.DataFrame([
+                    {"key": k, "label": _labels.get(k, k), "value": v}
+                    for k, v in _values.items()]).to_csv(
+                    index=False).encode("utf-8-sig"),
+                file_name="form12_newborn_draft_{:04d}-{:02d}.csv"
+                .format(_month_pick.year, _month_pick.month),
+                mime="text/csv",
+                on_click=lambda: _auth_audit(
+                    "form12_newborn_draft_downloaded", menu,
+                    "month={:04d}-{:02d}".format(
+                        _month_pick.year, _month_pick.month)))
+
+    else:  # Legacy Records
+        st.info(
+            "Old physical (hbnc_screenings) and telephonic "
+            "(hbnc_telephonic) lists are preserved read-only here. "
+            "New entry goes to the registry; migration of legacy "
+            "rows is a separate approved step with dedupe.")
+        for _tab, _label in (("hbnc_screenings", "Physical"),
+                             ("hbnc_telephonic", "Telephonic")):
+            _frame, _err = load_tab(
+                _tab, _sync_generation=_tab_sync_generation(_tab))
+            if _err:
+                st.warning("{} tab could not load: {}".format(
+                    _label, _err))
+            else:
+                st.markdown("**{}: {} rows**".format(
+                    _label, len(_frame)))
+                if _nb_can(_nb_user, "legacy_download") and \
+                        not _frame.empty:
+                    st.download_button(
+                        "⬇️ Download {} legacy CSV (audited)".format(
+                            _label),
+                        _frame.to_csv(index=False).encode("utf-8-sig"),
+                        file_name="hbnc_legacy_{}.csv".format(_tab),
+                        mime="text/csv",
+                        on_click=lambda t=_tab, n=len(_frame):
+                        _auth_audit("newborn_legacy_downloaded", menu,
+                                    "tab={} rows={}".format(t, n)))
 # ==========================================
 # MODULE 6: SUCCESS STORY BUILDER
 # ==========================================
