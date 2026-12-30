@@ -3044,14 +3044,8 @@ MODULE_TABS = {
     "18. User Activity (Admin)": (),
 }
 
-@st.cache_data(max_entries=6)
-def load_tab(tab_name, _sync_generation=0):
-    """Fetch ONE worksheet (same parsing/429-retry as the old boot loader).
-
-    _sync_generation is part of the cache key: bumping it for one tab
-    refetches only that tab for this session, instead of clearing every
-    cache for every user (the old global st.cache_data.clear()).
-    """
+def _load_tab_uncached(tab_name):
+    """Fetch ONE worksheet (same parsing/429-retry as the old boot loader)."""
     sheet = get_spreadsheet()
     retries = 3
     for attempt in range(retries):
@@ -3069,6 +3063,27 @@ def load_tab(tab_name, _sync_generation=0):
                     time.sleep(5)
                     continue
             return pd.DataFrame(), error_msg
+
+
+@st.cache_data(max_entries=6)
+def load_tab(tab_name, _sync_generation=0):
+    """Cached tab fetch. _sync_generation is part of the cache key:
+    bumping it refetches only that tab for this session."""
+    return _load_tab_uncached(tab_name)
+
+
+@st.cache_data(max_entries=6)
+def _nb_load_tab(tab_name):
+    """Module 5 tab fetch with its OWN shared cache.
+
+    Registry/contacts are written by one login (Admin import, ANM
+    contact) and read by another (ANM queue). A per-session
+    generation bump cannot invalidate another session's cached copy,
+    so Module 5 writes/Sync clear THIS cache explicitly
+    (clear_module_caches) and every session refetches on next rerun.
+    No TTL: refresh still happens only on write or manual Sync."""
+    return _load_tab_uncached(tab_name)
+
 
 try:
     spreadsheet = get_spreadsheet()
@@ -7218,6 +7233,54 @@ def _nb_contacts_by_registry(contacts):
     return grouped
 
 
+def _nb_duplicate_registry_rows(registry, contacts):
+    """Sheet rows (1-based, header = row 1) that are safe duplicate
+    copies to remove: same dedupe key (Techo, then MCTS, then
+    name+DOB+village) as a kept row, and NO contacts of their own.
+    Keeper = row with contacts, else earliest created_at/row.
+    Contacted duplicates are never auto-removed. Returns
+    (rows_to_remove, stats)."""
+    contacted = {_nb_clean(c.get("registry_id"))
+                 for c in contacts or []}
+    contacted.discard("")
+    groups = {}
+    for idx, rec in enumerate(registry or []):
+        key = _nb_dedupe_key(rec)
+        if key:
+            groups.setdefault(key, []).append((idx, rec))
+    remove, skipped_contacted, dup_groups = [], 0, 0
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        dup_groups += 1
+        keeper = min(members, key=lambda m: (
+            0 if _nb_clean(m[1].get("registry_id")) in contacted
+            else 1,
+            _nb_clean(m[1].get("created_at")) or "9999",
+            m[0]))
+        for idx, rec in members:
+            if idx == keeper[0]:
+                continue
+            if _nb_clean(rec.get("registry_id")) in contacted:
+                skipped_contacted += 1
+            else:
+                remove.append(idx + 2)
+    return sorted(remove), {
+        "duplicate_groups": dup_groups,
+        "removable_rows": len(remove),
+        "skipped_contacted": skipped_contacted,
+    }
+
+
+def _nb_unassigned_import_rows(registry):
+    """Sheet rows of imported (IMP- batch) babies with no team.
+    Legacy unassigned rows are deliberately excluded: bulk-assigning
+    the legacy year to one team would be wrong."""
+    return [idx + 2 for idx, rec in enumerate(registry or [])
+            if not _m2_team_id(rec.get("team", ""))
+            and _nb_clean(rec.get("import_batch")).startswith("IMP-")]
+
+
 def _nb_atal_aggregate(registry, contacts, start, end):
     """Atal Sneh fortnight aggregate by birth date in [start, end].
     Screened headline = live delivery-point + register (split in
@@ -7493,7 +7556,10 @@ def clear_module_caches(menu_choice):
         st.session_state["_tab_sync_generations"] = tab_gens
     if menu_choice == "5. HBNC Newborn Visit":
         # Registry/contacts/import tabs load lazily inside Module 5;
-        # manual Sync and saves refetch them. No TTL.
+        # manual Sync and every Module 5 save/import/migration clear
+        # the SHARED newborn cache so other logins (ANM queue after
+        # Admin import) refetch too. No TTL.
+        _nb_load_tab.clear()
         tab_gens = dict(st.session_state.get(
             "_tab_sync_generations", {}))
         for _nb_tab in ("newborn_registry", "newborn_contacts",
@@ -10520,12 +10586,8 @@ elif menu == "5. HBNC Newborn Visit":
     if not _nb_can(_nb_user, "view"):
         st.error("🚫 Module 5 is not available for your role.")
         st.stop()
-    _nb_registry_df, _nb_reg_err = load_tab(
-        NB_REGISTRY_TAB,
-        _sync_generation=_tab_sync_generation(NB_REGISTRY_TAB))
-    _nb_contacts_df, _nb_con_err = load_tab(
-        NB_CONTACTS_TAB,
-        _sync_generation=_tab_sync_generation(NB_CONTACTS_TAB))
+    _nb_registry_df, _nb_reg_err = _nb_load_tab(NB_REGISTRY_TAB)
+    _nb_contacts_df, _nb_con_err = _nb_load_tab(NB_CONTACTS_TAB)
     _nb_tabs_missing = bool(_nb_reg_err or _nb_con_err)
     _nb_flash = st.session_state.pop("nb_setup_flash", "")
     if _nb_flash:
@@ -10987,6 +11049,86 @@ elif menu == "5. HBNC Newborn Visit":
             st.info("Import needs registry tabs set up and an "
                     "Super Admin role.")
         else:
+            _dup_rows, _dup_stats = _nb_duplicate_registry_rows(
+                _nb_registry, _nb_contacts)
+            if _dup_rows:
+                st.warning(
+                    "⚠️ {} duplicate registry rows found ({} "
+                    "duplicate babies, {} contacted copies kept for "
+                    "manual check). This happens if the same file "
+                    "was imported while the registry view was "
+                    "stale. Remove the extra copies (babies with "
+                    "contacts are never removed).".format(
+                        len(_dup_rows),
+                        _dup_stats["duplicate_groups"],
+                        _dup_stats["skipped_contacted"]))
+                _dup_confirm = st.checkbox(
+                    "I have a master Sheet backup; remove {} "
+                    "duplicate rows".format(len(_dup_rows)),
+                    key="nb_dup_confirm")
+                if st.button("🧹 Remove duplicate rows",
+                             key="nb_dup_btn",
+                             disabled=not _dup_confirm):
+                    try:
+                        _ws = spreadsheet.worksheet(NB_REGISTRY_TAB)
+                        for _row in sorted(_dup_rows, reverse=True):
+                            sheet_write_with_retry(
+                                lambda r=_row: _ws.delete_rows(r),
+                                "newborn duplicate cleanup")
+                        _auth_audit(
+                            "newborn_duplicates_removed", menu,
+                            "rows={} groups={}".format(
+                                len(_dup_rows),
+                                _dup_stats["duplicate_groups"]))
+                        st.session_state["nb_contact_flash"] = (
+                            "✅ Removed {} duplicate registry rows. "
+                            "Telephonic Queue now shows each baby "
+                            "once.".format(len(_dup_rows)))
+                        clear_module_caches(menu)
+                        st.rerun()
+                    except Exception as _e:
+                        st.error("Cleanup failed: {}".format(_e))
+            _unassigned_rows = _nb_unassigned_import_rows(
+                _nb_registry)
+            if _unassigned_rows:
+                st.warning(
+                    "⚠️ {} imported babies have no team, so ANMs "
+                    "cannot see them (only you can). Assign them "
+                    "to a team:".format(len(_unassigned_rows)))
+                _assign_team = st.selectbox(
+                    "Assign unassigned imported babies to team",
+                    ["1240315", "1240309"], key="nb_assign_team")
+                if st.button(
+                        "👥 Assign {} babies to Team {}".format(
+                            len(_unassigned_rows), _assign_team),
+                        key="nb_assign_btn"):
+                    try:
+                        _ws = spreadsheet.worksheet(NB_REGISTRY_TAB)
+                        _updates = [{
+                            "range": "N{}".format(_row),
+                            "values": [[_assign_team]],
+                        } for _row in _unassigned_rows]
+                        for _i in range(0, len(_updates), 100):
+                            sheet_write_with_retry(
+                                lambda u=_updates[_i:_i + 100]:
+                                _ws.batch_update(
+                                    u, value_input_option="RAW"),
+                                "newborn team assign")
+                        _auth_audit(
+                            "newborn_team_assigned", menu,
+                            "rows={} team={}".format(
+                                len(_unassigned_rows),
+                                _assign_team))
+                        st.session_state["nb_contact_flash"] = (
+                            "✅ Assigned {} babies to Team {}. "
+                            "They are now in that team's "
+                            "Telephonic Queue.".format(
+                                len(_unassigned_rows),
+                                _assign_team))
+                        clear_module_caches(menu)
+                        st.rerun()
+                    except Exception as _e:
+                        st.error("Assign failed: {}".format(_e))
             st.info("Preview is NOT imported yet. Check the team "
                     "split, tick the confirm box and press Import — "
                     "babies then appear in that team's Telephonic "
@@ -11244,8 +11386,7 @@ elif menu == "5. HBNC Newborn Visit":
             "legacy tabs themselves are never changed.")
         _leg_frames = {}
         for _tab in ("hbnc_screenings", "hbnc_telephonic"):
-            _f, _e = load_tab(
-                _tab, _sync_generation=_tab_sync_generation(_tab))
+            _f, _e = _nb_load_tab(_tab)
             _leg_frames[_tab] = [] if _e else _f.fillna(
                 "").to_dict("records")
         _mig_new, _mig_contacts, _mig_stats = \
@@ -11336,8 +11477,7 @@ elif menu == "5. HBNC Newborn Visit":
                     st.error("Migration failed: {}".format(_e))
         for _tab, _label in (("hbnc_screenings", "Physical"),
                              ("hbnc_telephonic", "Telephonic")):
-            _frame, _err = load_tab(
-                _tab, _sync_generation=_tab_sync_generation(_tab))
+            _frame, _err = _nb_load_tab(_tab)
             if _err:
                 st.warning("{} tab could not load: {}".format(
                     _label, _err))
