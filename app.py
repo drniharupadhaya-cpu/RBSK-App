@@ -3736,8 +3736,23 @@ def _cov_dob_key(value):
     return _cov_norm(value)
 
 
+def _cov_name_key(name):
+    """Canonical child-name key. School roster names carry the
+    mother's name as the third token (First Father Mother Surname)
+    while daily-log names usually omit it (First Father Surname),
+    so exact name+DOB matching missed whole visited schools and
+    dumped their screened children into +New/Excess with Status
+    "Not visited". Dropping the mother token from 4+-token names
+    on both sides makes roster and log keys agree; DOB in the key
+    still separates siblings."""
+    tokens = _cov_norm(name).split()
+    if len(tokens) >= 4:
+        tokens = [tokens[0], tokens[1], tokens[-1]]
+    return " ".join(tokens)
+
+
 def _cov_child_key(name, dob, institution):
-    return "|".join([_cov_norm(name), _cov_dob_key(dob),
+    return "|".join([_cov_name_key(name), _cov_dob_key(dob),
                      _cov_norm(institution)])
 
 
@@ -3801,8 +3816,10 @@ def _cov_build(roster, logs, category, on_date=None, allowed_teams=None):
         if not row["Village"]:
             row["Village"] = str(rec.get("village", "") or "").strip()
         row["Target"] += 1
-        row["_roster_keys"].add(_cov_child_key(
-            rec.get("name", ""), rec.get("dob", ""), inst))
+        _ck = _cov_child_key(rec.get("name", ""), rec.get("dob", ""), inst)
+        row["_roster_keys"].add(_ck)
+        row.setdefault("_name_to_keys", {}).setdefault(
+            _cov_name_key(rec.get("name", "")), set()).add(_ck)
     by_inst_name = {}
     for key in institutions:
         by_inst_name.setdefault(key[0], []).append(key)
@@ -3830,16 +3847,25 @@ def _cov_build(roster, logs, category, on_date=None, allowed_teams=None):
                                    rec.get("dob", ""), inst)
         for key in keys:
             row = institutions[key]
+            # DOB in the log sometimes differs from the roster DOB;
+            # a canonical name that is unique in this institution
+            # still identifies the roster child.
+            resolved_key = child_key
+            if resolved_key not in row["_roster_keys"]:
+                _same_name = row.get("_name_to_keys", {}).get(
+                    _cov_name_key(rec.get("name", "")), set())
+                if len(_same_name) == 1:
+                    resolved_key = next(iter(_same_name))
             if row["_last_visit"] is None or parsed > row["_last_visit"]:
                 row["_last_visit"] = parsed
             if cycle1 and cycle1["start"] <= parsed <= cycle1["end"]:
-                row["_c1_sources"].setdefault(child_key, set()).add(source)
+                row["_c1_sources"].setdefault(resolved_key, set()).add(source)
             if current["start"] <= parsed <= current["end"]:
-                row["_cur_sources"].setdefault(child_key, set()).add(source)
+                row["_cur_sources"].setdefault(resolved_key, set()).add(source)
                 if source == M2_SOURCE_ABSENT:
-                    prev = row["_absent"].get(child_key)
+                    prev = row["_absent"].get(resolved_key)
                     if prev is None or parsed > prev[0]:
-                        row["_absent"][child_key] = (parsed, rec.get("dob", ""))
+                        row["_absent"][resolved_key] = (parsed, rec.get("dob", ""))
     rows, followup = [], []
     record_label = _m2_source_display(_m2_record_source(category), category)
     for row in institutions.values():
