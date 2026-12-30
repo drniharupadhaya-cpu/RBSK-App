@@ -1378,9 +1378,7 @@ _TOUR_NAME_ALIASES = {
     "priyanka": "priyanka",
     "dr bhesaniya": "drbhesaniya", "bhesaniya": "drbhesaniya",
 }
-# Diary PDF: only these two usernames. Nihar may generate for any
-# staff (on request); Dr Sushmita only her own diary.
-TOUR_DIARY_USERNAMES = {"nihar", "sushmita315"}
+# Diary PDF: Super Admin only (Nihar). He may generate for any staff.
 TOUR_EDIT_RECENT_DAYS = 31
 
 
@@ -1397,13 +1395,8 @@ def _tour_team_of_username(username):
 
 
 def _tour_can_generate_diary(user, target_username=None):
-    """Diary PDF allowlist: nihar (any staff), sushmita315 (own only)."""
-    username = str((user or {}).get("username", "")).strip().lower()
-    if username not in TOUR_DIARY_USERNAMES:
-        return False
-    if username == "nihar":
-        return True
-    return target_username in (None, "", "sushmita315")
+    """Diary PDF: Super Admin only, for any staff member."""
+    return str((user or {}).get("preset", "")) == "Super Admin"
 
 
 def _tour_visible_teams(user, selected_team=""):
@@ -2871,18 +2864,14 @@ def render_tour_plan_tab(current_user, selected_team):
             } for entry in summary.values()]),
                 use_container_width=True, hide_index=True)
 
-    # ---------- Diary PDF (nihar + sushmita315 only) ----------
+    # ---------- Diary PDF (Super Admin only) ----------
     if _tour_can_generate_diary(current_user):
         st.divider()
         st.markdown("#### 🖨️ Monthly Tour Diary (Gujarati PDF)")
-        st.caption("Restricted: only Dr Nihar and Dr Sushmita can "
-                   "generate diary PDFs.")
-        if username == "nihar":
-            diary_targets = [u for u in TOUR_STAFF
-                             if TOUR_STAFF[u]["preset"] not in
-                             ("THO", "CMTC")]
-        else:
-            diary_targets = ["sushmita315"]
+        st.caption("Restricted: Super Admin only.")
+        diary_targets = [u for u in TOUR_STAFF
+                         if TOUR_STAFF[u]["preset"] not in
+                         ("THO", "CMTC")]
         dc1, dc2, dc3 = st.columns(3)
         with dc1:
             diary_target = st.selectbox(
