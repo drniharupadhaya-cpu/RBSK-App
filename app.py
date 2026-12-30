@@ -3040,7 +3040,7 @@ MODULE_TABS = {
     "15. Clinical & IFA Tracker": ("df_aw_master", "df_all_students"),
     "16. CMTC Inpatient Tracker": (),
     "17. Facility Assessment & NQAS Readiness": ("df_aw_master", "df_all_students",
-                      "df_facility_mapping"),
+                      "df_facility_mapping", "df_directory"),
     "18. User Activity (Admin)": (),
 }
 
@@ -4967,7 +4967,7 @@ def _fac_can(user, action):
         return action in ("view", "aggregate_download", "line_list",
                           "pack_download", "evidence_view",
                           "evidence_edit", "mapping_health",
-                          "mapping_edit")
+                          "mapping_edit", "register_download")
     return False
 
 
@@ -5510,7 +5510,8 @@ def _fac_admin_line_list(aw_frame, school_frame, scope_institutions,
 FAC_VIEWS = ("📋 Summary & Breakdown",
              "📈 Monthly Indicators & NQAS Pack",
              "🗂️ Evidence Checklist & Assessor Q&A",
-             "🗺️ Mapping Health")
+             "🗺️ Mapping Health",
+             "📚 Registers & Action Plan")
 FAC_EVIDENCE_TAB = "nqas_evidence"
 FAC_EVIDENCE_HEADERS = ["facility_type", "facility_name", "item_key",
                         "status", "owner", "date", "notes",
@@ -6201,6 +6202,885 @@ def _fac_pack_pdf(pack):
     out = pdf.output()
     return bytes(out)
 
+
+# ==========================================
+# MODULE 17 REGISTERS & ACTION PLAN PACK (NQAS print pack).
+# Replicable for any PHC / Sub-Centre / Village / Institution
+# scope: same scope bar, same Module 12 definitions. Registers
+# are derived from daily screening logs (covered entries only,
+# absent/previous excluded, source labelled, NO contact numbers
+# in any register). Field rule (Nihar, 30 Dec 2026): every child
+# found with a condition is counselled; referral is shown for
+# referred conditions, while mild/moderate anaemia (IFA),
+# refractive error (spectacles pathway) and worms (albendazole)
+# are managed locally and shown as such. Follow-up register =
+# major conditions only (birth defects, developmental delays,
+# SAM, severe anaemia). Outcome columns that logs do not record
+# (reached/feedback/spectacles supplied/treatment) print blank
+# for hand-fill, never back-filled as done. Vit A / deworming
+# rounds are PHC-staff work and are NOT claimed here; the worms
+# list from screening is included. Super Admin only, audited.
+# ==========================================
+FAC_REGISTER_LOCAL = ("[Deficiency] Mild Anemia",
+                      "[Deficiency] Moderate Anemia",
+                      "[Delay] Refractive error",
+                      "[Delay] Worms")
+FAC_REGISTER_DEFINITIONS = (
+    "Appraisal register = covered screening entries in scope/"
+    "period (absent and previous-record excluded), cycle-wise: "
+    "Anganwadi Cycle 1 Apr-Sep / Cycle 2 Oct-Mar, School FY.",
+    "Every child found with a condition is counselled in the "
+    "field. Referral register shows counselled + referred "
+    "children; mild/moderate anaemia (IFA), refractive error "
+    "(spectacles pathway) and worms (albendazole) are managed "
+    "locally and are not shown as referred.",
+    "Referral facility: major birth defects and developmental "
+    "delays - DEIC Junagadh; SAM - CMTC; other referred "
+    "conditions - Sub District Hospital.",
+    "Follow-up register = major conditions only (birth defects, "
+    "developmental delays except refractive error/worms, SAM, "
+    "severe anaemia).",
+    "Reached / feedback / spectacles supplied / treatment "
+    "columns are blank for hand-fill: daily logs do not record "
+    "them and completion is not claimed.",
+    "Vitamin A and deworming round supervision is done by PHC "
+    "staff (RBSK team assists) and is not claimed in this pack; "
+    "children found with worms are listed from screening.",
+    "No contact numbers in registers. Child line list with "
+    "contacts stays Admin-only opt-in in Summary & Breakdown.",
+)
+
+
+def _fac_condition_action(canonical):
+    """(action, referred_to, follow_up) for one canonical 4D
+    condition under the field rule above."""
+    cond = str(canonical or "")
+    if cond in ("[Deficiency] Mild Anemia",
+                "[Deficiency] Moderate Anemia"):
+        return "Counselled + IFA given", "Local (IFA)", False
+    if cond == "[Delay] Refractive error":
+        return ("Counselled + spectacles pathway",
+                "Spectacles pathway", False)
+    if cond == "[Delay] Worms":
+        return ("Counselled + Albendazole",
+                "Local (deworming)", False)
+    if "Severe Acute Malnutrition (SAM)" in cond:
+        return "Counselled + Referred", "CMTC", True
+    if cond.startswith("[Defect]") or cond.startswith("[Delay]"):
+        return "Counselled + Referred", "DEIC Junagadh", True
+    if "Severe Anemia" in cond or "Severe Anaemia" in cond:
+        return ("Counselled + Referred",
+                "Sub District Hospital", True)
+    return ("Counselled + Referred",
+            "Sub District Hospital", False)
+
+
+def _fac_cycle_label(category, date_obj):
+    if category != "Anganwadi":
+        return "School FY"
+    return "Cycle 1 (Apr-Sep)" if 4 <= date_obj.month <= 9 \
+        else "Cycle 2 (Oct-Mar)"
+
+
+def _fac_school_type_map(frame):
+    """School directory -> {normalised school: type} (govt/private
+    etc.) when a type/management column exists; {} otherwise."""
+    out = {}
+    if frame is None or getattr(frame, "empty", True):
+        return out
+    name_col = _cov_find_col(frame, ["school", "institution"])
+    type_col = None
+    for cand in ("school type", "type of school", "management",
+                 "category", "type"):
+        type_col = _cov_find_col(frame, [cand])
+        if type_col and type_col != name_col:
+            break
+        type_col = None
+    if not name_col or not type_col:
+        return out
+    for _, rec in frame.iterrows():
+        name = _sr_norm_text(rec.get(name_col, ""))
+        if name and name not in out:
+            out[name] = _fac_clean(rec.get(type_col, ""))
+    return out
+
+
+def _fac_register_rows(aw_frame, school_frame, scope_institutions,
+                       start, end, school_types=None):
+    """Health appraisal register rows from daily logs in scope.
+    Covered entries only; contact numbers never read."""
+    scope_by_name = {}
+    for inst in scope_institutions or []:
+        scope_by_name.setdefault(
+            (inst["category"], _sr_norm_text(inst["institution"])),
+            inst)
+    school_types = school_types or {}
+    out = []
+    for frame, cat in ((aw_frame, "Anganwadi"),
+                       (school_frame, "School")):
+        if frame is None or getattr(frame, "empty", True):
+            continue
+        cols = {
+            "date": _cov_find_col(frame, ["screening date", "date"]),
+            "inst": _cov_find_col(frame, ["institute",
+                                          "institution"]),
+            "name": _cov_find_col(frame, ["child name",
+                                          "student name"]),
+            "dob": _cov_find_col(frame, ["dob"]),
+            "gender": _cov_find_col(frame, ["gender"]),
+            "class": _cov_find_col(frame, ["class", "std"]),
+            "height": _cov_find_col(frame, ["height"]),
+            "weight": _cov_find_col(frame, ["weight"]),
+            "hb": _cov_find_col(frame, ["hb", "haemoglobin",
+                                        "hemoglobin"]),
+            "muac": _cov_find_col(frame, ["muac"]),
+            "disease": _cov_find_col(frame, ["diseases", "disease",
+                                             "4d"]),
+            "status": _cov_find_col(frame, ["status"]),
+            "source": _cov_find_col(frame, ["entry_source"]),
+        }
+        if not cols["date"] or not cols["inst"]:
+            continue
+
+        def val(rec, key):
+            col = cols.get(key)
+            return _fac_clean(rec.get(col, "")) if col else ""
+
+        for _, rec in frame.iterrows():
+            inst_name = val(rec, "inst")
+            inst = scope_by_name.get((cat, _sr_norm_text(inst_name)))
+            if inst is None:
+                continue
+            date_obj = _rep_parse_date(val(rec, "date"))
+            if not date_obj or not (start <= date_obj <= end):
+                continue
+            source = _m2_source_label(val(rec, "source"),
+                                      val(rec, "status"))
+            if source in M2_RECORD_SOURCES:
+                source = _m2_record_source(cat)
+            if not _m2_source_covered(source):
+                continue
+            canonicals = [c for c in _sr_split_diseases(
+                val(rec, "disease"))
+                if not c.startswith("[Other] Unmapped:")]
+            status = val(rec, "status").upper()
+            if status == "SAM" and not any(
+                    "Acute Malnutrition (SAM)" in c
+                    for c in canonicals):
+                canonicals.append(
+                    "[Deficiency] Severe Acute Malnutrition (SAM)")
+            if status == "MAM" and not any(
+                    "Acute Malnutrition (MAM)" in c
+                    for c in canonicals):
+                canonicals.append(
+                    "[Deficiency] Moderate Acute Malnutrition (MAM)")
+            dob_obj = _rep_parse_date(val(rec, "dob"))
+            age = ""
+            if dob_obj and date_obj >= dob_obj:
+                days = (date_obj - dob_obj).days
+                age = "{}y {}m".format(days // 365,
+                                       (days % 365) // 30)
+            actions = [_fac_condition_action(c) for c in canonicals]
+            out.append({
+                "Visit Date": date_obj.isoformat(),
+                "Cycle": _fac_cycle_label(cat, date_obj),
+                "Institution": inst["institution"],
+                "Type": "AWC" if cat == "Anganwadi" else "School",
+                "School Type": school_types.get(
+                    _sr_norm_text(inst["institution"]), "")
+                if cat == "School" else "Anganwadi (ICDS)",
+                "Village": inst["village"],
+                "Sub-Centre": inst["sub_centre"],
+                "PHC": inst["phc"],
+                "Team": "TEAM-" + inst["team"] if inst["team"]
+                        else "",
+                "Student": val(rec, "name"),
+                "Age": age,
+                "Gender": val(rec, "gender"),
+                "Class": val(rec, "class"),
+                "Height (cm)": val(rec, "height"),
+                "Weight (kg)": val(rec, "weight"),
+                "Hb (g/dL)": val(rec, "hb"),
+                "MUAC (cm)": val(rec, "muac"),
+                "Finding (4D)": "; ".join(canonicals) or "Normal",
+                "Entry Source": _m2_source_display(source, cat),
+                "Action": "; ".join(sorted(
+                    {a[0] for a in actions})) or "-",
+                "Referred To": "; ".join(sorted(
+                    {a[1] for a in actions
+                     if a[0].endswith("Referred")})) or "-",
+                "Follow-up": "Yes" if any(a[2] for a in actions)
+                             else "No",
+                "Immunisation (hand-fill)": "",
+                "Treatment / Outcome (hand-fill)": "",
+                "_canonicals": canonicals,
+                "_child_key": _cov_child_key(
+                    val(rec, "name"), val(rec, "dob"),
+                    inst["institution"]),
+                "_category": cat,
+            })
+    out.sort(key=lambda r: (r["Cycle"], r["Institution"].lower(),
+                            r["Visit Date"], r["Student"].lower()))
+    return out
+
+
+def _fac_condition_register(appraisal_rows, match):
+    """One row per unique child-condition (earliest entry) for
+    canonicals where match(canonical) is true."""
+    seen, out = set(), []
+    for row in sorted(appraisal_rows or [],
+                      key=lambda r: r["Visit Date"]):
+        for cond in row.get("_canonicals") or []:
+            if not match(cond):
+                continue
+            key = (row["_child_key"], cond)
+            if key in seen:
+                continue
+            seen.add(key)
+            action, referred_to, follow = _fac_condition_action(cond)
+            out.append({
+                "Date Identified": row["Visit Date"],
+                "Institution": row["Institution"],
+                "Type": row["Type"],
+                "Village": row["Village"],
+                "Student": row["Student"],
+                "Age": row["Age"], "Gender": row["Gender"],
+                "Class": row["Class"],
+                "Condition": cond,
+                "Action": action,
+                "Referred To": referred_to,
+                "Follow-up Needed": "Yes" if follow else "No",
+                "Reached / Feedback (hand-fill)": "",
+                "Outcome / Supplied (hand-fill)": "",
+                "Next Follow-up Date (hand-fill)": "",
+            })
+    out.sort(key=lambda r: (r["Date Identified"],
+                            r["Institution"].lower(),
+                            r["Student"].lower()))
+    return out
+
+
+def _fac_action_plan_rows(scope_label, period_label, result,
+                          evidence_rows, fixed_day="", nodal="",
+                          team_label=""):
+    """School-health action plan rows (Item, Plan / Status) from
+    the aggregate result + evidence gaps. Fixed day / nodal are
+    entered by Admin; blank prints as 'to be declared'."""
+    pending = [r for r in result["rows"]
+               if r["Status"] in ("Not visited", "Partial")]
+    rows = [
+        ("Facility / scope", scope_label),
+        ("Period", period_label),
+        ("RBSK team", team_label or "-"),
+        ("PHC nodal / MO", nodal or "To be declared"),
+        ("Fixed school-health day",
+         fixed_day or "To be declared by PHC"),
+        ("Screening cycle",
+         "Anganwadi twice a year (Cycle 1 Apr-Sep, Cycle 2 "
+         "Oct-Mar); school once a year; newborn HBNC."),
+        ("Coverage in period",
+         "Target {:,} - screened (unique) {:,} - pending {:,} "
+         "- coverage {}%.".format(result["target"],
+                                  result["screened_unique"],
+                                  result["pending"],
+                                  result["coverage_pct"])),
+        ("Institutions complete / partial / not visited",
+         "{} / {} / {}".format(result["complete"],
+                               result["partial"],
+                               result["not_visited"])),
+        ("Referral pathway",
+         "Major birth defects / developmental delays: DEIC "
+         "Junagadh. SAM: CMTC. Other referred conditions: Sub "
+         "District Hospital. Mild/moderate anaemia: IFA locally. "
+         "Refractive error: spectacles pathway. Worms: "
+         "albendazole."),
+        ("Counselling",
+         "Every child found with a condition is counselled in "
+         "the field with parent/teacher/AWW."),
+        ("Follow-up",
+         "Major conditions only (birth defects, developmental "
+         "delays, SAM, severe anaemia) - see Follow-up register."),
+        ("IFA supervision",
+         "Weekly IFA supervision in schools/Anganwadis on the "
+         "fixed day; stock checked against drug stock register."),
+        ("Vitamin A / deworming",
+         "Rounds and supervision by PHC staff; RBSK team "
+         "assists. Children found with worms are listed in the "
+         "Worms register."),
+        ("Eye / dental pathway",
+         "Refractive/vision list and dental list maintained "
+         "from screening; spectacles/treatment outcome recorded "
+         "by hand in the register until captured in app."),
+        ("Review",
+         "Monthly review of coverage, pending institutions, "
+         "referral follow-up and evidence gaps with PHC MO."),
+    ]
+    for r in pending[:60]:
+        rows.append((
+            "Pending: {} ({}, {})".format(
+                r["Institution"], r["Type"], r["Village"]),
+            "Target {} - screened {} - pending {} - status {} - "
+            "last visit {}. Plan visit on fixed day.".format(
+                r["Target"], r["Screened (unique)"], r["Pending"],
+                r["Status"], r["Last visit (period)"])))
+    for gap in _fac_evidence_gaps(evidence_rows):
+        rows.append(("Evidence gap: " + gap["Item"],
+                     "Status {} - owner {} - date {}.".format(
+                         gap["Status"], gap["Owner"] or "to assign",
+                         gap["Date"] or "to set")))
+    return rows
+
+
+# --- Drug stock register (team medicine list upload) ---
+_FAC_DRUG_ALIASES = {
+    "tab domperidome": "Tab Domperidone",
+    "tab domperidone": "Tab Domperidone",
+    "domperidom syrup": "Domperidone Syrup",
+    "dicyclamime syrup": "Dicyclomine Syrup",
+    "dicyclamine syrup": "Dicyclomine Syrup",
+    "tab metro 400": "Tab Metronidazole 400",
+    "tab metro": "Tab Metronidazole 400",
+    "tab diclo": "Tab Diclofenac",
+    "diclo gel": "Diclofenac Gel",
+    "ibu tab": "Tab Ibuprofen",
+    "aceclo tab": "Tab Aceclofenac",
+    "cipro tab": "Tab Ciprofloxacin",
+    "amoxy 250": "Cap Amoxycillin 250",
+    "azithro syrp": "Azithromycin Syrup",
+    "dextro syp": "Dextromethorphan Syrup",
+    "oint sofra": "Soframycin Ointment",
+    "oint miconazole": "Miconazole Ointment",
+    "povidone ointment": "Povidone Iodine Ointment",
+    "tab pcm": "Tab Paracetamol",
+    "pcm syrup": "Paracetamol Syrup",
+    "ors": "ORS",
+    "tab ifa large": "Tab IFA Large",
+    "tab ifa small": "Tab IFA Small",
+    "tab cpm": "Tab CPM (Chlorpheniramine)",
+    "ibu syrup": "Ibuprofen Syrup",
+    "metro syrup": "Metronidazole Syrup",
+}
+
+
+def _fac_drug_name(value):
+    text = _fac_clean(value)
+    key = _re.sub(r"[^a-z0-9 ]", " ", text.lower())
+    key = _re.sub(r"\s+", " ", key).strip()
+    if key in _FAC_DRUG_ALIASES:
+        return _FAC_DRUG_ALIASES[key]
+    return text.title().replace("Tab ", "Tab ").strip()
+
+
+def _fac_expiry(value):
+    """'3/2027' / '08/2026' / '10/27' -> (label 'Mar-2027',
+    (year, month)) or (cleaned text, None)."""
+    text = _fac_clean(value)
+    match = _re.match(r"^(\d{1,2})\s*[/-]\s*(\d{2,4})$", text)
+    if not match:
+        return text, None
+    month, year = int(match.group(1)), int(match.group(2))
+    if year < 100:
+        year += 2000
+    if not 1 <= month <= 12:
+        return text, None
+    return ("{}-{}".format(_calendar.month_abbr[month], year),
+            (year, month))
+
+
+def _fac_parse_drug_list(text, generated_on=None):
+    """Team medicine CSV -> drug stock register rows.
+
+    Accepted layout (309 list): two side-by-side blocks
+    name,qty,expiry ... name,qty,expiry with a REQUIREMENT
+    heading over the right block: left = stock in hand,
+    right = requirement. A plain 3-column name,qty,expiry
+    list is treated as stock in hand. Same medicine + expiry
+    batches merge; spelling variants normalise. Expiry flags
+    are computed against generated_on (date)."""
+    import csv as _csv
+    import io as _io
+    rows = [r for r in _csv.reader(_io.StringIO(str(text or "")))
+            if any(_fac_clean(c) for c in r)]
+    merged, order = {}, []
+
+    def add(name, qty, expiry, side):
+        name = _fac_drug_name(name)
+        if not name or name.lower() in ("medicine", "name",
+                                        "requirement"):
+            return
+        label, ym = _fac_expiry(expiry)
+        key = (_sr_norm_text(name), ym or label.lower())
+        if key not in merged:
+            merged[key] = {"Medicine": name, "_ym": ym,
+                           "Expiry": label,
+                           "Stock in Hand": "",
+                           "Requirement": ""}
+            order.append(key)
+        qty = _fac_clean(qty)
+        if qty:
+            merged[key][side] = qty
+
+    for row in rows:
+        cells = list(row) + [""] * (8 - len(row))
+        if _fac_clean(cells[3]).upper() == "REQUIREMENT" and \
+                not _fac_clean(cells[0]):
+            continue
+        add(cells[0], cells[1], cells[2], "Stock in Hand")
+        if len(row) > 5 and _fac_clean(cells[5]):
+            add(cells[5], cells[6], cells[7], "Requirement")
+    today = generated_on or datetime.date.today()
+    order = [k for k in order
+             if merged[k]["Stock in Hand"]
+             or merged[k]["Requirement"]]
+    out = []
+    for idx, key in enumerate(order, start=1):
+        rec = merged[key]
+        ym = rec.pop("_ym")
+        flag = ""
+        if ym:
+            months = (ym[0] - today.year) * 12 + ym[1] - today.month
+            if months < 0:
+                flag = "EXPIRED - remove / return"
+            elif months <= 6:
+                flag = "Expiring within 6 months - use first"
+        out.append({
+            "Sr No": idx, "Medicine": rec["Medicine"],
+            "Stock in Hand": rec["Stock in Hand"],
+            "Expiry": rec["Expiry"],
+            "Requirement": rec["Requirement"],
+            "Received (hand-fill)": "",
+            "Issued (hand-fill)": "",
+            "Balance (hand-fill)": "",
+            "Remarks": flag,
+        })
+    return out
+
+
+def _fac_ifa_audit_rows(frame, scope_institutions):
+    """IFA stock-audit rows (Module 15 ifa_inventory) for scope
+    institutions; [] when tab/columns unavailable."""
+    if frame is None or getattr(frame, "empty", True):
+        return []
+    scope_names = {_sr_norm_text(i["institution"])
+                   for i in scope_institutions or []}
+    inst_col = _cov_find_col(frame, ["institute", "institution",
+                                     "school", "awc"])
+    if not inst_col:
+        return []
+    keep = [c for c in frame.columns
+            if "contact" not in str(c).lower()
+            and "phone" not in str(c).lower()]
+    out = []
+    for _, rec in frame.iterrows():
+        if _sr_norm_text(rec.get(inst_col, "")) not in scope_names:
+            continue
+        out.append({str(c): _fac_clean(rec.get(c, ""))
+                    for c in keep})
+    return out
+
+
+def _fac_register_pack_data(scope_label, period_label, teams,
+                            result, appraisal_rows, evidence_rows,
+                            generated_on, fixed_day="", nodal="",
+                            drug_rows=None, ifa_rows=None):
+    """Assemble registers + action plan pack (single source for
+    PDF and Excel, identical numbers)."""
+    team_label = "Both teams (TEAM-1240315 + TEAM-1240309)" \
+        if len(tuple(teams or ())) > 1 else \
+        "TEAM-" + teams[0] if teams else "-"
+    referral = _fac_condition_register(
+        appraisal_rows,
+        lambda c: _fac_condition_action(c)[0].endswith("Referred"))
+    followup = _fac_condition_register(
+        appraisal_rows, lambda c: _fac_condition_action(c)[2])
+    eye = _fac_condition_register(
+        appraisal_rows,
+        lambda c: "Refractive" in c or "Vision impairment" in c
+        or "Congenital cataract" in c)
+    dental = _fac_condition_register(
+        appraisal_rows, lambda c: "Dental" in c)
+    worms = _fac_condition_register(
+        appraisal_rows, lambda c: c == "[Delay] Worms")
+    anaemia = _fac_condition_register(
+        appraisal_rows, lambda c: "Anemia" in c or "Anaemia" in c)
+    appraisal = [{k: v for k, v in r.items()
+                  if not k.startswith("_")}
+                 for r in appraisal_rows or []]
+    summary = [
+        ("Facility scope", scope_label),
+        ("Period", period_label),
+        ("Team scope", team_label),
+        ("Generated on", generated_on),
+        ("Institutions in scope", result["institutions"]),
+        ("Roster target", result["target"]),
+        ("Screened (unique children)", result["screened_unique"]),
+        ("Appraisal register entries", len(appraisal)),
+        ("Absent excluded", result["absent_excluded"]),
+        ("Pending (target - matched)", result["pending"]),
+        ("Coverage % (matched/target)", result["coverage_pct"]),
+        ("Counselled + referred (unique child-condition)",
+         len(referral)),
+        ("Follow-up register (major only)", len(followup)),
+        ("Eye register (refractive/vision)", len(eye)),
+        ("Dental register", len(dental)),
+        ("Worms register", len(worms)),
+        ("Anaemia register (IFA)", len(anaemia)),
+        ("Drug stock register items", len(drug_rows or [])),
+        ("IFA stock audit rows in scope", len(ifa_rows or [])),
+    ]
+    return {
+        "title": "NQAS Registers & Action Plan - {}".format(
+            scope_label),
+        "scope_label": scope_label, "period_label": period_label,
+        "generated_on": generated_on, "summary_rows": summary,
+        "action_plan_rows": _fac_action_plan_rows(
+            scope_label, period_label, result, evidence_rows,
+            fixed_day=fixed_day, nodal=nodal,
+            team_label=team_label),
+        "appraisal_rows": appraisal,
+        "referral_rows": referral, "followup_rows": followup,
+        "eye_rows": eye, "dental_rows": dental,
+        "worms_rows": worms, "anaemia_rows": anaemia,
+        "drug_rows": list(drug_rows or []),
+        "ifa_rows": list(ifa_rows or []),
+        "evidence_rows": evidence_rows,
+        "definitions": list(FAC_REGISTER_DEFINITIONS),
+    }
+
+
+def _fac_register_excel(pack):
+    """Registers workbook: one sheet per register, filters +
+    print titles/areas, landscape fit-to-width."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    bold = Font(bold=True)
+
+    def sheet(name, rows, widths=None):
+        ws = wb.active if wb.sheetnames == ["Sheet"] \
+            else wb.create_sheet()
+        ws.title = name[:31]
+        headers = list(rows[0].keys()) if rows else ["No records"]
+        ws.append(headers)
+        for cell in ws[1]:
+            cell.font = bold
+        for row in rows:
+            ws.append([row.get(h, "") for h in headers])
+        for i, h in enumerate(headers, start=1):
+            width = (widths[i - 1] if widths and i <= len(widths)
+                     else min(34, max(12, len(str(h)) + 4)))
+            ws.column_dimensions[
+                chr(ord("A") + i - 1) if i <= 26 else
+                "A" + chr(ord("A") + i - 27)].width = width
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        ws.print_title_rows = "1:1"
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.oddHeader.center.text = _fac_pdf_text(
+            pack["title"] + " - " + name)
+        ws.oddFooter.center.text = "Page &P of &N"
+        return ws
+
+    sheet("Cover_Summary",
+          [{"Item": k, "Value": v} for k, v in pack["summary_rows"]],
+          [52, 44])
+    sheet("Action_Plan",
+          [{"Item": k, "Plan / Status": v}
+           for k, v in pack["action_plan_rows"]], [44, 110])
+    sheet("Appraisal_School",
+          [r for r in pack["appraisal_rows"]
+           if r["Type"] == "School"])
+    sheet("Appraisal_AWC",
+          [r for r in pack["appraisal_rows"] if r["Type"] == "AWC"])
+    sheet("Referral", pack["referral_rows"])
+    sheet("FollowUp_Major", pack["followup_rows"])
+    sheet("Eye", pack["eye_rows"])
+    sheet("Dental", pack["dental_rows"])
+    sheet("Worms", pack["worms_rows"])
+    sheet("Anaemia_IFA", pack["anaemia_rows"])
+    sheet("Drug_Stock", pack["drug_rows"],
+          [8, 34, 16, 14, 16, 18, 18, 18, 42])
+    sheet("IFA_Stock_Audits", pack["ifa_rows"])
+    sheet("Evidence",
+          [{k: r[k] for k in ("Item", "Status", "Owner", "Date",
+                              "Notes")}
+           for r in pack["evidence_rows"]], [56, 16, 20, 14, 40])
+    sheet("Definitions",
+          [{"Definition": d} for d in pack["definitions"]], [120])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _fac_register_pdf(pack, include_appraisal=True):
+    """Print-ready registers PDF (A4 landscape registers,
+    repeating headers, page numbers, sign lines). Identical
+    numbers to Excel (same pack dict)."""
+    from fpdf import FPDF
+
+    class _RegPdf(FPDF):
+        def footer(self):
+            self.set_y(-12)
+            self.set_font("helvetica", "I", 8)
+            self.cell(0, 8, _fac_pdf_text(
+                pack["title"]) + "  |  Page {}/{{nb}}".format(
+                    self.page_no()), align="C")
+
+    pdf = _RegPdf(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_page()
+    page_w = 277
+
+    def heading(text, size=14):
+        if pdf.get_y() > 172:
+            pdf.add_page()
+        pdf.set_font("helvetica", "B", size)
+        pdf.multi_cell(0, 7, _fac_pdf_text(text),
+                       new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(1)
+
+    def body(text, size=10):
+        pdf.set_font("helvetica", "", size)
+        pdf.multi_cell(0, 5.5, _fac_pdf_text(text),
+                       new_x="LMARGIN", new_y="NEXT")
+
+    def table(headers, rows, widths, size=7.5):
+        scale = page_w / float(sum(widths))
+        widths = [w * scale for w in widths]
+
+        def header_row():
+            pdf.set_font("helvetica", "B", size)
+            for h, w in zip(headers, widths):
+                pdf.cell(w, 6, _fac_pdf_text(h)[:44], border=1)
+            pdf.ln()
+        header_row()
+        pdf.set_font("helvetica", "", size)
+        for row in rows:
+            if pdf.get_y() > 182:
+                pdf.add_page()
+                header_row()
+                pdf.set_font("helvetica", "", size)
+            for val, w in zip(row, widths):
+                pdf.cell(w, 5, _fac_pdf_text(val)[:52], border=1)
+            pdf.ln()
+        if not rows:
+            pdf.cell(page_w, 6, "No records in scope/period.",
+                     border=1)
+            pdf.ln()
+        pdf.ln(3)
+
+    def sign_line():
+        body("Prepared by (RBSK team): ______________________    "
+             "Verified by PHC MO / Nodal: ______________________"
+             "    Date: ____________", 9)
+        pdf.ln(2)
+
+    heading(pack["title"], 16)
+    body("Period: {}  |  Generated on: {}  |  MEA4.11 screening, "
+         "micronutrient/IFA, appraisal, referral, follow-up, "
+         "eye, dental, worms and drug stock registers."
+         .format(pack["period_label"], pack["generated_on"]))
+    pdf.ln(2)
+    heading("Summary")
+    table(["Item", "Value"],
+          [[k, v] for k, v in pack["summary_rows"]], [150, 127],
+          size=9)
+    heading("Action Plan for School Health")
+    table(["Item", "Plan / Status"],
+          [[k, v] for k, v in pack["action_plan_rows"]],
+          [80, 197], size=8.5)
+    sign_line()
+    if include_appraisal:
+        for label, rows in (
+                ("Health Appraisal Register - School",
+                 [r for r in pack["appraisal_rows"]
+                  if r["Type"] == "School"]),
+                ("Health Appraisal Register - Anganwadi",
+                 [r for r in pack["appraisal_rows"]
+                  if r["Type"] == "AWC"])):
+            heading("{} ({} entries)".format(label, len(rows)))
+            table(
+                ["Visit Date", "Cycle", "Institution", "Village",
+                 "Student", "Age", "Sex", "Class", "Ht", "Wt",
+                 "Hb/MUAC", "Finding (4D)", "Action",
+                 "Referred To"],
+                [[r["Visit Date"], r["Cycle"], r["Institution"],
+                  r["Village"], r["Student"], r["Age"],
+                  r["Gender"], r["Class"], r["Height (cm)"],
+                  r["Weight (kg)"],
+                  r["Hb (g/dL)"] or r["MUAC (cm)"],
+                  r["Finding (4D)"], r["Action"],
+                  r["Referred To"]]
+                 for r in rows],
+                [20, 24, 42, 26, 42, 14, 10, 12, 11, 11, 16, 52,
+                 40, 34])
+            sign_line()
+    cond_headers = ["Date", "Institution", "Village", "Student",
+                    "Age", "Sex", "Class", "Condition", "Action",
+                    "Referred To", "Reached/Feedback",
+                    "Outcome/Supplied", "Next Follow-up"]
+    cond_widths = [20, 42, 26, 42, 14, 10, 12, 52, 40, 34, 30,
+                   30, 26]
+    for label, key in (
+            ("Referral Register (counselled + referred)",
+             "referral_rows"),
+            ("Follow-up Register (major conditions only)",
+             "followup_rows"),
+            ("Eye Care Register (refractive / vision)",
+             "eye_rows"),
+            ("Dental Care Register", "dental_rows"),
+            ("Worms Register (albendazole)", "worms_rows"),
+            ("Anaemia / IFA Register", "anaemia_rows")):
+        rows = pack[key]
+        heading("{} ({} children)".format(label, len(rows)))
+        table(cond_headers,
+              [[r["Date Identified"], r["Institution"],
+                r["Village"], r["Student"], r["Age"], r["Gender"],
+                r["Class"], r["Condition"], r["Action"],
+                r["Referred To"], "", "", ""] for r in rows],
+              cond_widths)
+        sign_line()
+    heading("Drug Stock Register ({} items)".format(
+        len(pack["drug_rows"])))
+    if pack["drug_rows"]:
+        table(["Sr", "Medicine", "Stock in Hand", "Expiry",
+               "Requirement", "Received", "Issued", "Balance",
+               "Remarks"],
+              [[r["Sr No"], r["Medicine"], r["Stock in Hand"],
+                r["Expiry"], r["Requirement"], "", "", "",
+                r["Remarks"]] for r in pack["drug_rows"]],
+              [12, 70, 34, 30, 34, 30, 30, 30, 70], size=9)
+    else:
+        body("No medicine list uploaded for this pack. Upload "
+             "the team medicine CSV in Registers & Action Plan "
+             "to print the drug stock register here.")
+        pdf.ln(2)
+    sign_line()
+    if pack["ifa_rows"]:
+        heading("IFA Stock Audits in Scope ({} rows)".format(
+            len(pack["ifa_rows"])))
+        headers = list(pack["ifa_rows"][0].keys())[:8]
+        table(headers,
+              [[r.get(h, "") for h in headers]
+               for r in pack["ifa_rows"]],
+              [34] * len(headers), size=8)
+    heading("Evidence Checklist")
+    table(["Item", "Status", "Owner", "Date"],
+          [[r["Item"], r["Status"], r["Owner"] or "-",
+            r["Date"] or "-"] for r in pack["evidence_rows"]],
+          [150, 42, 45, 40], size=9)
+    heading("Definitions")
+    for line in pack["definitions"]:
+        body("- " + line, 9.5)
+    return bytes(pdf.output())
+
+
+
+def _fac_drug_excel(drug_rows, title, generated_on):
+    """Standalone drug stock register workbook (one sheet)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Drug Stock Register"
+    ws.merge_cells("A1:I1")
+    ws["A1"] = title
+    ws["A1"].font = Font(bold=True, size=14)
+    ws.merge_cells("A2:I2")
+    ws["A2"] = "Generated on {} | Stock in hand + requirement " \
+               "from team medicine list; Received / Issued / " \
+               "Balance for hand-fill.".format(generated_on)
+    headers = ["Sr No", "Medicine", "Stock in Hand", "Expiry",
+               "Requirement", "Received (hand-fill)",
+               "Issued (hand-fill)", "Balance (hand-fill)",
+               "Remarks"]
+    ws.append([])
+    ws.append(headers)
+    for cell in ws[4]:
+        cell.font = Font(bold=True)
+    for row in drug_rows or []:
+        ws.append([row.get(h, "") for h in headers])
+    for i, width in enumerate(
+            [8, 38, 16, 14, 16, 20, 20, 20, 46], start=1):
+        ws.column_dimensions[chr(ord("A") + i - 1)].width = width
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = "A4:I{}".format(4 + len(drug_rows or []))
+    ws.print_title_rows = "1:4"
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.oddFooter.center.text = "Page &P of &N"
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _fac_drug_pdf(drug_rows, title, generated_on):
+    """Standalone print-ready drug stock register PDF."""
+    from fpdf import FPDF
+
+    class _DrugPdf(FPDF):
+        def footer(self):
+            self.set_y(-12)
+            self.set_font("helvetica", "I", 8)
+            self.cell(0, 8, _fac_pdf_text(title)
+                      + "  |  Page {}/{{nb}}".format(
+                          self.page_no()), align="C")
+
+    pdf = _DrugPdf(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.add_page()
+    pdf.set_font("helvetica", "B", 16)
+    pdf.multi_cell(0, 8, _fac_pdf_text(title),
+                   new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("helvetica", "", 10)
+    pdf.multi_cell(
+        0, 6, _fac_pdf_text(
+            "Generated on {} | Stock in hand + requirement from "
+            "team medicine list. Received / Issued / Balance "
+            "columns for hand-fill. Expired and expiring items "
+            "flagged in Remarks.".format(generated_on)),
+        new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
+    headers = ["Sr", "Medicine", "Stock in Hand", "Expiry",
+               "Requirement", "Received", "Issued", "Balance",
+               "Remarks"]
+    widths = [12, 72, 32, 28, 32, 28, 28, 28, 77]
+    scale = 277 / float(sum(widths))
+    widths = [w * scale for w in widths]
+
+    def header_row():
+        pdf.set_font("helvetica", "B", 9)
+        for h, w in zip(headers, widths):
+            pdf.cell(w, 7, _fac_pdf_text(h), border=1)
+        pdf.ln()
+    header_row()
+    pdf.set_font("helvetica", "", 9)
+    for row in drug_rows or []:
+        if pdf.get_y() > 182:
+            pdf.add_page()
+            header_row()
+            pdf.set_font("helvetica", "", 9)
+        vals = [row["Sr No"], row["Medicine"],
+                row["Stock in Hand"], row["Expiry"],
+                row["Requirement"], "", "", "", row["Remarks"]]
+        for val, w in zip(vals, widths):
+            pdf.cell(w, 6, _fac_pdf_text(val)[:56], border=1)
+        pdf.ln()
+    pdf.ln(6)
+    pdf.set_font("helvetica", "", 10)
+    pdf.multi_cell(
+        0, 6, "Prepared by (RBSK team): ______________________"
+              "    Verified by PHC MO / Nodal: "
+              "______________________    Date: ____________",
+        new_x="LMARGIN", new_y="NEXT")
+    return bytes(pdf.output())
 
 _REP_SCREEN_CELLS = {"6w_3y": {"male": "C10", "female": "C11"},
                      "3_6y": {"male": "I10", "female": "I11"},
@@ -7553,6 +8433,7 @@ def clear_module_caches(menu_choice):
         tab_gens = dict(st.session_state.get(
             "_tab_sync_generations", {}))
         tab_gens["nqas_evidence"] = tab_gens.get("nqas_evidence", 0) + 1
+        tab_gens["ifa_inventory"] = tab_gens.get("ifa_inventory", 0) + 1
         st.session_state["_tab_sync_generations"] = tab_gens
     if menu_choice == "5. HBNC Newborn Visit":
         # Registry/contacts/import tabs load lazily inside Module 5;
@@ -14225,7 +15106,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
     _fac_evidence_rows = _fac_evidence_blank_rows()
     _fac_evidence_setup, _fac_evidence_reason = True, \
         "Evidence not loaded in this view."
-    if _fac_view in (FAC_VIEWS[1], FAC_VIEWS[2]):
+    if _fac_view in (FAC_VIEWS[1], FAC_VIEWS[2], FAC_VIEWS[4]):
         _fac_ev_frame, _fac_ev_error = load_tab(
             FAC_EVIDENCE_TAB,
             _sync_generation=_tab_sync_generation(FAC_EVIDENCE_TAB))
@@ -14674,6 +15555,176 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
                 setup_needed=_fac_evidence_setup):
             st.markdown("**Q: {}**".format(_fac_q))
             st.markdown("A: {}".format(_fac_a))
+    elif _fac_view == FAC_VIEWS[4]:
+        # --- Registers & Action Plan print pack (NQAS) ---
+        st.subheader("📚 Registers & Action Plan — {} · {}".format(
+            _fac_scope_label, _fac_period_label))
+        st.caption(
+            "Print-ready registers for any PHC / Sub-Centre scope: "
+            "action plan, health appraisal (cycle-wise), referral "
+            "(counselled + referred), follow-up (major only), eye, "
+            "dental, worms, anaemia/IFA and drug stock. Mild/"
+            "moderate anaemia, refractive error and worms are "
+            "managed locally (IFA / spectacles / albendazole), "
+            "not shown as referred. No contact numbers. "
+            "Downloads are audited (scope/period/teams only).")
+        if not _fac_can(current_user, "register_download"):
+            st.error("🚫 Registers are Super Admin only.")
+            st.stop()
+        _fac_reg_c1, _fac_reg_c2 = st.columns(2)
+        with _fac_reg_c1:
+            _fac_fixed_day = st.text_input(
+                "Fixed school-health day (e.g. Wednesday)",
+                key="fac_fixed_day")
+        with _fac_reg_c2:
+            _fac_nodal = st.text_input(
+                "PHC nodal / MO name (for action plan)",
+                key="fac_nodal")
+        _fac_drug_file = st.file_uploader(
+            "Team medicine list CSV for drug stock register "
+            "(stock + REQUIREMENT layout, e.g. 309 medicine list)",
+            type=["csv"], key="fac_drug_csv")
+        _fac_drug_rows = []
+        if _fac_drug_file is not None:
+            try:
+                _fac_drug_rows = _fac_parse_drug_list(
+                    _fac_drug_file.getvalue().decode(
+                        "utf-8-sig", errors="replace"),
+                    generated_on=_fac_today)
+                st.success(
+                    "Drug stock register: {} items parsed. "
+                    "Expired / expiring items are flagged in "
+                    "Remarks.".format(len(_fac_drug_rows)))
+                st.dataframe(pd.DataFrame(_fac_drug_rows),
+                             use_container_width=True,
+                             hide_index=True)
+            except Exception as _fac_drug_err:
+                st.error("Medicine list could not be read: {}"
+                         .format(_fac_drug_err))
+        _fac_appraisal = _fac_register_rows(
+            _fac_aw_logs, _fac_sch_logs, _fac_scope,
+            _fac_start, _fac_end,
+            school_types=_fac_school_type_map(df_directory))
+        _fac_ifa_frame, _fac_ifa_error = load_tab(
+            "ifa_inventory",
+            _sync_generation=_tab_sync_generation("ifa_inventory"))
+        _fac_ifa_rows = [] if _fac_ifa_error else \
+            _fac_ifa_audit_rows(_fac_ifa_frame, _fac_scope)
+        _fac_reg_pack = _fac_register_pack_data(
+            _fac_scope_label, _fac_period_label, _fac_teams,
+            _fac_result, _fac_appraisal, _fac_evidence_rows,
+            _fac_today.isoformat(), fixed_day=_fac_fixed_day,
+            nodal=_fac_nodal, drug_rows=_fac_drug_rows,
+            ifa_rows=_fac_ifa_rows)
+        st.markdown("#### Register counts in this scope/period")
+        st.dataframe(
+            pd.DataFrame(
+                [{"Register": k, "Count": v}
+                 for k, v in _fac_reg_pack["summary_rows"]]),
+            use_container_width=True, hide_index=True)
+        if _fac_evidence_setup:
+            st.warning(
+                "⚠️ Evidence checklist is not set up yet — the "
+                "action plan will list every item as a gap. Set "
+                "it up in Evidence Checklist & Assessor Q&A.")
+        _fac_include_appraisal = st.checkbox(
+            "Include full health appraisal register in PDF "
+            "(Excel always contains it; uncheck for a short "
+            "assessor-table PDF)",
+            value=True, key="fac_include_appraisal")
+
+        def _fac_audit_registers(kind):
+            def _cb():
+                _auth_audit(
+                    "facility_registers_downloaded",
+                    module="17. Facility Assessment & "
+                           "NQAS Readiness",
+                    details="kind={}; scope={}; period={}..{};"
+                            " teams={}".format(
+                                kind, _fac_scope_label[:70],
+                                _fac_start.isoformat(),
+                                _fac_end.isoformat(),
+                                ",".join(_fac_teams))[:300])
+                _auth_flush_audit()
+            return _cb
+
+        _fac_rc1, _fac_rc2 = st.columns(2)
+        try:
+            _fac_reg_pdf = _fac_register_pdf(
+                _fac_reg_pack,
+                include_appraisal=_fac_include_appraisal)
+            with _fac_rc1:
+                st.download_button(
+                    label="⬇️ Download registers pack (PDF, "
+                          "print-ready, audited)",
+                    data=_fac_reg_pdf,
+                    file_name="nqas_registers_{}_{}.pdf".format(
+                        _fac_start.isoformat(),
+                        _fac_end.isoformat()),
+                    mime="application/pdf", type="primary",
+                    key="fac_registers_pdf",
+                    on_click=_fac_audit_registers("pdf"))
+        except Exception as _fac_reg_pdf_err:
+            with _fac_rc1:
+                st.error("Registers PDF could not be generated: {}"
+                         .format(_fac_reg_pdf_err))
+        try:
+            _fac_reg_xlsx = _fac_register_excel(_fac_reg_pack)
+            with _fac_rc2:
+                st.download_button(
+                    label="⬇️ Download registers pack (Excel, "
+                          "audited)",
+                    data=_fac_reg_xlsx,
+                    file_name="nqas_registers_{}_{}.xlsx".format(
+                        _fac_start.isoformat(),
+                        _fac_end.isoformat()),
+                    mime="application/vnd.openxmlformats-"
+                         "officedocument.spreadsheetml.sheet",
+                    type="secondary", key="fac_registers_xlsx",
+                    on_click=_fac_audit_registers("excel"))
+        except Exception as _fac_reg_xlsx_err:
+            with _fac_rc2:
+                st.error("Registers Excel could not be generated: {}"
+                         .format(_fac_reg_xlsx_err))
+        if _fac_drug_rows:
+            st.markdown("#### 💊 Drug stock register only")
+            _fac_drug_title = "Drug Stock Register - {}".format(
+                _fac_scope_label)
+            _fac_dc1, _fac_dc2 = st.columns(2)
+            try:
+                with _fac_dc1:
+                    st.download_button(
+                        label="⬇️ Drug stock register (PDF)",
+                        data=_fac_drug_pdf(
+                            _fac_drug_rows, _fac_drug_title,
+                            _fac_today.isoformat()),
+                        file_name="drug_stock_register_{}.pdf"
+                        .format(_fac_today.isoformat()),
+                        mime="application/pdf", type="secondary",
+                        key="fac_drug_pdf",
+                        on_click=_fac_audit_registers("drug-pdf"))
+            except Exception as _fac_drug_pdf_err:
+                with _fac_dc1:
+                    st.error("Drug register PDF failed: {}"
+                             .format(_fac_drug_pdf_err))
+            try:
+                with _fac_dc2:
+                    st.download_button(
+                        label="⬇️ Drug stock register (Excel)",
+                        data=_fac_drug_excel(
+                            _fac_drug_rows, _fac_drug_title,
+                            _fac_today.isoformat()),
+                        file_name="drug_stock_register_{}.xlsx"
+                        .format(_fac_today.isoformat()),
+                        mime="application/vnd.openxmlformats-"
+                             "officedocument.spreadsheetml.sheet",
+                        type="secondary", key="fac_drug_xlsx",
+                        on_click=_fac_audit_registers(
+                            "drug-excel"))
+            except Exception as _fac_drug_xlsx_err:
+                with _fac_dc2:
+                    st.error("Drug register Excel failed: {}"
+                             .format(_fac_drug_xlsx_err))
     else:
         # --- Step 5: mapping health + Admin edit-in-place ---
         st.subheader("🗺️ Mapping Health")
