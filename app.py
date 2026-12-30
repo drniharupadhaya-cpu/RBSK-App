@@ -3439,15 +3439,29 @@ def _m2_best_source(sources):
 
 
 
-def _m2_present_share_rows(inst_records, category, cycle_window):
-    """External share list: ONLY physically Present children this
-    cycle. Record-based and source-not-recorded rows are excluded
-    so a school/Anganwadi never receives height/weight for a child
-    who was absent. Latest Present row per child wins."""
+def _m2_screened_share_rows(inst_records, category, cycle_window,
+                            strict_present=False):
+    """External share list for teacher/AWW.
+
+    Default ("screened"): Present + Screened (source not recorded).
+    Older rows were entered before Entry_Source existed; excluding
+    them made whole schools download as 0 present. Strict mode:
+    Present only. Record-based (School/AWW Record), Absent and
+    Previous Record are ALWAYS excluded, so height/weight of a
+    child entered from records for absence is never shared.
+    Best row per child: Present beats source-not-recorded, then
+    latest date wins."""
+    allowed = {M2_SOURCE_PRESENT}
+    if not strict_present:
+        allowed.add(M2_SOURCE_UNKNOWN)
+    rank = {M2_SOURCE_PRESENT: 2, M2_SOURCE_UNKNOWN: 1}
     best = {}
     for row in inst_records or []:
         row = list(row or [])
-        if len(row) < 9 or _m2_row_source(row, category) != M2_SOURCE_PRESENT:
+        if len(row) < 9:
+            continue
+        source = _m2_row_source(row, category)
+        if source not in allowed:
             continue
         rec_date = _m2_parse_date(row[0])
         if not rec_date or not _m2_in_cycle(rec_date, cycle_window):
@@ -3456,24 +3470,62 @@ def _m2_present_share_rows(inst_records, category, cycle_window):
         if not name:
             continue
         if "Anganwadi" in str(category):
-            item = {"Child Name": name, "Class/Age Group": str(row[14]).strip() if len(row)>14 else "",
-                    "Gender": str(row[4]).strip(), "Screening Date": rec_date.strftime("%d-%m-%Y"),
+            item = {"Child Name": name,
+                    "Class/Age Group": str(row[14]).strip() if len(row) > 14 else "",
+                    "Gender": str(row[4]).strip(),
+                    "Screening Date": rec_date.strftime("%d-%m-%Y"),
                     "Height (cm)": row[5], "Weight (kg)": row[6],
                     "MUAC (cm)": row[7], "Hb (g/dL)": row[8],
-                    "Finding": str(row[9]).strip() if len(row)>9 else ""}
+                    "Finding": str(row[9]).strip() if len(row) > 9 else ""}
         else:
-            item = {"Child Name": name, "Class/Age Group": str(row[12]).strip() if len(row)>12 else "",
-                    "Gender": str(row[4]).strip(), "Screening Date": rec_date.strftime("%d-%m-%Y"),
+            item = {"Child Name": name,
+                    "Class/Age Group": str(row[12]).strip() if len(row) > 12 else "",
+                    "Gender": str(row[4]).strip(),
+                    "Screening Date": rec_date.strftime("%d-%m-%Y"),
                     "Height (cm)": row[5], "Weight (kg)": row[6],
                     "MUAC (cm)": "", "Hb (g/dL)": row[7],
-                    "Finding": str(row[8]).strip() if len(row)>8 else ""}
-        if name not in best or rec_date >= best[name][0]:
-            best[name] = (rec_date, item)
+                    "Finding": str(row[8]).strip() if len(row) > 8 else ""}
+        key = (rank.get(source, 0), rec_date)
+        if name not in best or key >= best[name][0]:
+            best[name] = (key, item)
     rows = [v[1] for v in best.values()]
-    rows.sort(key=lambda r: (str(r["Class/Age Group"]), r["Child Name"].lower()))
+
+    def _cls(v):
+        m = _re.search(r"\d+", str(v))
+        return int(m.group()) if m else 999
+    rows.sort(key=lambda r: (_cls(r["Class/Age Group"]),
+                             str(r["Class/Age Group"]),
+                             r["Child Name"].lower()))
     for i, r in enumerate(rows, 1):
-        r2 = {"Sr": i}; r2.update(r); rows[i-1] = r2
+        r2 = {"Sr": i}; r2.update(r); rows[i - 1] = r2
     return rows
+
+
+def _m2_present_share_rows(inst_records, category, cycle_window):
+    """Strict Present-only share list (compatibility wrapper)."""
+    return _m2_screened_share_rows(inst_records, category, cycle_window,
+                                   strict_present=True)
+
+
+M2_SHARE_SCREENED_COLS = ["Sr", "Child Name", "Class/Age Group",
+                          "Gender", "Screening Date", "Height (cm)",
+                          "Weight (kg)", "MUAC (cm)", "Hb (g/dL)",
+                          "Finding"]
+M2_SHARE_PENDING_COLS = ["Sr", "Child Name", "Class/Age Group",
+                         "Gender", "Date of Birth", "Status"]
+
+
+def _m2_fmt_dob(value):
+    """DOB as dd-mm-yyyy; never leak a datetime time part."""
+    if isinstance(value, datetime.datetime):
+        return value.strftime("%d-%m-%Y")
+    if isinstance(value, datetime.date):
+        return value.strftime("%d-%m-%Y")
+    parsed = _m2_parse_date(value)
+    if parsed:
+        return parsed.strftime("%d-%m-%Y")
+    text = str(value or "").strip()
+    return text[:10] if " " in text else text
 
 
 def _m2_pending_revisit_rows(roster_rows):
@@ -3483,87 +3535,163 @@ def _m2_pending_revisit_rows(roster_rows):
     seen = set()
     for r in roster_rows or []:
         name = str(r.get("name", "")).strip()
-        key = (name.lower(), str(r.get("dob", "")).strip())
+        dob = _m2_fmt_dob(r.get("dob", ""))
+        key = (name.lower(), dob)
         if not name or key in seen:
             continue
         seen.add(key)
         rows.append({"Child Name": name,
                      "Class/Age Group": str(r.get("class", "")).strip(),
                      "Gender": str(r.get("gender", "")).strip(),
-                     "Date of Birth": str(r.get("dob", "")).strip(),
-                     "Status": "Pending - to be screened on revisit"})
+                     "Date of Birth": dob,
+                     "Status": "Pending - revisit"})
     def _cls(v):
-        import re
-        m = re.search(r"\d+", str(v))
+        m = _re.search(r"\d+", str(v))
         return int(m.group()) if m else 999
     rows.sort(key=lambda r: (_cls(r["Class/Age Group"]),
                              str(r["Class/Age Group"]),
                              r["Child Name"].lower()))
     for i, r in enumerate(rows, 1):
-        r2 = {"Sr": i}; r2.update(r); rows[i-1] = r2
+        r2 = {"Sr": i}; r2.update(r); rows[i - 1] = r2
     return rows
 
 
-def _m2_share_excel(title, subtitle, rows):
+def _m2_share_clean_text(value):
+    """Print-safe text: drop emoji/symbols core PDF fonts cannot
+    render (they showed as '?'), keep plain words."""
+    text = str(value if value is not None else "")
+    text = _re.sub(r"[^\x20-\x7E]", " ", text)
+    return _re.sub(r"\s+", " ", text).strip()
+
+
+def _m2_share_excel(title, subtitle, rows, cols=None):
     from openpyxl import Workbook
-    from openpyxl.styles import Font, Alignment
+    from openpyxl.styles import Font, Alignment, PatternFill
+    from openpyxl.utils import get_column_letter
+    cols = list(cols or (rows[0].keys() if rows
+                         else M2_SHARE_SCREENED_COLS))
     wb = Workbook(); ws = wb.active; ws.title = "List"
-    ws.append([title]); ws.append([subtitle]); ws.append([])
+    last = get_column_letter(len(cols))
+    ws.merge_cells("A1:{}1".format(last))
+    ws.merge_cells("A2:{}2".format(last))
+    ws["A1"] = _m2_share_clean_text(title)
+    ws["A2"] = _m2_share_clean_text(subtitle)
     ws["A1"].font = Font(bold=True, size=14)
     ws["A2"].font = Font(italic=True, size=10)
-    cols = list(rows[0].keys()) if rows else ["Sr", "Child Name"]
+    ws.append([])
     ws.append(cols)
     for c in ws[4]:
-        c.font = Font(bold=True)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="4472C4")
+        c.alignment = Alignment(horizontal="center", vertical="center",
+                                wrap_text=True)
+    ws.row_dimensions[4].height = 28
     for r in rows:
         ws.append([r.get(c, "") for c in cols])
-    for col in ws.columns:
-        ws.column_dimensions[col[0].column_letter].width = min(
-            42, max(12, max(len(str(c.value or "")) for c in col) + 2))
+    widths = {"Sr": 6, "Child Name": 44, "Class/Age Group": 14,
+              "Gender": 10, "Screening Date": 15, "Date of Birth": 14,
+              "Height (cm)": 12, "Weight (kg)": 12, "MUAC (cm)": 11,
+              "Hb (g/dL)": 11, "Finding": 30, "Status": 22}
+    for i, c in enumerate(cols, 1):
+        ws.column_dimensions[get_column_letter(i)].width = \
+            widths.get(c, 16)
+    for row in ws.iter_rows(min_row=5, max_row=4 + len(rows),
+                            max_col=len(cols)):
+        ws.row_dimensions[row[0].row].height = 30
+        for c in row:
+            c.alignment = Alignment(vertical="center", wrap_text=True,
+                                    horizontal="center" if c.column != 2
+                                    else "left")
     ws.freeze_panes = "A5"
-    ws.auto_filter.ref = "A4:{}{}".format(
-        ws.cell(row=4, column=len(cols)).column_letter, 4 + len(rows))
+    ws.auto_filter.ref = "A4:{}{}".format(last, 4 + len(rows))
     ws.sheet_properties.pageSetUpPr.fitToPage = True
-    ws.page_setup.orientation = "landscape"; ws.page_setup.fitToWidth = 1
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
     ws.print_title_rows = "1:4"
+    ws.oddFooter.center.text = "Page &P of &N"
     buf = BytesIO(); wb.save(buf); return buf.getvalue()
 
 
-def _m2_share_pdf(title, subtitle, rows):
+def _m2_share_pdf(title, subtitle, rows, cols=None):
     from fpdf import FPDF
-    cols = list(rows[0].keys()) if rows else ["Sr", "Child Name"]
-    pdf = FPDF(orientation="L", unit="mm", format="A4")
-    pdf.set_auto_page_break(True, margin=14)
-    def clean(v):
-        return str(v if v is not None else "").encode(
-            "latin-1", "replace").decode("latin-1")
-    def header():
-        pdf.set_font("helvetica", "B", 14); pdf.cell(0, 8, clean(title), new_x="LMARGIN", new_y="NEXT")
-        pdf.set_font("helvetica", "I", 9); pdf.cell(0, 6, clean(subtitle), new_x="LMARGIN", new_y="NEXT")
-        pdf.ln(2)
-        widths = []
-        usable = 277
-        weights = {"Sr": .35, "Child Name": 2.2, "Class/Age Group": 1,
-                   "Gender": .6, "Screening Date": 1, "Date of Birth": 1,
-                   "Finding": 2, "Status": 2}
-        total = sum(weights.get(c, .8) for c in cols)
-        widths = [usable * weights.get(c, .8) / total for c in cols]
-        pdf.set_font("helvetica", "B", 8)
-        for c, w in zip(cols, widths):
-            pdf.cell(w, 7, clean(c), border=1, align="C")
-        pdf.ln(); return widths
-    pdf.add_page(); widths = header()
-    pdf.set_font("helvetica", "", 8)
-    for r in rows:
-        if pdf.get_y() > 182:
-            pdf.add_page(); widths = header(); pdf.set_font("helvetica", "", 8)
-        for c, w in zip(cols, widths):
-            pdf.cell(w, 6, clean(r.get(c, ""))[:60], border=1)
-        pdf.ln()
-    pdf.ln(6); pdf.set_font("helvetica", "", 9)
-    pdf.cell(0, 6, "RBSK Team signature: ______________________    Date: ____________")
-    return bytes(pdf.output())
+    cols = list(cols or (rows[0].keys() if rows
+                         else M2_SHARE_SCREENED_COLS))
+    title = _m2_share_clean_text(title)
+    subtitle = _m2_share_clean_text(subtitle)
 
+    class _SharePDF(FPDF):
+        def footer(self):
+            self.set_y(-12)
+            self.set_font("helvetica", "I", 8)
+            self.cell(0, 6, "Page {} of {{nb}}".format(self.page_no()),
+                      align="C")
+    pdf = _SharePDF(orientation="L", unit="mm", format="A4")
+    pdf.set_auto_page_break(False)
+    pdf.set_margins(10, 10, 10)
+    usable = 277.0
+    weights = {"Sr": .32, "Child Name": 2.6, "Class/Age Group": .85,
+               "Gender": .62, "Screening Date": .95,
+               "Date of Birth": .95, "Height (cm)": .72,
+               "Weight (kg)": .72, "MUAC (cm)": .68,
+               "Hb (g/dL)": .68, "Finding": 1.7, "Status": 1.25}
+    total = sum(weights.get(c, .8) for c in cols)
+    widths = [usable * weights.get(c, .8) / total for c in cols]
+
+    def header():
+        pdf.set_font("helvetica", "B", 14)
+        pdf.multi_cell(0, 7, title, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_font("helvetica", "I", 9)
+        pdf.multi_cell(0, 5, subtitle, new_x="LMARGIN", new_y="NEXT")
+        pdf.ln(2)
+        pdf.set_font("helvetica", "B", 8)
+        pdf.set_fill_color(68, 114, 196)
+        pdf.set_text_color(255, 255, 255)
+        x, y = pdf.get_x(), pdf.get_y()
+        for c, w in zip(cols, widths):
+            pdf.set_xy(x, y)
+            pdf.multi_cell(w, 10, c, border=1, align="C", fill=True, max_line_height=4)
+            x += w
+        pdf.set_xy(10, y + 10)
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("helvetica", "", 8)
+
+    def row_height(values):
+        lines = 1
+        for v, w in zip(values, widths):
+            text = _m2_share_clean_text(v)
+            if not text:
+                continue
+            lines = max(lines, len(pdf.multi_cell(
+                w, 4.2, text, dry_run=True, output="LINES")))
+        return max(6.5, lines * 4.2 + 1.5)
+
+    pdf.add_page(); header()
+    if not rows:
+        pdf.set_font("helvetica", "I", 10)
+        pdf.cell(0, 8, "No children in this list for the selected "
+                       "option and cycle.")
+        pdf.ln(10)
+    for r in rows:
+        values = [r.get(c, "") for c in cols]
+        h = row_height(values)
+        if pdf.get_y() + h > 188:
+            pdf.add_page(); header()
+        x, y = 10, pdf.get_y()
+        for j, (v, w) in enumerate(zip(values, widths)):
+            pdf.set_xy(x, y)
+            pdf.multi_cell(w, h, _m2_share_clean_text(v), border=1,
+                           align="L" if j == 1 else "C",
+                           max_line_height=4.2)
+            x += w
+        pdf.set_xy(10, y + h)
+    if pdf.get_y() > 180:
+        pdf.add_page()
+    pdf.ln(6); pdf.set_font("helvetica", "", 9)
+    pdf.cell(0, 6, "RBSK Team signature: ______________________    "
+                   "Date: ____________")
+    return bytes(pdf.output())
 
 def _m2_age_group(dob_value, on_date=None):
     """Internal follow-up age band: 0-3 years / 3-6 years / 6+."""
@@ -9993,12 +10121,23 @@ elif menu == "2. Child Screening":
             sorted_actual_children = pending_list + done_list
 
 
-            # Share / revisit lists. External present-only list
-            # excludes record-based + source-not-recorded children;
-            # pending list is names only for next visit calling.
+            # Share / revisit lists. Screened list defaults to
+            # Present + source-not-recorded (older rows), with a
+            # strict Present-only option; record-based children
+            # are never shared. Pending list is names only.
             with st.expander("📤 Share list & pending revisit list"):
-                _present_rows = _m2_present_share_rows(
-                    inst_records, category, _cycle_window)
+                _share_mode = st.radio(
+                    "Share list includes",
+                    ["Screened children (Present + source not recorded)",
+                     "Strict Present only"],
+                    horizontal=True, key="m2_share_mode",
+                    help="Record-based children (entered from school/"
+                         "Anganwadi records while absent) are never "
+                         "included in either option.")
+                _strict_share = _share_mode.startswith("Strict")
+                _present_rows = _m2_screened_share_rows(
+                    inst_records, category, _cycle_window,
+                    strict_present=_strict_share)
                 _pending_roster = []
                 _name_col_share = ("Beneficiary Name" if category == "👶 Anganwadi" else "StudentName")
                 _dob_col_share = "DoB" if category == "👶 Anganwadi" else "DOB"
@@ -10019,37 +10158,55 @@ elif menu == "2. Child Screening":
                 _pending_rows = _m2_pending_revisit_rows(_pending_roster)
                 st.caption(
                     "Internal counts: Present {} · Record-based {} · "
-                    "Source not recorded {} · Pending {}. External "
-                    "share list includes Present children only; "
-                    "record-based/source-not-recorded are excluded."
+                    "Source not recorded {} · Pending {}. Share list "
+                    "now has {} children; record-based are always "
+                    "excluded."
                     .format(_counts["present"], _counts["record"],
-                            _counts["legacy_unknown"], _counts["pending"]))
-                _share_title = "{} - Children Screened (Present)".format(selected_inst)
-                _share_sub = "{} | {} | {} children present and screened".format(
-                    category, _cycle_window["label"], len(_present_rows))
+                            _counts["legacy_unknown"], _counts["pending"],
+                            len(_present_rows)))
+                _cat_label = ("Anganwadi" if "Anganwadi" in category
+                              else "Schools")
+                if _strict_share:
+                    _share_title = "{} - Children Screened (Present Only)".format(selected_inst)
+                    _share_file = "present_strict"
+                    _share_source = M2_SOURCE_PRESENT
+                else:
+                    _share_title = "{} - Children Screened".format(selected_inst)
+                    _share_file = "screened"
+                    _share_source = "Screened (Present + source not recorded)"
+                _share_sub = "{} | {} | {} children screened".format(
+                    _cat_label, _cycle_window["label"], len(_present_rows))
                 _pend_title = "{} - Pending Children for Revisit".format(selected_inst)
                 _pend_sub = "{} | {} | {} children pending - please call only these children".format(
-                    category, _cycle_window["label"], len(_pending_rows))
+                    _cat_label, _cycle_window["label"], len(_pending_rows))
                 _safe_inst = "".join(c if c.isalnum() else "_" for c in selected_inst)[:50]
                 c1, c2, c3, c4 = st.columns(4)
-                c1.download_button("⬇️ Present list PDF",
-                    data=_m2_share_pdf(_share_title, _share_sub, _present_rows),
-                    file_name="present_{}.pdf".format(_safe_inst),
+                c1.download_button("⬇️ Screened list PDF",
+                    data=_m2_share_pdf(_share_title, _share_sub,
+                                       _present_rows,
+                                       M2_SHARE_SCREENED_COLS),
+                    file_name="{}_{}.pdf".format(_share_file, _safe_inst),
                     mime="application/pdf", key="m2_present_pdf",
-                    on_click=lambda: _m2_audit("present_share_exported", category, selected_inst, today_string, count=len(_present_rows), outcome="exported", source=M2_SOURCE_PRESENT))
-                c2.download_button("⬇️ Present list Excel",
-                    data=_m2_share_excel(_share_title, _share_sub, _present_rows),
-                    file_name="present_{}.xlsx".format(_safe_inst),
+                    on_click=lambda: _m2_audit("present_share_exported", category, selected_inst, today_string, count=len(_present_rows), outcome="exported", source=_share_source))
+                c2.download_button("⬇️ Screened list Excel",
+                    data=_m2_share_excel(_share_title, _share_sub,
+                                         _present_rows,
+                                         M2_SHARE_SCREENED_COLS),
+                    file_name="{}_{}.xlsx".format(_share_file, _safe_inst),
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key="m2_present_xlsx",
-                    on_click=lambda: _m2_audit("present_share_exported", category, selected_inst, today_string, count=len(_present_rows), outcome="exported", source=M2_SOURCE_PRESENT))
+                    on_click=lambda: _m2_audit("present_share_exported", category, selected_inst, today_string, count=len(_present_rows), outcome="exported", source=_share_source))
                 c3.download_button("⬇️ Pending revisit PDF",
-                    data=_m2_share_pdf(_pend_title, _pend_sub, _pending_rows),
+                    data=_m2_share_pdf(_pend_title, _pend_sub,
+                                       _pending_rows,
+                                       M2_SHARE_PENDING_COLS),
                     file_name="pending_revisit_{}.pdf".format(_safe_inst),
                     mime="application/pdf", key="m2_pending_pdf",
                     on_click=lambda: _m2_audit("pending_revisit_exported", category, selected_inst, today_string, count=len(_pending_rows), outcome="exported"))
                 c4.download_button("⬇️ Pending revisit Excel",
-                    data=_m2_share_excel(_pend_title, _pend_sub, _pending_rows),
+                    data=_m2_share_excel(_pend_title, _pend_sub,
+                                         _pending_rows,
+                                         M2_SHARE_PENDING_COLS),
                     file_name="pending_revisit_{}.xlsx".format(_safe_inst),
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     key="m2_pending_xlsx",
