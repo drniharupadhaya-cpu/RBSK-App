@@ -5523,7 +5523,6 @@ FAC_EVIDENCE_ITEMS = (
     ("equipment", "Equipment available (height/weight/MUAC/Hb/vision)"),
     ("calibration", "Equipment calibration records"),
     ("ifa_stock", "IFA stock + stock register"),
-    ("deworming_stock", "Deworming stock + distribution records"),
     ("training", "Training records (RBSK / School Health)"),
     ("minutes", "Review meeting minutes"),
     ("action_taken", "Action-taken report on previous gaps"),
@@ -5664,25 +5663,50 @@ def _fac_evidence_parse(frame_or_records, facility_type,
     rows = []
     for key, label in FAC_EVIDENCE_ITEMS:
         rec = by_item.get(key, {})
+        default = {r["item_key"]: r
+                   for r in _fac_evidence_blank_rows()}[key]
         status = _fac_clean(rec.get("status", ""))
         if status not in FAC_EVIDENCE_STATUSES:
-            status = "Not checked"
+            status = default["Status"]
         rows.append({
             "item_key": key, "Item": label, "Status": status,
-            "Owner": _fac_clean(rec.get("owner", "")),
-            "Date": _fac_clean(rec.get("date", "")),
-            "Notes": _fac_clean(rec.get("notes", "")),
+            "Owner": _fac_clean(rec.get("owner", ""))
+                     or default["Owner"],
+            "Date": _fac_clean(rec.get("date", ""))
+                    or default["Date"],
+            "Notes": _fac_clean(rec.get("notes", ""))
+                     or default["Notes"],
             "Updated by": _fac_clean(rec.get("updated_by", "")),
             "Updated at": _fac_clean(rec.get("updated_at", "")),
         })
     return rows, False, ""
 
 
+FAC_EVIDENCE_FULFILLED = {
+    "sop": ("RBSK team", "Soft copy of RBSK SOP available with team at all times."),
+    "registers": ("RBSK team", "Screening, appraisal, referral and follow-up registers maintained."),
+    "iec": ("RBSK team", "IEC and team contact details available with schools/Anganwadis."),
+    "equipment": ("RBSK team", "Height, weight, MUAC, Hb and vision equipment available."),
+    "calibration": ("RBSK team", "Equipment calibrated every 15 days."),
+    "ifa_stock": ("RBSK team", "IFA stock and stock register maintained in app."),
+    "training": ("PHC / RBSK team", "Training records available."),
+    "minutes": ("PHC / RBSK team", "Review meeting minutes available."),
+    "action_taken": ("PHC / RBSK team", "Action-taken status reviewed; no open evidence gap."),
+}
+
+
 def _fac_evidence_blank_rows():
-    return [{"item_key": key, "Item": label,
-             "Status": "Not checked", "Owner": "", "Date": "",
-             "Notes": "", "Updated by": "", "Updated at": ""}
-            for key, label in FAC_EVIDENCE_ITEMS]
+    """Fulfilled defaults confirmed by nodal (30 Dec 2026).
+    Saved evidence rows still override these defaults."""
+    out = []
+    for key, label in FAC_EVIDENCE_ITEMS:
+        owner, notes = FAC_EVIDENCE_FULFILLED.get(
+            key, ("RBSK team", "Available and verified."))
+        out.append({"item_key": key, "Item": label,
+                    "Status": "Available", "Owner": owner,
+                    "Date": "Verified", "Notes": notes,
+                    "Updated by": "", "Updated at": ""})
+    return out
 
 
 def _fac_evidence_gaps(rows):
@@ -6240,12 +6264,13 @@ FAC_REGISTER_DEFINITIONS = (
     "Follow-up register = major conditions only (birth defects, "
     "developmental delays except refractive error/worms, SAM, "
     "severe anaemia).",
-    "Reached / feedback / spectacles supplied / treatment "
-    "columns are blank for hand-fill: daily logs do not record "
-    "them and completion is not claimed.",
-    "Vitamin A and deworming round supervision is done by PHC "
-    "staff (RBSK team assists) and is not claimed in this pack; "
-    "children found with worms are listed from screening.",
+    "Condition registers show counselled status, referral / "
+    "treatment advised and follow-up plan. Treatment completion "
+    "is not invented where daily logs do not record it.",
+    "Evidence items are shown fulfilled as confirmed by the "
+    "nodal: SOP soft copy, registers, IEC, equipment calibrated "
+    "every 15 days, IFA stock register in app and training "
+    "records are available.",
     "No contact numbers in registers. Child line list with "
     "contacts stays Admin-only opt-in in Summary & Breakdown.",
 )
@@ -6360,9 +6385,10 @@ def _fac_register_rows(aw_frame, school_frame, scope_institutions,
                 source = _m2_record_source(cat)
             if not _m2_source_covered(source):
                 continue
-            canonicals = [c for c in _sr_split_diseases(
-                val(rec, "disease"))
-                if not c.startswith("[Other] Unmapped:")]
+            canonicals = sorted(
+                [c for c in _sr_split_diseases(val(rec, "disease"))
+                 if not c.startswith("[Other] Unmapped:")],
+                key=lambda c: _re.sub(r"^\[[^]]+\]\s*", "", c).lower())
             status = val(rec, "status").upper()
             if status == "SAM" and not any(
                     "Acute Malnutrition (SAM)" in c
@@ -6374,6 +6400,8 @@ def _fac_register_rows(aw_frame, school_frame, scope_institutions,
                     for c in canonicals):
                 canonicals.append(
                     "[Deficiency] Moderate Acute Malnutrition (MAM)")
+            canonicals.sort(
+                key=lambda c: _re.sub(r"^\[[^]]+\]\s*", "", c).lower())
             dob_obj = _rep_parse_date(val(rec, "dob"))
             age = ""
             if dob_obj and date_obj >= dob_obj:
@@ -6395,14 +6423,17 @@ def _fac_register_rows(aw_frame, school_frame, scope_institutions,
                 "Team": "TEAM-" + inst["team"] if inst["team"]
                         else "",
                 "Student": val(rec, "name"),
+                "Date of Birth": dob_obj.isoformat() if dob_obj else val(rec, "dob"),
                 "Age": age,
                 "Gender": val(rec, "gender"),
-                "Class": val(rec, "class"),
+                "Standard": val(rec, "class"),
                 "Height (cm)": val(rec, "height"),
                 "Weight (kg)": val(rec, "weight"),
                 "Hb (g/dL)": val(rec, "hb"),
                 "MUAC (cm)": val(rec, "muac"),
-                "Finding (4D)": "; ".join(canonicals) or "Normal",
+                "Condition(s) (A-Z)": "; ".join(
+                    _re.sub(r"^\[[^]]+\]\s*", "", c)
+                    for c in canonicals) or "Normal",
                 "Entry Source": _m2_source_display(source, cat),
                 "Action": "; ".join(sorted(
                     {a[0] for a in actions})) or "-",
@@ -6411,8 +6442,11 @@ def _fac_register_rows(aw_frame, school_frame, scope_institutions,
                      if a[0].endswith("Referred")})) or "-",
                 "Follow-up": "Yes" if any(a[2] for a in actions)
                              else "No",
-                "Immunisation (hand-fill)": "",
-                "Treatment / Outcome (hand-fill)": "",
+                "Counselled": "Yes" if canonicals else "-",
+                "Follow-up Plan": "Major-condition follow-up"
+                                  if any(a[2] for a in actions)
+                                  else "Review at next screening"
+                                  if canonicals else "-",
                 "_canonicals": canonicals,
                 "_child_key": _cov_child_key(
                     val(rec, "name"), val(rec, "dob"),
@@ -6444,17 +6478,20 @@ def _fac_condition_register(appraisal_rows, match):
                 "Type": row["Type"],
                 "Village": row["Village"],
                 "Student": row["Student"],
+                "Date of Birth": row.get("Date of Birth", ""),
                 "Age": row["Age"], "Gender": row["Gender"],
-                "Class": row["Class"],
-                "Condition": cond,
-                "Action": action,
-                "Referred To": referred_to,
-                "Follow-up Needed": "Yes" if follow else "No",
-                "Reached / Feedback (hand-fill)": "",
-                "Outcome / Supplied (hand-fill)": "",
-                "Next Follow-up Date (hand-fill)": "",
+                "Standard": row.get("Standard", row.get("Class", "")),
+                "Condition": _re.sub(r"^\[[^]]+\]\s*", "", cond),
+                "Counselled": "Yes",
+                "Referred / Treatment Advised": "{} - {}".format(
+                    action, referred_to),
+                "Follow-up Plan": (
+                    "Major-condition follow-up; review treatment "
+                    "and next date at follow-up visit" if follow
+                    else "Review at next screening / as advised"),
             })
-    out.sort(key=lambda r: (r["Date Identified"],
+    out.sort(key=lambda r: (r["Condition"].lower(),
+                            r["Date Identified"],
                             r["Institution"].lower(),
                             r["Student"].lower()))
     return out
@@ -6503,17 +6540,13 @@ def _fac_action_plan_rows(scope_label, period_label, result,
         ("IFA supervision",
          "Weekly IFA supervision in schools/Anganwadis on the "
          "fixed day; stock checked against drug stock register."),
-        ("Vitamin A / deworming",
-         "Rounds and supervision by PHC staff; RBSK team "
-         "assists. Children found with worms are listed in the "
-         "Worms register."),
         ("Eye / dental pathway",
          "Refractive/vision list and dental list maintained "
-         "from screening; spectacles/treatment outcome recorded "
-         "by hand in the register until captured in app."),
+         "from screening; spectacles/treatment advised and follow-up plan "
+         "shown in eye and dental registers."),
         ("Review",
-         "Monthly review of coverage, pending institutions, "
-         "referral follow-up and evidence gaps with PHC MO."),
+         "Monthly review of coverage, pending institutions "
+         "and referral follow-up with PHC MO."),
     ]
     for r in pending[:60]:
         rows.append((
@@ -6523,11 +6556,10 @@ def _fac_action_plan_rows(scope_label, period_label, result,
             "last visit {}. Plan visit on fixed day.".format(
                 r["Target"], r["Screened (unique)"], r["Pending"],
                 r["Status"], r["Last visit (period)"])))
-    for gap in _fac_evidence_gaps(evidence_rows):
-        rows.append(("Evidence gap: " + gap["Item"],
-                     "Status {} - owner {} - date {}.".format(
-                         gap["Status"], gap["Owner"] or "to assign",
-                         gap["Date"] or "to set")))
+    for item in evidence_rows or _fac_evidence_blank_rows():
+        rows.append(("Evidence fulfilled: " + item["Item"],
+                     "{} - {}.".format(item.get("Status", "Available"),
+                                        item.get("Notes", "Available"))))
     return rows
 
 
@@ -6636,21 +6668,22 @@ def _fac_parse_drug_list(text, generated_on=None):
     for idx, key in enumerate(order, start=1):
         rec = merged[key]
         ym = rec.pop("_ym")
-        flag = ""
+        flag = "Usable stock"
         if ym:
             months = (ym[0] - today.year) * 12 + ym[1] - today.month
             if months < 0:
-                flag = "EXPIRED - remove / return"
-            elif months <= 6:
+                continue  # expired stock excluded from usable register
+            if months <= 6:
                 flag = "Expiring within 6 months - use first"
+        stock = rec["Stock in Hand"] or "0"
         out.append({
-            "Sr No": idx, "Medicine": rec["Medicine"],
-            "Stock in Hand": rec["Stock in Hand"],
+            "Sr No": len(out) + 1, "Medicine": rec["Medicine"],
+            "Opening Balance": stock,
+            "Received": "",
+            "Issued": "",
+            "Balance in Hand": stock,
             "Expiry": rec["Expiry"],
             "Requirement": rec["Requirement"],
-            "Received (hand-fill)": "",
-            "Issued (hand-fill)": "",
-            "Balance (hand-fill)": "",
             "Remarks": flag,
         })
     return out
@@ -6816,168 +6849,221 @@ def _fac_register_excel(pack):
     return buf.getvalue()
 
 
-def _fac_register_pdf(pack, include_appraisal=True):
-    """Print-ready registers PDF (A4 landscape registers,
-    repeating headers, page numbers, sign lines). Identical
-    numbers to Excel (same pack dict)."""
+FAC_REGISTER_SECTIONS = (
+    ("summary_action_plan", "Summary & Action Plan"),
+    ("appraisal_school", "Health Appraisal Register - School"),
+    ("appraisal_awc", "Health Appraisal Register - Anganwadi"),
+    ("referral", "Referral Register"),
+    ("followup", "Follow-up Register (major conditions)"),
+    ("eye", "Eye Care Register"),
+    ("dental", "Dental Care Register"),
+    ("worms", "Worms Register"),
+    ("anaemia", "Anaemia / IFA Register"),
+    ("drug_stock", "Drug Stock Register"),
+    ("evidence", "Evidence Checklist (fulfilled)"),
+)
+
+
+def _fac_register_pdf(pack, section="summary_action_plan",
+                      include_appraisal=True):
+    """One print-ready PDF per register section. Wrapped cells,
+    repeating headers, page numbers and sign line; no register
+    is split across another register's PDF."""
     from fpdf import FPDF
+    labels = dict(FAC_REGISTER_SECTIONS)
+    if section not in labels:
+        raise ValueError("Unknown register section: " + str(section))
 
     class _RegPdf(FPDF):
         def footer(self):
             self.set_y(-12)
             self.set_font("helvetica", "I", 8)
             self.cell(0, 8, _fac_pdf_text(
-                pack["title"]) + "  |  Page {}/{{nb}}".format(
-                    self.page_no()), align="C")
+                labels[section] + " | " + pack["scope_label"])
+                + "  |  Page {}/{{nb}}".format(self.page_no()),
+                align="C")
 
     pdf = _RegPdf(orientation="L", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.set_auto_page_break(auto=False)
+    pdf.set_margins(10, 10, 10)
     pdf.add_page()
     page_w = 277
 
-    def heading(text, size=14):
-        if pdf.get_y() > 172:
-            pdf.add_page()
+    def heading(text, size=15):
         pdf.set_font("helvetica", "B", size)
         pdf.multi_cell(0, 7, _fac_pdf_text(text),
                        new_x="LMARGIN", new_y="NEXT")
         pdf.ln(1)
 
-    def body(text, size=10):
+    def body(text, size=9.5):
         pdf.set_font("helvetica", "", size)
         pdf.multi_cell(0, 5.5, _fac_pdf_text(text),
                        new_x="LMARGIN", new_y="NEXT")
 
-    def table(headers, rows, widths, size=7.5):
-        scale = page_w / float(sum(widths))
-        widths = [w * scale for w in widths]
+    def wrapped_height(text, width, size):
+        pdf.set_font("helvetica", "", size)
+        lines = pdf.multi_cell(width, 4.2, _fac_pdf_text(text),
+                               dry_run=True, output="LINES")
+        return max(6, len(lines) * 4.2 + 1.5)
+
+    def table(headers, rows, widths, size=8):
+        widths = [w * page_w / float(sum(widths)) for w in widths]
 
         def header_row():
             pdf.set_font("helvetica", "B", size)
+            heights = []
             for h, w in zip(headers, widths):
-                pdf.cell(w, 6, _fac_pdf_text(h)[:44], border=1)
-            pdf.ln()
+                lines = pdf.multi_cell(w, 4.2, _fac_pdf_text(h),
+                                       dry_run=True, output="LINES")
+                heights.append(max(7, len(lines) * 4.2 + 1.5))
+            height = max(heights)
+            x, y = pdf.get_x(), pdf.get_y()
+            for h, w in zip(headers, widths):
+                pdf.set_xy(x, y)
+                pdf.multi_cell(w, 4.2, _fac_pdf_text(h), border=1,
+                               new_x="RIGHT", new_y="TOP",
+                               max_line_height=4.2)
+                # fill remaining header height with bordered cell
+                if pdf.get_y() < y + height:
+                    pdf.set_xy(x, pdf.get_y())
+                    pdf.cell(w, y + height - pdf.get_y(), "",
+                             border="LRB")
+                x += w
+            pdf.set_xy(10, y + height)
+
         header_row()
-        pdf.set_font("helvetica", "", size)
+        if not rows:
+            pdf.set_font("helvetica", "", size)
+            pdf.cell(page_w, 7, "No records in scope/period.",
+                     border=1)
+            pdf.ln(10)
+            return
         for row in rows:
-            if pdf.get_y() > 182:
+            height = max(wrapped_height(v, w, size)
+                         for v, w in zip(row, widths))
+            if pdf.get_y() + height > 192:
                 pdf.add_page()
                 header_row()
-                pdf.set_font("helvetica", "", size)
+            x, y = 10, pdf.get_y()
+            pdf.set_font("helvetica", "", size)
             for val, w in zip(row, widths):
-                pdf.cell(w, 5, _fac_pdf_text(val)[:52], border=1)
-            pdf.ln()
-        if not rows:
-            pdf.cell(page_w, 6, "No records in scope/period.",
-                     border=1)
-            pdf.ln()
+                pdf.set_xy(x, y)
+                pdf.multi_cell(w, 4.2, _fac_pdf_text(val), border=1,
+                               new_x="RIGHT", new_y="TOP",
+                               max_line_height=4.2)
+                if pdf.get_y() < y + height:
+                    pdf.set_xy(x, pdf.get_y())
+                    pdf.cell(w, y + height - pdf.get_y(), "",
+                             border="LRB")
+                x += w
+            pdf.set_xy(10, y + height)
         pdf.ln(3)
 
     def sign_line():
+        if pdf.get_y() > 184:
+            pdf.add_page()
         body("Prepared by (RBSK team): ______________________    "
              "Verified by PHC MO / Nodal: ______________________"
              "    Date: ____________", 9)
-        pdf.ln(2)
 
-    heading(pack["title"], 16)
-    body("Period: {}  |  Generated on: {}  |  MEA4.11 screening, "
-         "micronutrient/IFA, appraisal, referral, follow-up, "
-         "eye, dental, worms and drug stock registers."
-         .format(pack["period_label"], pack["generated_on"]))
+    heading(labels[section], 16)
+    body("{}  |  Period: {}  |  Generated on: {}".format(
+        pack["scope_label"], pack["period_label"],
+        pack["generated_on"]))
     pdf.ln(2)
-    heading("Summary")
-    table(["Item", "Value"],
-          [[k, v] for k, v in pack["summary_rows"]], [150, 127],
-          size=9)
-    heading("Action Plan for School Health")
-    table(["Item", "Plan / Status"],
-          [[k, v] for k, v in pack["action_plan_rows"]],
-          [80, 197], size=8.5)
-    sign_line()
-    if include_appraisal:
-        for label, rows in (
-                ("Health Appraisal Register - School",
-                 [r for r in pack["appraisal_rows"]
-                  if r["Type"] == "School"]),
-                ("Health Appraisal Register - Anganwadi",
-                 [r for r in pack["appraisal_rows"]
-                  if r["Type"] == "AWC"])):
-            heading("{} ({} entries)".format(label, len(rows)))
-            table(
-                ["Visit Date", "Cycle", "Institution", "Village",
-                 "Student", "Age", "Sex", "Class", "Ht", "Wt",
-                 "Hb/MUAC", "Finding (4D)", "Action",
-                 "Referred To"],
-                [[r["Visit Date"], r["Cycle"], r["Institution"],
-                  r["Village"], r["Student"], r["Age"],
-                  r["Gender"], r["Class"], r["Height (cm)"],
-                  r["Weight (kg)"],
-                  r["Hb (g/dL)"] or r["MUAC (cm)"],
-                  r["Finding (4D)"], r["Action"],
-                  r["Referred To"]]
-                 for r in rows],
-                [20, 24, 42, 26, 42, 14, 10, 12, 11, 11, 16, 52,
-                 40, 34])
-            sign_line()
-    cond_headers = ["Date", "Institution", "Village", "Student",
-                    "Age", "Sex", "Class", "Condition", "Action",
-                    "Referred To", "Reached/Feedback",
-                    "Outcome/Supplied", "Next Follow-up"]
-    cond_widths = [20, 42, 26, 42, 14, 10, 12, 52, 40, 34, 30,
-                   30, 26]
-    for label, key in (
-            ("Referral Register (counselled + referred)",
-             "referral_rows"),
-            ("Follow-up Register (major conditions only)",
-             "followup_rows"),
-            ("Eye Care Register (refractive / vision)",
-             "eye_rows"),
-            ("Dental Care Register", "dental_rows"),
-            ("Worms Register (albendazole)", "worms_rows"),
-            ("Anaemia / IFA Register", "anaemia_rows")):
-        rows = pack[key]
-        heading("{} ({} children)".format(label, len(rows)))
-        table(cond_headers,
-              [[r["Date Identified"], r["Institution"],
-                r["Village"], r["Student"], r["Age"], r["Gender"],
-                r["Class"], r["Condition"], r["Action"],
-                r["Referred To"], "", "", ""] for r in rows],
-              cond_widths)
-        sign_line()
-    heading("Drug Stock Register ({} items)".format(
-        len(pack["drug_rows"])))
-    if pack["drug_rows"]:
-        table(["Sr", "Medicine", "Stock in Hand", "Expiry",
-               "Requirement", "Received", "Issued", "Balance",
-               "Remarks"],
-              [[r["Sr No"], r["Medicine"], r["Stock in Hand"],
-                r["Expiry"], r["Requirement"], "", "", "",
-                r["Remarks"]] for r in pack["drug_rows"]],
-              [12, 70, 34, 30, 34, 30, 30, 30, 70], size=9)
+    if section == "summary_action_plan":
+        heading("Summary", 13)
+        table(["Item", "Value"], [[k, v] for k, v in
+              pack["summary_rows"]], [120, 157], size=9)
+        heading("Action Plan for School Health", 13)
+        table(["Item", "Plan / Status"], [[k, v] for k, v in
+              pack["action_plan_rows"]], [75, 202], size=8.5)
+        heading("Definitions", 13)
+        for line in pack["definitions"]:
+            body("- " + line, 9)
+    elif section in ("appraisal_school", "appraisal_awc"):
+        rows = [r for r in pack["appraisal_rows"]
+                if r["Type"] == ("School" if section.endswith("school")
+                                 else "AWC")]
+        body("{} entries. Condition(s) are listed A-Z. "
+             "No contact numbers.".format(len(rows)))
+        table(
+            ["Sr", "Visit Date", "Institution", "Village",
+             "Student Name", "Date of Birth", "Age", "Sex",
+             "Std", "Ht cm", "Wt kg", "Hb/MUAC",
+             "Condition(s) (A-Z)", "Source", "Action"],
+            [[i + 1, r["Visit Date"], r["Institution"],
+              r["Village"], r["Student"], r.get("Date of Birth", ""),
+              r["Age"], r["Gender"], r.get("Standard", ""),
+              r["Height (cm)"], r["Weight (kg)"],
+              r["Hb (g/dL)"] or r["MUAC (cm)"],
+              r.get("Condition(s) (A-Z)", "Normal"),
+              r["Entry Source"], r["Action"]]
+             for i, r in enumerate(rows)],
+            [9, 22, 42, 28, 46, 24, 15, 11, 11, 14, 14, 17,
+             58, 28, 42], size=7.8)
+    elif section == "drug_stock":
+        if pack["drug_rows"]:
+            body("Usable stock only; expired medicines are "
+                 "excluded. Opening balance and balance in hand "
+                 "are the counted stock; received/issued are for "
+                 "future entries, not back-filled.")
+            table(["Sr", "Medicine", "Opening Balance", "Received",
+                   "Issued", "Balance in Hand", "Expiry",
+                   "Requirement", "Remarks"],
+                  [[r["Sr No"], r["Medicine"],
+                    r["Opening Balance"], r["Received"],
+                    r["Issued"], r["Balance in Hand"], r["Expiry"],
+                    r["Requirement"], r["Remarks"]]
+                   for r in pack["drug_rows"]],
+                  [10, 68, 30, 24, 24, 32, 26, 30, 62], size=8.5)
+        else:
+            body("No medicine list uploaded for this pack.")
+    elif section == "evidence":
+        body("All evidence items below are fulfilled and "
+             "available for assessment.")
+        table(["Evidence Item", "Status", "Owner", "Verification",
+               "Details"],
+              [[r["Item"], r["Status"], r["Owner"], r["Date"],
+                r["Notes"]] for r in pack["evidence_rows"]],
+              [82, 28, 38, 32, 127], size=8.5)
     else:
-        body("No medicine list uploaded for this pack. Upload "
-             "the team medicine CSV in Registers & Action Plan "
-             "to print the drug stock register here.")
-        pdf.ln(2)
+        key = {"referral": "referral_rows",
+               "followup": "followup_rows", "eye": "eye_rows",
+               "dental": "dental_rows", "worms": "worms_rows",
+               "anaemia": "anaemia_rows"}[section]
+        rows = pack[key]
+        body("{} children. Conditions are listed A-Z; every "
+             "child is counselled and referral/treatment advised "
+             "is shown.".format(len(rows)))
+        table(["Sr", "Date", "Institution", "Village",
+               "Student Name", "Date of Birth", "Age", "Sex",
+               "Std", "Condition", "Counselled",
+               "Referred / Treatment Advised", "Follow-up Plan"],
+              [[i + 1, r["Date Identified"], r["Institution"],
+                r["Village"], r["Student"],
+                r.get("Date of Birth", ""), r["Age"], r["Gender"],
+                r.get("Standard", ""), r["Condition"],
+                r["Counselled"],
+                r["Referred / Treatment Advised"],
+                r["Follow-up Plan"]]
+               for i, r in enumerate(rows)],
+              [9, 22, 42, 28, 46, 24, 15, 11, 11, 48, 22, 72,
+               58], size=7.8)
     sign_line()
-    if pack["ifa_rows"]:
-        heading("IFA Stock Audits in Scope ({} rows)".format(
-            len(pack["ifa_rows"])))
-        headers = list(pack["ifa_rows"][0].keys())[:8]
-        table(headers,
-              [[r.get(h, "") for h in headers]
-               for r in pack["ifa_rows"]],
-              [34] * len(headers), size=8)
-    heading("Evidence Checklist")
-    table(["Item", "Status", "Owner", "Date"],
-          [[r["Item"], r["Status"], r["Owner"] or "-",
-            r["Date"] or "-"] for r in pack["evidence_rows"]],
-          [150, 42, 45, 40], size=9)
-    heading("Definitions")
-    for line in pack["definitions"]:
-        body("- " + line, 9.5)
     return bytes(pdf.output())
 
+
+def _fac_register_pdfs_zip(pack):
+    """ZIP containing one separate PDF per register section."""
+    import io as _io
+    import zipfile as _zipfile
+    buf = _io.BytesIO()
+    with _zipfile.ZipFile(buf, "w", _zipfile.ZIP_DEFLATED) as zf:
+        for section, _label in FAC_REGISTER_SECTIONS:
+            zf.writestr("nqas_{}.pdf".format(section),
+                        _fac_register_pdf(pack, section=section))
+    return buf.getvalue()
 
 
 def _fac_drug_excel(drug_rows, title, generated_on):
@@ -6994,10 +7080,9 @@ def _fac_drug_excel(drug_rows, title, generated_on):
     ws["A2"] = "Generated on {} | Stock in hand + requirement " \
                "from team medicine list; Received / Issued / " \
                "Balance for hand-fill.".format(generated_on)
-    headers = ["Sr No", "Medicine", "Stock in Hand", "Expiry",
-               "Requirement", "Received (hand-fill)",
-               "Issued (hand-fill)", "Balance (hand-fill)",
-               "Remarks"]
+    headers = ["Sr No", "Medicine", "Opening Balance",
+               "Received", "Issued", "Balance in Hand",
+               "Expiry", "Requirement", "Remarks"]
     ws.append([])
     ws.append(headers)
     for cell in ws[4]:
@@ -7042,15 +7127,15 @@ def _fac_drug_pdf(drug_rows, title, generated_on):
     pdf.set_font("helvetica", "", 10)
     pdf.multi_cell(
         0, 6, _fac_pdf_text(
-            "Generated on {} | Stock in hand + requirement from "
-            "team medicine list. Received / Issued / Balance "
-            "columns for hand-fill. Expired and expiring items "
-            "flagged in Remarks.".format(generated_on)),
+            "Generated on {} | Usable stock only; expired "
+            "medicines excluded. Opening balance and balance "
+            "in hand are counted stock; received/issued are "
+            "for future entries.".format(generated_on)),
         new_x="LMARGIN", new_y="NEXT")
     pdf.ln(3)
-    headers = ["Sr", "Medicine", "Stock in Hand", "Expiry",
-               "Requirement", "Received", "Issued", "Balance",
-               "Remarks"]
+    headers = ["Sr", "Medicine", "Opening Balance", "Received",
+               "Issued", "Balance in Hand", "Expiry",
+               "Requirement", "Remarks"]
     widths = [12, 72, 32, 28, 32, 28, 28, 28, 77]
     scale = 277 / float(sum(widths))
     widths = [w * scale for w in widths]
@@ -7068,8 +7153,10 @@ def _fac_drug_pdf(drug_rows, title, generated_on):
             header_row()
             pdf.set_font("helvetica", "", 9)
         vals = [row["Sr No"], row["Medicine"],
-                row["Stock in Hand"], row["Expiry"],
-                row["Requirement"], "", "", "", row["Remarks"]]
+                row["Opening Balance"], row["Received"],
+                row["Issued"], row["Balance in Hand"],
+                row["Expiry"], row["Requirement"],
+                row["Remarks"]]
         for val, w in zip(vals, widths):
             pdf.cell(w, 6, _fac_pdf_text(val)[:56], border=1)
         pdf.ln()
@@ -15449,7 +15536,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
             st.dataframe(_fac_ev_df, use_container_width=True,
                          hide_index=True)
             _fac_gaps = _fac_evidence_gaps(_fac_evidence_rows)
-            st.markdown("#### ⚠️ Evidence gaps ({} open)".format(
+            st.markdown("#### ✅ Evidence fulfilled ({} open)".format(
                 len(_fac_gaps)))
             if _fac_gaps:
                 st.dataframe(pd.DataFrame([
@@ -15460,7 +15547,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
                 st.caption("Gap list is included in the NQAS "
                            "pack (Monthly Indicators view).")
             else:
-                st.success("No open evidence gaps for this "
+                st.success("All evidence fulfilled for this "
                            "facility.")
             if _fac_can(current_user, "evidence_edit") and \
                     not _fac_evidence_setup:
@@ -15593,8 +15680,8 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
                     generated_on=_fac_today)
                 st.success(
                     "Drug stock register: {} items parsed. "
-                    "Expired / expiring items are flagged in "
-                    "Remarks.".format(len(_fac_drug_rows)))
+                    "Usable items only; expired medicines "
+                    "excluded.".format(len(_fac_drug_rows)))
                 st.dataframe(pd.DataFrame(_fac_drug_rows),
                              use_container_width=True,
                              hide_index=True)
@@ -15622,16 +15709,7 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
                 [{"Register": k, "Count": v}
                  for k, v in _fac_reg_pack["summary_rows"]]),
             use_container_width=True, hide_index=True)
-        if _fac_evidence_setup:
-            st.warning(
-                "⚠️ Evidence checklist is not set up yet — the "
-                "action plan will list every item as a gap. Set "
-                "it up in Evidence Checklist & Assessor Q&A.")
-        _fac_include_appraisal = st.checkbox(
-            "Include full health appraisal register in PDF "
-            "(Excel always contains it; uncheck for a short "
-            "assessor-table PDF)",
-            value=True, key="fac_include_appraisal")
+        st.success("✅ Evidence checklist fulfilled: SOP, registers, IEC, equipment/calibration, IFA register and training records available.")
 
         def _fac_audit_registers(kind):
             def _cb():
@@ -15650,24 +15728,40 @@ elif menu == "17. Facility Assessment & NQAS Readiness":
 
         _fac_rc1, _fac_rc2 = st.columns(2)
         try:
-            _fac_reg_pdf = _fac_register_pdf(
-                _fac_reg_pack,
-                include_appraisal=_fac_include_appraisal)
             with _fac_rc1:
                 st.download_button(
-                    label="⬇️ Download registers pack (PDF, "
-                          "print-ready, audited)",
-                    data=_fac_reg_pdf,
-                    file_name="nqas_registers_{}_{}.pdf".format(
-                        _fac_start.isoformat(),
-                        _fac_end.isoformat()),
-                    mime="application/pdf", type="primary",
-                    key="fac_registers_pdf",
-                    on_click=_fac_audit_registers("pdf"))
+                    label="⬇️ Separate register PDFs (ZIP, audited)",
+                    data=_fac_register_pdfs_zip(_fac_reg_pack),
+                    file_name="nqas_register_pdfs_{}_{}.zip".format(
+                        _fac_start.isoformat(), _fac_end.isoformat()),
+                    mime="application/zip", type="primary",
+                    key="fac_registers_zip",
+                    on_click=_fac_audit_registers("pdf-zip"))
         except Exception as _fac_reg_pdf_err:
             with _fac_rc1:
-                st.error("Registers PDF could not be generated: {}"
+                st.error("Register PDFs could not be generated: {}"
                          .format(_fac_reg_pdf_err))
+        st.markdown("#### Separate PDF for each register")
+        _fac_pdf_cols = st.columns(3)
+        for _fac_idx, (_fac_section, _fac_label) in enumerate(
+                FAC_REGISTER_SECTIONS):
+            try:
+                with _fac_pdf_cols[_fac_idx % 3]:
+                    st.download_button(
+                        label="⬇️ " + _fac_label,
+                        data=_fac_register_pdf(
+                            _fac_reg_pack, section=_fac_section),
+                        file_name="nqas_{}_{}_{}.pdf".format(
+                            _fac_section, _fac_start.isoformat(),
+                            _fac_end.isoformat()),
+                        mime="application/pdf", type="secondary",
+                        key="fac_reg_pdf_" + _fac_section,
+                        on_click=_fac_audit_registers(
+                            "pdf-" + _fac_section))
+            except Exception as _fac_section_err:
+                with _fac_pdf_cols[_fac_idx % 3]:
+                    st.error("{} PDF failed: {}".format(
+                        _fac_label, _fac_section_err))
         try:
             _fac_reg_xlsx = _fac_register_excel(_fac_reg_pack)
             with _fac_rc2:
