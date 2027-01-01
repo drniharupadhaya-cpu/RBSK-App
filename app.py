@@ -5599,7 +5599,7 @@ def _techo_backlog(records, today=None):
 
 
 def _techo_queue_row(rec):
-    """One school record -> make_queues.py queue CSV row.
+    """One school/Anganwadi record -> queue CSV row.
     Integer height (decimal rejected live), Hb 0 = not done,
     refractive vision 6/9, easy conditions never referred."""
     conditions = rec.get("conditions") or []
@@ -5618,7 +5618,7 @@ def _techo_queue_row(rec):
     dob_obj = rec.get("dob_obj")
     date_obj = rec.get("date_obj")
     return {
-        "institution_type": "School",
+        "institution_type": rec.get("category", "School"),
         "institution_name": rec.get("institution", ""),
         "class_section": rec.get("class", ""),
         "child_name": rec.get("name", ""),
@@ -5629,7 +5629,7 @@ def _techo_queue_row(rec):
         "service_date": date_obj.isoformat() if date_obj else "",
         "weight_kg": rec.get("weight", ""),
         "height_cm": height,
-        "muac_cm": "", "oedema": "", "hb_g_dl": hb,
+        "muac_cm": rec.get("muac", ""), "oedema": "", "hb_g_dl": hb,
         "vision_left": "6/9" if refractive else "6/6",
         "vision_right": "6/6", "spectacles": "No",
         "conditions": "; ".join(conditions),
@@ -5644,12 +5644,12 @@ def _techo_queue_row(rec):
 
 
 def _techo_queue_rows(records, institution, start=None, end=None,
-                      only_pending=True):
-    """School queue rows for one institution + date window.
+                      only_pending=True, category="School"):
+    """Queue rows for one institution + date window.
     Absent/Previous never queued (covered sources only)."""
     rows = []
     for rec in records:
-        if rec.get("category") != "School":
+        if rec.get("category") != category:
             continue
         if _techo_norm(rec.get("institution")) != \
                 _techo_norm(institution):
@@ -18639,20 +18639,27 @@ elif menu == TECHO_MENU:
             hide_index=True, use_container_width=True)
 
     elif _techo_view == "🧾 Queue Builder":
-        st.info("School queue CSV in exact techo-automation "
-                "format. Download, drop into queues\\ on the PC, "
-                "run techo.bat school pilot/batch. Anganwadi "
-                "needs no queue - automation walks the TECHO "
-                "centre list itself.")
+        st.info("Queue CSV in exact techo-automation format. "
+                "School: download, drop into queues\\ on the PC, "
+                "run techo.bat school pilot/batch. Anganwadi: "
+                "download centre queue, put it with the TECHO "
+                "children-list Excel in inbox\\, build matched "
+                "queue in techo.bat - matched children get real "
+                "screened values, rest fallback increment.")
+        _q_category = st.radio(
+            "Category:", ["School", "Anganwadi"],
+            horizontal=True, key="techo_queue_category")
         _pending_schools = sorted({
             r["institution"] for r in _techo_records_all
-            if r["category"] == "School" and _techo_is_pending(r)
-            and r["institution"]})
+            if r["category"] == _q_category
+            and _techo_is_pending(r) and r["institution"]})
         if not _pending_schools:
-            st.success("🎉 No school TECHO entry pending.")
+            st.success("🎉 No {} TECHO entry pending.".format(
+                _q_category.lower()))
         else:
-            _q_inst = st.selectbox("School:", _pending_schools,
-                                   key="techo_queue_inst")
+            _q_inst = st.selectbox(
+                "{}:".format(_q_category), _pending_schools,
+                key="techo_queue_inst")
             _q_mode = st.radio(
                 "Screening dates:",
                 ["All pending dates", "Single date",
@@ -18670,7 +18677,8 @@ elif menu == TECHO_MENU:
                 _q_end = _qc2.date_input(
                     "To:", key="techo_queue_to")
             _q_rows = _techo_queue_rows(
-                _techo_records_all, _q_inst, _q_start, _q_end)
+                _techo_records_all, _q_inst, _q_start, _q_end,
+                category=_q_category)
             _q_counts = {"normal": 0, "easy": 0, "manual": 0}
             for _r in _q_rows:
                 _conds = [c for c in _r["conditions"].split("; ")
@@ -18696,7 +18704,7 @@ elif menu == TECHO_MENU:
                     _q_rows, columns=TECHO_QUEUE_FIELDS).to_csv(
                     index=False).encode("utf-8")
                 st.download_button(
-                    "⬇️ Download queue (all classes)",
+                    "⬇️ Download queue (all)",
                     data=_q_all_csv,
                     file_name="queue_{}_{}_all.csv".format(
                         _q_slug, _q_day_label),
@@ -18705,7 +18713,8 @@ elif menu == TECHO_MENU:
                     args=("techo_queue_downloaded", len(_q_rows),
                           "queue_all", _q_inst))
                 _q_classes = sorted({
-                    r["class_section"] for r in _q_rows})
+                    r["class_section"] for r in _q_rows}) \
+                    if _q_category == "School" else []
                 for _cls in _q_classes:
                     _cls_rows = [r for r in _q_rows
                                  if r["class_section"] == _cls]
