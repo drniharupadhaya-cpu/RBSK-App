@@ -3511,6 +3511,75 @@ M2_SHARE_SCREENED_COLS = ["Sr", "Child Name", "Class/Age Group",
                           "Finding"]
 M2_SHARE_PENDING_COLS = ["Sr", "Child Name", "Class/Age Group",
                          "Gender", "Date of Birth", "Status"]
+M2_TECHO_ENTRY_COLS = ["Sr", "Child Name", "Class/Age Group",
+                       "Date of Birth", "Gender", "Screening Date",
+                       "Height (cm)", "Weight (kg)", "MUAC (cm)",
+                       "Hb (g/dL)", "Finding", "Contact",
+                       "Techo ID", "Entry Source"]
+
+
+def _m2_techo_entry_rows(inst_records, category, cycle_window):
+    """Internal TECHO entry list for staff manual entry.
+
+    Full covered list: Present + School/AWW Record + source not
+    recorded. Absent and Previous Record excluded. This is NOT
+    the teacher share list: record-based values appear here, so
+    it must stay internal. Best row per child: Present beats
+    record-based beats source-not-recorded, then latest date."""
+    rank = {M2_SOURCE_PRESENT: 3, M2_SOURCE_AWW: 2,
+            M2_SOURCE_SCHOOL: 2, M2_SOURCE_UNKNOWN: 1}
+    best = {}
+    for row in inst_records or []:
+        row = list(row or [])
+        if len(row) < 9:
+            continue
+        source = _m2_row_source(row, category)
+        if not _m2_source_covered(source):
+            continue
+        rec_date = _m2_parse_date(row[0])
+        if not rec_date or not _m2_in_cycle(rec_date, cycle_window):
+            continue
+        name = str(row[2]).strip()
+        if not name:
+            continue
+        if "Anganwadi" in str(category):
+            item = {"Child Name": name,
+                    "Class/Age Group": str(row[14]).strip() if len(row) > 14 else "",
+                    "Date of Birth": _m2_fmt_dob(row[3]),
+                    "Gender": str(row[4]).strip(),
+                    "Screening Date": rec_date.strftime("%d-%m-%Y"),
+                    "Height (cm)": row[5], "Weight (kg)": row[6],
+                    "MUAC (cm)": row[7], "Hb (g/dL)": row[8],
+                    "Finding": str(row[9]).strip() if len(row) > 9 else "",
+                    "Contact": str(row[10]).strip() if len(row) > 10 else "",
+                    "Techo ID": str(row[11]).strip() if len(row) > 11 else "",
+                    "Entry Source": _m2_source_display(source, category)}
+        else:
+            item = {"Child Name": name,
+                    "Class/Age Group": str(row[12]).strip() if len(row) > 12 else "",
+                    "Date of Birth": _m2_fmt_dob(row[3]),
+                    "Gender": str(row[4]).strip(),
+                    "Screening Date": rec_date.strftime("%d-%m-%Y"),
+                    "Height (cm)": row[5], "Weight (kg)": row[6],
+                    "MUAC (cm)": "", "Hb (g/dL)": row[7],
+                    "Finding": str(row[8]).strip() if len(row) > 8 else "",
+                    "Contact": str(row[9]).strip() if len(row) > 9 else "",
+                    "Techo ID": "",
+                    "Entry Source": _m2_source_display(source, category)}
+        key = (rank.get(source, 0), rec_date)
+        if name not in best or key >= best[name][0]:
+            best[name] = (key, item)
+    rows = [v[1] for v in best.values()]
+
+    def _cls(v):
+        m = _re.search(r"\d+", str(v))
+        return int(m.group()) if m else 999
+    rows.sort(key=lambda r: (_cls(r["Class/Age Group"]),
+                             str(r["Class/Age Group"]),
+                             r["Child Name"].lower()))
+    for i, r in enumerate(rows, 1):
+        r2 = {"Sr": i}; r2.update(r); rows[i - 1] = r2
+    return rows
 
 
 def _m2_fmt_dob(value):
@@ -13179,6 +13248,34 @@ elif menu == "2. Child Screening":
                     key="m2_pending_xlsx",
                     on_click=lambda: _m2_audit("pending_revisit_exported", category, selected_inst, today_string, count=len(_pending_rows), outcome="exported"))
                 st.caption("Use pending list before bulk record entry if you plan to revisit; after bulk entry those children become covered and leave pending.")
+                _techo_rows = _m2_techo_entry_rows(
+                    inst_records, category, _cycle_window)
+                _techo_title = "{} - TECHO Entry List (Staff Only)".format(selected_inst)
+                _techo_sub = ("{} | {} | {} children covered - "
+                              "INTERNAL, do not share with teacher/AWW"
+                              .format(_cat_label, _cycle_window["label"],
+                                      len(_techo_rows)))
+                st.caption(
+                    "📋 TECHO entry list (staff only): {} covered "
+                    "children incl. record-based, for manual TECHO "
+                    "entry. Do not share with teacher/AWW."
+                    .format(len(_techo_rows)))
+                c5, c6 = st.columns(2)
+                c5.download_button("⬇️ TECHO entry list PDF",
+                    data=_m2_share_pdf(_techo_title, _techo_sub,
+                                       _techo_rows,
+                                       M2_TECHO_ENTRY_COLS),
+                    file_name="techo_entry_{}.pdf".format(_safe_inst),
+                    mime="application/pdf", key="m2_techo_pdf",
+                    on_click=lambda: _m2_audit("techo_entry_exported", category, selected_inst, today_string, count=len(_techo_rows), outcome="exported", source="TECHO entry list"))
+                c6.download_button("⬇️ TECHO entry list Excel",
+                    data=_m2_share_excel(_techo_title, _techo_sub,
+                                         _techo_rows,
+                                         M2_TECHO_ENTRY_COLS),
+                    file_name="techo_entry_{}.xlsx".format(_safe_inst),
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="m2_techo_xlsx",
+                    on_click=lambda: _m2_audit("techo_entry_exported", category, selected_inst, today_string, count=len(_techo_rows), outcome="exported", source="TECHO entry list"))
 
             # Bulk record-based screening for remaining children:
             # preview + select + confirm, one batch append,
