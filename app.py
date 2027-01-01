@@ -15302,6 +15302,7 @@ elif menu == "5. HBNC Newborn Visit":
         _queue = [{
             "Child": r.get("child_name", "") or
                      "B/o " + r.get("mother_name", ""),
+            "Techo ID": r.get("techo_id", ""),
             "Mother": r.get("mother_name", ""),
             "DOB": r.get("dob", ""), "Village": r.get("village", ""),
             "Team": r.get("team", "") or "Unassigned",
