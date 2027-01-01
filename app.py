@@ -5835,8 +5835,9 @@ def _techo_manual_worklist(records):
                                       r["name"]))
 
 
-def _techo_done_cells(records, status_col_by_sheet):
-    """(sheet, row, col, 'Done') cells, deduped by row identity."""
+def _techo_done_cells(records, status_col_by_sheet,
+                      value="Done"):
+    """(sheet, row, col, value) cells, deduped by row."""
     cells, seen = [], set()
     for rec in records or []:
         col = status_col_by_sheet.get(rec.get("sheet"))
@@ -5847,7 +5848,7 @@ def _techo_done_cells(records, status_col_by_sheet):
             continue
         seen.add(key)
         cells.append((rec["sheet"], int(rec["row"]), int(col),
-                      "Done"))
+                      value))
     return cells
 
 
@@ -18522,12 +18523,14 @@ elif menu == TECHO_MENU:
         except Exception:
             pass
 
-    def _techo_mark_done(selected, route, institution=""):
-        """Write TECHO_Status=Done by row identity + audit."""
+    def _techo_mark_done(selected, route, institution="",
+                         value="Done"):
+        """Write TECHO_Status by row identity + audit."""
         if not _techo_can(current_user, "mark_done"):
             st.error("🚫 Super Admin only.")
             return False
-        _cells = _techo_done_cells(selected, _techo_status_cols)
+        _cells = _techo_done_cells(selected, _techo_status_cols,
+                                   value=value)
         if not _cells:
             st.warning("Nothing selected to mark Done.")
             return False
@@ -18547,11 +18550,12 @@ elif menu == TECHO_MENU:
                         lambda ws=_ws, cells=_chunk:
                         ws.update_cells(cells),
                         "TECHO status update")
-        _techo_audit("techo_done_marked", count=len(_cells),
+        _techo_audit("techo_status_" + value.lower(),
+                     count=len(_cells),
                      route=route, institution=institution)
         get_daily_logs.clear()
-        st.toast("✅ {} children marked Done in TECHO.".format(
-            len(_cells)), icon="🎉")
+        st.toast("✅ {} children marked {} in TECHO.".format(
+            len(_cells), value), icon="🎉")
         time.sleep(0.5)
         st.rerun()
         return True
@@ -18743,7 +18747,8 @@ elif menu == TECHO_MENU:
             ["Bulk close old backlog (before cutoff)",
              "Automation log / done-list upload",
              "TECHO export reconciliation (phonetic)",
-             "Manual mark Done"],
+             "Manual mark Done",
+             "Reopen Done -> Pending (undo bulk close)"],
             horizontal=True, key="techo_sync_route")
 
         if _sync_route == "Bulk close old backlog (before cutoff)":
@@ -19041,6 +19046,53 @@ elif menu == TECHO_MENU:
                     except Exception as _e:
                         st.error("❌ Could not read upload: {}"
                                  .format(_e))
+
+        elif _sync_route == \
+                "Reopen Done -> Pending (undo bulk close)":
+            st.warning(
+                "Use when children were marked Done in this app "
+                "(e.g. bulk close) but TECHO entry is actually "
+                "still remaining. Reopening puts them back in "
+                "Queue Builder. It does not change TECHO.")
+            _ro_cat = st.radio(
+                "Category:", ["School", "Anganwadi"],
+                horizontal=True, key="techo_reopen_cat")
+            _ro_insts = sorted({
+                r["institution"] for r in _techo_records_all
+                if r["category"] == _ro_cat
+                and _techo_is_done(r) and r["institution"]})
+            if not _ro_insts:
+                st.success("No Done {} institutions.".format(
+                    _ro_cat.lower()))
+            else:
+                _ro_inst = st.selectbox(
+                    "Institution:", _ro_insts,
+                    key="techo_reopen_inst")
+                _ro_rows = [
+                    r for r in _techo_records_all
+                    if r["category"] == _ro_cat
+                    and r["institution"] == _ro_inst
+                    and _techo_is_done(r)]
+                st.write("**{} Done children** will reopen to "
+                         "Pending.".format(len(_ro_rows)))
+                if _ro_rows:
+                    st.dataframe(pd.DataFrame(
+                        _techo_display_rows(_ro_rows)),
+                        hide_index=True,
+                        use_container_width=True)
+                    _ro_confirm = st.checkbox(
+                        "I confirm TECHO entry for these "
+                        "children is still remaining",
+                        key="techo_reopen_confirm")
+                    if st.button(
+                            "Reopen {} as Pending".format(
+                                len(_ro_rows)),
+                            type="primary",
+                            disabled=not _ro_confirm):
+                        _techo_mark_done(
+                            _ro_rows, route="reopen_done",
+                            institution=_ro_inst,
+                            value="Pending")
 
         else:
             _man_cat = st.radio(
