@@ -3016,7 +3016,7 @@ TAB_SOURCES = {
 MODULE_TABS = {
     "1. Daily Tour Plan": ("df_aw_master", "df_all_students"),
     "2. Child Screening": ("df_aw_master", "df_all_students"),
-    "3. 4D Defect Registry": ("df_4d", "df_directory", "df_aw_master"),
+    "3. 4D Defect Registry": ("df_4d", "df_directory", "df_aw_master", "df_all_students"),
     "4. Visual Analysis": ("df_q_perf", "df_q_loc", "df_q_demo", "df_team_4d"),
     "5. HBNC Newborn Visit": ("df_facility_mapping",),
     "6. Success Story Builder": (),
@@ -14376,13 +14376,13 @@ elif menu == "3. 4D Defect Registry":
 
     # --- 1. DATA PRE-PROCESSING ---
     team_lookup = {}
-    for _rec in _rep_roster_from_frames(
-            globals().get("df_aw_master", pd.DataFrame()),
-            globals().get("df_all_students", pd.DataFrame())):
-        _t = _m2_team_id(_rec.get("team", ""))
-        _i = _sr_norm_text(_rec.get("institution", ""))
-        if _t and _i:
-            team_lookup[_i] = "TEAM-" + _t
+    _roster3 = _rep_roster_from_frames(
+        globals().get("df_aw_master", pd.DataFrame()),
+        globals().get("df_all_students", pd.DataFrame()))
+    _by_cat, _by_name = _rep_team_map(_roster3)
+    def _team_for(inst, cat):
+        teams = _by_cat.get((cat, _sr_norm_text(inst))) or _by_name.get(_sr_norm_text(inst)) or set()
+        return "TEAM-" + next(iter(teams)) if len(teams) == 1 else "Unassigned"
     if not df_aw.empty:
         aw_loc_key = next((c for c in df_aw.columns if any(k in str(c).upper() for k in ["INSTITUTE", "AWC", "CENTER", "AWC NAME"])), None)
         aw_team_key = next((c for c in df_aw.columns if "TEAM" in str(c).upper()), None)
@@ -14456,7 +14456,7 @@ elif menu == "3. 4D Defect Registry":
                         "Date": str(row.get('Date', row.get('Screening Date', 'Unknown'))),
                         "Name": str(row.get('Child Name', row.get('Student Name', 'Unknown'))),
                         "Institution": inst_name,
-                        "Team": team_lookup.get(_sr_norm_text(inst_name), "Unassigned"),
+                        "Team": _team_for(inst_name, source_type),
                         "Gender": clean_g,
                         "Condition": final_condition_string,
                         "Contact": str(row.get('Contact', row.get('Mobile No', 'N/A'))),
