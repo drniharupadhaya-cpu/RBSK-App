@@ -13758,26 +13758,6 @@ elif menu == "2. Child Screening":
                                         "covered".format(_dupes)
                                         if _dupes else ""))
 
-                                _rc_cond = merged_disease if row_to_update else final_disease
-                                _rc_fac = _refer_card_facility(_rc_cond)
-                                if _rc_fac:
-                                    st.session_state["m2_refer_card"] = {
-                                        "Name": final_child_name,
-                                        "Gender": str(gender), "DOB": str(dob),
-                                        "Age": get_age(dob) if "get_age" in globals() else "",
-                                        "Contact": updated_contact,
-                                        "Institution": selected_inst,
-                                        "InstitutionType": category,
-                                        "Date": str(screening_date),
-                                        "Condition": _rc_cond,
-                                        "Height": h_str, "Weight": w_str,
-                                        "MUAC": m_str if category == "👶 Anganwadi" else "",
-                                        "Hb": hb_str, "Remarks": "",
-                                        "Referred_To": _rc_fac,
-                                        "Reason": _rc_cond,
-                                        "Team": str(_m2_team).replace("TEAM-", ""),
-                                        "MO_Name": str(current_user.get("full_name", "")),
-                                    }
                                 clear_module_caches(menu); get_recent_screenings.clear()
                                 import time
                                 time.sleep(0.5)
@@ -14121,6 +14101,26 @@ elif menu == "2. Child Screening":
                                     if category == "👶 Anganwadi" and final_status in ["SAM", "MAM"]:
                                         _cmtc_referral_guard(str(screening_date), selected_inst, final_child_name, dob, updated_contact, height_val, weight_val, muac_val, final_status, _m2_team, category)
                             
+                                _rc_cond = merged_disease if row_to_update else final_disease
+                                _rc_fac = _refer_card_facility(_rc_cond)
+                                if _rc_fac:
+                                    st.session_state["m2_refer_card"] = {
+                                        "Name": final_child_name,
+                                        "Gender": str(gender), "DOB": str(dob),
+                                        "Age": get_age(dob) if "get_age" in globals() else "",
+                                        "Contact": updated_contact,
+                                        "Institution": selected_inst,
+                                        "InstitutionType": category,
+                                        "Date": str(screening_date),
+                                        "Condition": _rc_cond,
+                                        "Height": h_str, "Weight": w_str,
+                                        "MUAC": m_str if category == "👶 Anganwadi" else "",
+                                        "Hb": hb_str, "Remarks": "",
+                                        "Referred_To": _rc_fac,
+                                        "Reason": _rc_cond,
+                                        "Team": str(_m2_team).replace("TEAM-", ""),
+                                        "MO_Name": str(current_user.get("full_name", "")),
+                                    }
                                 clear_module_caches(menu); get_recent_screenings.clear() 
                                 import time
                                 time.sleep(0.5) 
