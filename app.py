@@ -14376,6 +14376,13 @@ elif menu == "3. 4D Defect Registry":
 
     # --- 1. DATA PRE-PROCESSING ---
     team_lookup = {}
+    for _rec in _rep_roster_from_frames(
+            globals().get("df_aw_master", pd.DataFrame()),
+            globals().get("df_all_students", pd.DataFrame())):
+        _t = _m2_team_id(_rec.get("team", ""))
+        _i = _sr_norm_text(_rec.get("institution", ""))
+        if _t and _i:
+            team_lookup[_i] = "TEAM-" + _t
     if not df_aw.empty:
         aw_loc_key = next((c for c in df_aw.columns if any(k in str(c).upper() for k in ["INSTITUTE", "AWC", "CENTER", "AWC NAME"])), None)
         aw_team_key = next((c for c in df_aw.columns if "TEAM" in str(c).upper()), None)
@@ -17425,7 +17432,7 @@ elif menu == "12. Automated State Report":
                          "Children": _total})
             st.dataframe(pd.DataFrame(_rep_cond_rows),
                          use_container_width=True, hide_index=True)
-        if _auth_is_super_admin(current_user):
+        if str(current_user.get("preset", "")) == "Super Admin":
             with st.expander("🔍 Audit drill-down (Super Admin only): children counted"):
                 _cls = _rep_classify_logs(_rep_logs, _rep_roster)
                 _y, _m = _rep_year_month
