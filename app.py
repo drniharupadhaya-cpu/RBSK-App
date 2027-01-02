@@ -14380,13 +14380,13 @@ elif menu == "3. 4D Defect Registry":
         aw_loc_key = next((c for c in df_aw.columns if any(k in str(c).upper() for k in ["INSTITUTE", "AWC", "CENTER", "AWC NAME"])), None)
         aw_team_key = next((c for c in df_aw.columns if "TEAM" in str(c).upper()), None)
         if aw_loc_key and aw_team_key:
-            team_lookup.update(dict(zip(df_aw[aw_loc_key].astype(str).str.strip(), df_aw[aw_team_key].astype(str).str.strip())))
+            team_lookup.update({_sr_norm_text(k): v for k, v in zip(df_aw[aw_loc_key].astype(str), df_aw[aw_team_key].astype(str))})
             
     if not df_directory.empty:
         sch_loc_key = next((c for c in df_directory.columns if any(k in str(c).upper() for k in ["INSTITUTION", "SCHOOL"])), None)
         sch_team_key = next((c for c in df_directory.columns if "TEAM" in str(c).upper()), None)
         if sch_loc_key and sch_team_key:
-            team_lookup.update(dict(zip(df_directory[sch_loc_key].astype(str).str.strip(), df_directory[sch_team_key].astype(str).str.strip())))
+            team_lookup.update({_sr_norm_text(k): v for k, v in zip(df_directory[sch_loc_key].astype(str), df_directory[sch_team_key].astype(str))})
 
     def get_anemia_status(hb_val, dob_val="", sex_val="", on_date=None):
         _ane = classify_anemia(_age_months(dob_val, on_date), sex_val, hb_val)
@@ -14449,7 +14449,7 @@ elif menu == "3. 4D Defect Registry":
                         "Date": str(row.get('Date', row.get('Screening Date', 'Unknown'))),
                         "Name": str(row.get('Child Name', row.get('Student Name', 'Unknown'))),
                         "Institution": inst_name,
-                        "Team": team_lookup.get(inst_name, "Unassigned"),
+                        "Team": team_lookup.get(_sr_norm_text(inst_name), "Unassigned"),
                         "Gender": clean_g,
                         "Condition": final_condition_string,
                         "Contact": str(row.get('Contact', row.get('Mobile No', 'N/A'))),
@@ -14631,7 +14631,7 @@ elif menu == "3. 4D Defect Registry":
         if df_live_base.empty:
             st.info("No defects in live registry.")
         else:
-            df_live_base["_date"] = pd.to_datetime(df_live_base["Date"], errors="coerce", dayfirst=True)
+            df_live_base["_date"] = _sr_parse_dates(df_live_base["Date"])
             # dedupe same child+institution+condition+date
             df_live_base = df_live_base.drop_duplicates(
                 subset=["Date", "Name", "Institution", "Condition"], keep="first")
@@ -17425,6 +17425,37 @@ elif menu == "12. Automated State Report":
                          "Children": _total})
             st.dataframe(pd.DataFrame(_rep_cond_rows),
                          use_container_width=True, hide_index=True)
+        if _auth_is_super_admin(current_user):
+            with st.expander("🔍 Audit drill-down (Super Admin only): children counted"):
+                _cls = _rep_classify_logs(_rep_logs, _rep_roster)
+                _y, _m = _rep_year_month
+                _rows = [r for r in _cls if r["date"] and r["date"].year == _y
+                         and r["date"].month == _m and r["covered"]
+                         and r["team"] in _rep_teams
+                         and r["category"] in _rep_categories
+                         and r["band"] and r["gender"]]
+                _cond_opts = ["All screened"] + [REP_CONDITION_ROWS[k] for k in sorted(REP_CONDITION_ROWS)]
+                _sel = st.selectbox("Condition:", _cond_opts, key="rep_drill_cond")
+                if _sel != "All screened":
+                    _row_no = [k for k, v in REP_CONDITION_ROWS.items() if v == _sel][0]
+                    _rows = [r for r in _rows if _row_no in r["condition_rows"]]
+                _seen, _out = set(), []
+                for r in sorted(_rows, key=lambda x: (x["date"], x["institution"], x["name"])):
+                    _k = (r["team"], r["band"], r["gender"], r["child_key"],
+                          _sel if _sel != "All screened" else "")
+                    if _k in _seen: continue
+                    _seen.add(_k)
+                    _out.append({"Date": r["date"].isoformat(), "Name": r["name"],
+                        "Institution": r["institution"], "Team": r["team"],
+                        "Age band": REP_BAND_LABELS[r["band"]], "Gender": r["gender"],
+                        "Conditions": "; ".join(r["canonicals"]),
+                        "Source": r["source"]})
+                st.write("**{} children** counted for {} {}.".format(len(_out), _sel, _rep_result["month_label"]))
+                _dfd = pd.DataFrame(_out)
+                st.dataframe(_dfd, use_container_width=True, hide_index=True)
+                st.download_button("⬇️ Export drill-down CSV",
+                    data=_dfd.to_csv(index=False).encode("utf-8"),
+                    file_name="report_drilldown.csv", mime="text/csv", key="rep_drill_csv")
         # Manual block: asked, never assumed. Admin only edits;
         # THO downloads aggregate Excel with draft note if unverified.
         _rep_manual = dict(st.session_state.get("rep_manual", {}))
