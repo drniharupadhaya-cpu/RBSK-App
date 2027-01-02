@@ -11960,6 +11960,8 @@ def _refer_card_facility(condition_text):
     low = " ".join(conds).lower()
     if "sam" in low or "severe acute malnutrition" in low or "mam" in low or "moderate acute malnutrition" in low:
         return "CMTC, Civil Hospital Junagadh"
+    if all(c.lower() in ("mild anemia", "moderate anemia", "refractive error", "refractive errors") for c in conds):
+        return ""
     try:
         _ref, _fac = _techo_referral(conds)
     except Exception:
@@ -12042,7 +12044,7 @@ def _refer_card_pdf(data, include_sign_seal=False):
     field(350, 152, "પિતાનો મોબાઈલ નં. :", data.get("Contact", ""), 205)
     field(40, 174, "ગામ/શહેર :", data.get("Village", ""), 150)
     field(200, 174, "તાલુકો :", "Visavadar", 150)
-    field(360, 174, "DISTRICT :", "Junagadh", 195)
+    field(360, 174, "જિલ્લો :", "Junagadh", 195)
     _inst_type = str(data.get("InstitutionType", "")).lower()
     t(40, 196, ("☑ શાળાએ જતું   ☐ શાળાને ન જતું   ☐ આંગણવાડી   ☐ ડીલીવરી પોઈન્ટ (નવજાત બાળક)"
                 if "school" in _inst_type else
@@ -12054,6 +12056,14 @@ def _refer_card_pdf(data, include_sign_seal=False):
     field(40, 262, "માતાનું નામ :", data.get("Mother", ""), 280)
     t(330, 262, "જાતિ :  " + (data.get("Caste", "") or "જનરલ / SC / ST / OBC"), 9.5)
 
+    _seen = set(); _conds = []
+    for _c in str(data.get("Condition", "")).replace("+", ",").split(","):
+        _c = _c.strip()
+        if _c and _c.lower() not in _seen:
+            _seen.add(_c.lower()); _conds.append(_c)
+    data = dict(data); data["Condition"] = ", ".join(_conds)
+    if str(data.get("Reason", "")).strip().lower() in _seen or "+" in str(data.get("Reason", "")):
+        data["Reason"] = data["Condition"]
     box(28, 292, 539, 205)
     t(0, 296, "તપાસણીની વિગત", 12, True, "C", W)
     field(40, 322, "RBSK મોબાઈલ હેલ્થ ટીમ નંબર :", data.get("Team", ""), 260)
@@ -12071,10 +12081,10 @@ def _refer_card_pdf(data, include_sign_seal=False):
     field(330, 432, "રીફર કરવાનું કારણ :", data.get("Reason", ""), 225)
     field(40, 454, "હોદ્દો :", "Medical Officer", 240)
     field(290, 454, "CONTACT NO. :", data.get("MO_Contact", ""), 150)
-    t(455, 482, "સહી અને સિક્કો", 9.5)
+    t(455, 492, "સહી અને સિક્કો", 9.5)
     if include_sign_seal:
-        for _key, _x, _y, _w in (("refer_seal_b64", 438, 438, 115),
-                                 ("refer_sign_b64", 470, 422, 50)):
+        for _key, _x, _y, _w in (("refer_seal_b64", 445, 455, 100),
+                                 ("refer_sign_b64", 475, 442, 42)):
             try:
                 _raw = st.secrets.get(_key, "")
             except Exception:
@@ -14636,7 +14646,7 @@ elif menu == "3. 4D Defect Registry":
                             "MO_Name": "Dr. NIHAR UPADHYAY",
                             "Remarks": team_remarks,
                             "Referred_To": _refer_card_facility(p.get("Condition", "")),
-                            "Team": str(p.get("Team", "")).replace("TEAM-", ""),
+                            "Team": (str(p.get("Team", "")).replace("TEAM-", "") if str(p.get("Team", "")).strip().lower() not in ("", "unassigned", "nan") else str(current_user.get("team", "")).replace("TEAM-", "")),
                             "InstitutionType": p.get("Type", ""),
                             "MUAC": p.get("MUAC", ""),
                             "Reason": p.get("Condition", "")
