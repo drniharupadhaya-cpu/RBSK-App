@@ -14589,23 +14589,106 @@ elif menu == "3. 4D Defect Registry":
     # 🌍 TAB 3: LIVE REGISTRY
     with tab_live:
         st.subheader("🌍 Live Daily Defect Registry")
-        r_f1, r_f2 = st.columns(2)
-        
         df_live_base = pd.DataFrame(all_live_defects)
-        
-        if not df_live_base.empty:
-            inst_options = sorted(list(df_live_base['Institution'].unique()))
-            with r_f1: r_inst = st.selectbox("🏢 Institution:", ["-- All --"] + inst_options, key="reg_inst")
-            with r_f2: r_gen = st.selectbox("⚖️ Gender:", ["-- All --", "Male", "Female"], key="reg_gen_live")
-            
-            df_live_filtered = df_live_base.copy()
-            if r_inst != "-- All --": df_live_filtered = df_live_filtered[df_live_filtered['Institution'] == r_inst]
-            if r_gen != "-- All --": df_live_filtered = df_live_filtered[df_live_filtered['Gender'] == r_gen]
-            
-            st.write(f"Showing **{len(df_live_filtered)}** defects screened today.")
-            st.dataframe(df_live_filtered[['Date', 'Name', 'Institution', 'Condition', 'Contact', 'Gender']], 
-                         use_container_width=True, hide_index=True)
-        else: st.info("No defects screened today.")
+        if df_live_base.empty:
+            st.info("No defects in live registry.")
+        else:
+            df_live_base["_date"] = pd.to_datetime(df_live_base["Date"], errors="coerce", dayfirst=True)
+            # dedupe same child+institution+condition+date
+            df_live_base = df_live_base.drop_duplicates(
+                subset=["Date", "Name", "Institution", "Condition"], keep="first")
+            _locked = _auth_locked_team(current_user) if "_auth_locked_team" in globals() else None
+            c1, c2, c3, c4 = st.columns(4)
+            with c1:
+                _period = st.selectbox("📅 Period:", ["Today", "This week", "This month", "All", "Custom"],
+                                       key="reg_period")
+            _today = pd.Timestamp(datetime.date.today())
+            if _period == "Today":
+                _df = df_live_base[df_live_base["_date"].dt.date == _today.date()]
+            elif _period == "This week":
+                _df = df_live_base[df_live_base["_date"] >= _today - pd.Timedelta(days=6)]
+            elif _period == "This month":
+                _df = df_live_base[(df_live_base["_date"].dt.year == _today.year) &
+                                   (df_live_base["_date"].dt.month == _today.month)]
+            elif _period == "Custom":
+                with c1:
+                    _range = st.date_input("Date range:", value=(_today.date(), _today.date()),
+                                           key="reg_range")
+                if isinstance(_range, (list, tuple)) and len(_range) == 2:
+                    _df = df_live_base[(df_live_base["_date"].dt.date >= _range[0]) &
+                                       (df_live_base["_date"].dt.date <= _range[1])]
+                else:
+                    _df = df_live_base
+            else:
+                _df = df_live_base
+            with c2:
+                if _locked:
+                    st.info("👥 Team: {} (locked)".format(_locked))
+                    _team_sel = _locked
+                else:
+                    _team_sel = st.selectbox("👥 Team:", ["-- All --", "1240315", "1240309"],
+                                             key="reg_team")
+            if _team_sel != "-- All --":
+                _df = _df[_df["Team"].astype(str).str.contains(str(_team_sel).replace("TEAM-", ""), na=False)]
+            with c3:
+                _inst_sel = st.selectbox("🏢 Institution:",
+                    ["-- All --"] + sorted(_df["Institution"].dropna().unique().tolist()),
+                    key="reg_inst")
+            if _inst_sel != "-- All --":
+                _df = _df[_df["Institution"] == _inst_sel]
+            with c4:
+                _gen_sel = st.selectbox("⚖️ Gender:", ["-- All --", "Male", "Female"],
+                                        key="reg_gen_live")
+            if _gen_sel != "-- All --":
+                _df = _df[_df["Gender"] == _gen_sel]
+            _conds = sorted({c.strip() for v in _df["Condition"].astype(str)
+                             for c in v.replace("+", ",").split(",") if c.strip()})
+            _cond_sel = st.multiselect("🦠 Condition:", _conds, key="reg_cond")
+            if _cond_sel:
+                _df = _df[_df["Condition"].astype(str).apply(
+                    lambda v: any(c.lower() in v.lower() for c in _cond_sel))]
+            _df = _df.copy()
+            _df["Referral Facility"] = _df["Condition"].apply(_refer_card_facility)
+            _uniq = _df.drop_duplicates(subset=["Name", "Institution"]).shape[0]
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Unique children", _uniq)
+            m2.metric("Condition rows", len(_df))
+            m3.metric("Referred", int((_df["Referral Facility"] != "").sum()))
+            m4.metric("SAM/MAM", int(_df["Condition"].astype(str).str.contains(
+                "SAM|MAM|Malnutrition", case=False, na=False).sum()))
+            st.write("Showing **{}** rows ({}).".format(len(_df), _period))
+            _cols = ["Date", "Name", "Institution", "Team", "Condition",
+                     "Referral Facility", "Contact", "Gender", "Class"]
+            _cols = [c for c in _cols if c in _df.columns]
+            st.dataframe(_df[_cols], use_container_width=True, hide_index=True)
+            st.download_button("⬇️ Export registry CSV",
+                data=_df[_cols].to_csv(index=False).encode("utf-8"),
+                file_name="live_registry.csv", mime="text/csv", key="reg_export")
+            if not _df.empty:
+                _pick = st.selectbox("🪪 Refer card for child:",
+                    ["-- Select --"] + ["{} ({})".format(r["Name"], r["Institution"])
+                                        for _, r in _df.iterrows()],
+                    key="reg_card_pick")
+                if _pick != "-- Select --":
+                    _r = _df.iloc[[ "{} ({})".format(r["Name"], r["Institution"])
+                                     for _, r in _df.iterrows()].index(_pick)]
+                    _data = {"Name": _r.get("Name", ""), "Gender": _r.get("Gender", ""),
+                             "DOB": _r.get("DOB", ""), "Age": get_age(_r.get("DOB", "")),
+                             "Contact": _r.get("Contact", ""), "Institution": _r.get("Institution", ""),
+                             "InstitutionType": _r.get("Type", ""), "Date": _r.get("Date", ""),
+                             "Condition": _r.get("Condition", ""), "Height": _r.get("Height", ""),
+                             "Weight": _r.get("Weight", ""), "MUAC": _r.get("MUAC", ""),
+                             "Hb": _r.get("Hb", ""), "Remarks": "",
+                             "Referred_To": _refer_card_facility(_r.get("Condition", "")),
+                             "Reason": _r.get("Condition", ""),
+                             "Team": str(_r.get("Team", "")).replace("TEAM-", ""),
+                             "MO_Name": str(current_user.get("full_name", ""))}
+                    st.download_button("⬇️ Download Refer Card PDF",
+                        data=_refer_card_pdf(_data, include_sign_seal=(
+                            _m2_preset(current_user) == "Super Admin")),
+                        file_name="ReferCard_{}.pdf".format(
+                            str(_r.get("Name", "child")).replace(" ", "_")),
+                        mime="application/pdf", key="reg_card_dl")
 
     # 🪪 TAB 4: REFER CARD PRINT (GUJARATI)
     with tab_card:
