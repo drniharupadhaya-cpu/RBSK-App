@@ -608,8 +608,8 @@ def generate_refer_card(data):
     c.drawCentredString(stamp_x, stamp_y, "RBSK SEAL")
     
     # Official Signature Image
-    sign_path = "sign.jpg"
-    if os.path.exists(sign_path):
+    sign_path = _secret_image("refer_sign_b64")
+    if sign_path:
         c.drawImage(sign_path, 360, stamp_y - 10, width=90, height=60, preserveAspectRatio=True, mask='auto')
         
     c.setStrokeColor(colors.black)
@@ -2180,9 +2180,9 @@ def _tour_build_diary_pdf(rows, staff_username, month_title,
                    "પ્રમાણપત્ર આપવામાં આવે છે.", align="J")
     pdf.ln(24)
     y = pdf.get_y()
-    if seal_path and os.path.exists(seal_path):
+    if seal_path:
         pdf.image(seal_path, x=80, y=y, w=50)
-    if sign_path and os.path.exists(sign_path):
+    if sign_path:
         pdf.image(sign_path, x=420, y=y, w=70)
     pdf.set_font(font, "", 10)
     pdf.text(80, y + 60, "કચેરીનો સિક્કો")
@@ -2918,8 +2918,8 @@ def render_tour_plan_tab(current_user, selected_team):
                             rows, diary_target, diary_month_title,
                             start_date, end_date,
                             font_path="NotoSansGujarati-Regular.ttf",
-                            seal_path="SEAL.jpeg",
-                            sign_path="sign.jpg")
+                            seal_path=_secret_image("refer_seal_b64"),
+                            sign_path=_secret_image("refer_sign_b64"))
                         st.session_state["tour_diary_pdf"] = pdf_bytes
                         st.session_state["tour_diary_filename"] = (
                             f"Tour_Diary_{diary_target}_"
@@ -10485,9 +10485,9 @@ def _clin_visit_pdf(pack, staff_name="", designation="",
             break
     pdf.ln(56)
     y = pdf.get_y()
-    if seal_path and os.path.exists(seal_path):
+    if seal_path:
         pdf.image(seal_path, x=90, y=y - 48, w=45)
-    if sign_path and os.path.exists(sign_path):
+    if sign_path:
         pdf.image(sign_path, x=400, y=y - 48, w=80)
     pdf.set_font(font, "", 10)
     pdf.text(30, y + 14, "RBSK TEAM SIGN & STAMP")
@@ -11949,6 +11949,21 @@ if not menu_options:
              "Please inform Dr Nihar.")
     st.stop()
 
+
+
+def _secret_image(key):
+    """Sign/seal image from Streamlit secrets only, never repo."""
+    try:
+        raw = st.secrets.get(key, "")
+    except Exception:
+        raw = ""
+    if not raw:
+        return None
+    try:
+        import base64 as _b64
+        return BytesIO(_b64.b64decode(raw))
+    except Exception:
+        return None
 
 def _refer_card_facility(condition_text):
     """Auto referral facility by condition (locked pathways):
@@ -14787,15 +14802,15 @@ elif menu == "3. 4D Defect Registry":
                             pdf.text(20, y, "સહી અને સિક્કો :")
                             
                             # SEAL and SIGNATURE Logic
-                            seal_path = "SEAL.jpeg"
-                            if os.path.exists(seal_path):
+                            seal_path = _secret_image("refer_seal_b64")
+                            if seal_path:
                                 pdf.image(seal_path, x=80, y=y, w=65)
                             else:
                                 pdf.rect(80, y, 65, 65)
                                 pdf.text(90, y + 30, "SEAL")
                                 
-                            sign_path = "sign.jpg"
-                            if os.path.exists(sign_path):
+                            sign_path = _secret_image("refer_sign_b64")
+                            if sign_path:
                                 pdf.image(sign_path, x=350, y=y, w=90)
                                 
                             pdf.text(350, y + 70, "મેડીકલ ઓફિસર વિસાવદર")
@@ -20289,9 +20304,9 @@ elif menu == CLIN_MENU:
                     phc_ref_override=int(_clin_phc_override),
                     deic_ref_override=int(_clin_deic_override),
                     font_path="NotoSansGujarati-Regular.ttf",
-                    sign_path="sign.jpg" if _clin_is_admin
+                    sign_path=_secret_image("refer_sign_b64") if _clin_is_admin
                     else None,
-                    seal_path="SEAL.jpeg" if _clin_is_admin
+                    seal_path=_secret_image("refer_seal_b64") if _clin_is_admin
                     else None)
                 st.download_button(
                     "⬇️ Download Gujarati visit report PDF",
