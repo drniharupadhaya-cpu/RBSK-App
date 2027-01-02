@@ -11949,6 +11949,160 @@ if not menu_options:
              "Please inform Dr Nihar.")
     st.stop()
 
+
+def _refer_card_facility(condition_text):
+    """Auto referral facility by condition (locked pathways):
+    SAM/MAM -> CMTC, major defects/delays -> DEIC Junagadh,
+    other referred -> SDH Visavadar, easy/normal -> ''."""
+    conds = [c.strip() for c in str(condition_text or "").replace("+", ",").split(",") if c.strip()]
+    if not conds:
+        return ""
+    low = " ".join(conds).lower()
+    if "sam" in low or "severe acute malnutrition" in low or "mam" in low or "moderate acute malnutrition" in low:
+        return "CMTC, Civil Hospital Junagadh"
+    try:
+        _ref, _fac = _techo_referral(conds)
+    except Exception:
+        _ref, _fac = "Yes", "SDH Visavadar"
+    if _fac == "DEIC Junagadh":
+        return "DEIC, Civil Hospital Junagadh, Room 218"
+    return _fac
+
+
+def _refer_card_pdf(data, include_sign_seal=False):
+    """Official-format refer card (approved draft 2 Jan 2027):
+    printed Gujarati labels, handwriting font for filled values,
+    normal bold heading, no top-left print code. Sign/seal only
+    from Streamlit secrets (refer_sign_b64 / refer_seal_b64),
+    never from repo files."""
+    from fpdf import FPDF
+    import base64 as _b64
+    pdf = FPDF(unit="pt", format="A4")
+    pdf.set_auto_page_break(False)
+    pdf.add_page()
+    pdf.add_font("Guj", "", "NotoSansGujarati-Regular.ttf")
+    _hand = "Caveat.ttf"
+    if not os.path.exists(_hand):
+        try:
+            import urllib.request
+            urllib.request.urlretrieve(
+                "https://github.com/google/fonts/raw/main/ofl/caveat/Caveat%5Bwght%5D.ttf",
+                _hand)
+        except Exception:
+            _hand = None
+    if _hand and os.path.exists(_hand):
+        try:
+            pdf.add_font("Hand", "", _hand)
+        except Exception:
+            _hand = None
+    try:
+        pdf.set_text_shaping(True)
+    except Exception:
+        pass
+    W = 595
+
+    def t(x, y, s, size=10, bold=False, align="L", w=0):
+        s = str(s or "")
+        pdf.set_xy(x, y)
+        if any(ord(c) > 127 for c in s):
+            pdf.set_font("Guj", "", size + (1 if bold else 0))
+        elif _hand and not bold:
+            pdf.set_font("Hand", "", size + 3.5)
+        else:
+            pdf.set_font("helvetica", "B" if bold else "", size)
+        pdf.cell(w, 14, s, align=align)
+
+    def field(x, y, label, val, w):
+        t(x, y, label, 9.5)
+        pdf.set_font("Guj", "", 9.5)
+        lw = pdf.get_string_width(label) + 4
+        if val:
+            t(x + lw, y - 3, str(val), 9.5)
+        pdf.line(x + lw, y + 12, x + w, y + 12)
+
+    def box(x, y, w, h):
+        pdf.rect(x, y, w, h)
+
+    # Heading: normal fonts
+    pdf.set_xy(120, 30); pdf.set_font("Guj", "", 14)
+    pdf.cell(0, 14, "શાળા આરોગ્ય -")
+    pdf.set_xy(245, 30); pdf.set_font("helvetica", "B", 12)
+    pdf.cell(0, 14, "RASHTRIYA BAL SWASTHYA KARYAKRAM-RBSK")
+    pdf.set_xy(0, 50); pdf.set_font("helvetica", "B", 20)
+    pdf.cell(W, 14, "REFER CARD", align="C")
+
+    box(28, 78, 539, 205)
+    t(0, 82, "બાળકની માહિતી", 12, True, "C", W)
+    field(40, 108, "બાળકનું પુરું નામ :", data.get("Name", ""), 330)
+    field(380, 108, "FEMALE/MALE :", data.get("Gender", ""), 175)
+    field(40, 130, "આઈ.ડી. નંબર :", data.get("ID", ""), 170)
+    field(220, 130, "બાળકની જન્મ તારીખ :", data.get("DOB", ""), 180)
+    field(410, 130, "ઉંમર :", data.get("Age", ""), 145)
+    field(40, 152, "બાળકના પિતાનું પુરું નામ :", data.get("Father", ""), 300)
+    field(350, 152, "પિતાનો મોબાઈલ નં. :", data.get("Contact", ""), 205)
+    field(40, 174, "ગામ/શહેર :", data.get("Village", ""), 150)
+    field(200, 174, "તાલુકો :", "Visavadar", 150)
+    field(360, 174, "DISTRICT :", "Junagadh", 195)
+    _inst_type = str(data.get("InstitutionType", "")).lower()
+    t(40, 196, ("☑ શાળાએ જતું   ☐ શાળાને ન જતું   ☐ આંગણવાડી   ☐ ડીલીવરી પોઈન્ટ (નવજાત બાળક)"
+                if "school" in _inst_type else
+                "☐ શાળાએ જતું   ☐ શાળાને ન જતું   ☑ આંગણવાડી   ☐ ડીલીવરી પોઈન્ટ (નવજાત બાળક)"), 9.5)
+    field(40, 218, "શાળા/આંગણવાડીનું નામ :", data.get("Institution", ""), 300)
+    field(350, 218, "સંપર્ક નં. :", "", 205)
+    field(40, 240, "શાળા/આંગણવાડીનું પુરું સરનામું :",
+          data.get("InstitutionAddress", ""), 515)
+    field(40, 262, "માતાનું નામ :", data.get("Mother", ""), 280)
+    t(330, 262, "જાતિ :  " + (data.get("Caste", "") or "જનરલ / SC / ST / OBC"), 9.5)
+
+    box(28, 292, 539, 205)
+    t(0, 296, "તપાસણીની વિગત", 12, True, "C", W)
+    field(40, 322, "RBSK મોબાઈલ હેલ્થ ટીમ નંબર :", data.get("Team", ""), 260)
+    field(310, 322, "તપાસણી કર્યા તારીખ :", data.get("Date", ""), 245)
+    field(40, 344, "બાળકને તપાસણીમાં જોવા મળેલ તક્લીફ (રોગ/4D) :",
+          data.get("Condition", ""), 515)
+    field(40, 366, "HT :", data.get("Height", ""), 120)
+    field(170, 366, "WT :", data.get("Weight", ""), 120)
+    field(300, 366, "MUAC :", data.get("MUAC", ""), 120)
+    field(430, 366, "Hb :", data.get("Hb", ""), 125)
+    field(40, 388, "તપાસમાં આપેલ સારવાર :", data.get("Remarks", ""), 515)
+    field(40, 410, "સંદર્ભ સેવા માટે કઈ હોસ્પિટલ / DEIC રીફર કર્યું :",
+          data.get("Referred_To", ""), 515)
+    field(40, 432, "તપાસ કરનાર તબીબનું નામ :", data.get("MO_Name", ""), 280)
+    field(330, 432, "રીફર કરવાનું કારણ :", data.get("Reason", ""), 225)
+    field(40, 454, "હોદ્દો :", "Medical Officer", 240)
+    field(290, 454, "CONTACT NO. :", data.get("MO_Contact", ""), 150)
+    t(455, 482, "સહી અને સિક્કો", 9.5)
+    if include_sign_seal:
+        for _key, _x, _y, _w in (("refer_seal_b64", 438, 438, 115),
+                                 ("refer_sign_b64", 470, 422, 50)):
+            try:
+                _raw = st.secrets.get(_key, "")
+            except Exception:
+                _raw = ""
+            if _raw:
+                try:
+                    pdf.image(BytesIO(_b64.b64decode(_raw)), x=_x, y=_y, w=_w)
+                except Exception:
+                    pass
+
+    box(28, 507, 539, 285)
+    t(0, 511, "રીફર સેવાની માહિતી (રીફર સેવાના સ્થળે ડોકટરે જ ભરવું.)",
+      11, True, "C", W)
+    y = 540
+    for label in ["સારવાર આપનાર નિષ્ણાંત તબીબનું નામ :",
+                  "હોદો : ________________ (સરકારી / ખાનગી / સી. એમ. સેતુ / ચિરંજીવી)   સહી :",
+                  "રિફર કરેલ સ્થળ / સંસ્થા :", "તપાસ અને તારણ :", "",
+                  "ફોલોઅપ સર્વિસ :", "",
+                  "મોબાઈલ હેલ્થ ટીમના તબીબ માટેની સુચના :", "",
+                  "વધુ સારવારની જરૂર છે :", ""]:
+        if label:
+            field(40, y, label, "", 515)
+        else:
+            pdf.line(40, y + 12, 555, y + 12)
+        y += 24
+    t(430, y + 5, "હોસ્પિટલ/સંસ્થાનો સિક્કો", 9.5)
+    return bytes(pdf.output())
+
 menu = st.sidebar.radio("Go to:", menu_options)
 if not _auth_can_open(current_user, menu):
     st.error("🚫 You do not have access to this module.")
@@ -12992,6 +13146,26 @@ elif menu == "2. Child Screening":
         "Module 2 view", _m2_views, horizontal=True,
         key="m2_view", label_visibility="collapsed")
 
+
+    _rc = st.session_state.get("m2_refer_card")
+    if _rc:
+        st.success("🪪 Refer card ready: {} ({}) → {}".format(
+            _rc.get("Name", ""), _rc.get("Condition", ""),
+            _rc.get("Referred_To", "")))
+        try:
+            st.download_button(
+                "⬇️ Download Refer Card PDF",
+                data=_refer_card_pdf(
+                    _rc, include_sign_seal=(
+                        _m2_preset(current_user) == "Super Admin")),
+                file_name="ReferCard_{}.pdf".format(
+                    str(_rc.get("Name", "child")).replace(" ", "_")),
+                mime="application/pdf", key="m2_refer_card_dl")
+        except Exception as _e:
+            st.error("Refer card error: {}".format(_e))
+        if st.button("Dismiss refer card", key="m2_refer_card_dismiss"):
+            st.session_state.pop("m2_refer_card", None); st.rerun()
+
     if _m2_view == "🩺 Child Screening":
         category = st.radio("Select Visit Type:", ["🏫 Schools", "👶 Anganwadi"], horizontal=True)
         st.divider()
@@ -13573,6 +13747,27 @@ elif menu == "2. Child Screening":
                                         "; {} skipped as already "
                                         "covered".format(_dupes)
                                         if _dupes else ""))
+
+                                _rc_cond = merged_disease if row_to_update else final_disease
+                                _rc_fac = _refer_card_facility(_rc_cond)
+                                if _rc_fac:
+                                    st.session_state["m2_refer_card"] = {
+                                        "Name": final_child_name,
+                                        "Gender": str(gender), "DOB": str(dob),
+                                        "Age": get_age(dob) if "get_age" in globals() else "",
+                                        "Contact": updated_contact,
+                                        "Institution": selected_inst,
+                                        "InstitutionType": category,
+                                        "Date": str(screening_date),
+                                        "Condition": _rc_cond,
+                                        "Height": h_str, "Weight": w_str,
+                                        "MUAC": m_str if category == "👶 Anganwadi" else "",
+                                        "Hb": hb_str, "Remarks": "",
+                                        "Referred_To": _rc_fac,
+                                        "Reason": _rc_cond,
+                                        "Team": str(_m2_team).replace("TEAM-", ""),
+                                        "MO_Name": str(current_user.get("full_name", "")),
+                                    }
                                 clear_module_caches(menu); get_recent_screenings.clear()
                                 import time
                                 time.sleep(0.5)
@@ -14416,8 +14611,7 @@ elif menu == "3. 4D Defect Registry":
                 with action_c1:
                     team_remarks = st.text_area("Doctor / Team Remarks (Editable)", placeholder="Add primary treatment notes here...")
                 with action_c2:
-                    refer_options = ["DEIC", "CMTC", "SDH", "PHC", "GATHANI HOSPITAL", "JAY AMBE CHAPARDA HOSPITAL"]
-                    selected_refer_to = st.selectbox("Referred To (Editable)", refer_options)
+                    st.caption("🏥 Referral facility: auto by condition (SAM/MAM → CMTC, major defect/delay → DEIC Junagadh, other → SDH Visavadar)")
                 
                 submitted = st.form_submit_button("🖨️ Prepare Print Card")
                 
@@ -14441,7 +14635,11 @@ elif menu == "3. 4D Defect Registry":
                             "Hb": p.get("Hb", "N/A"),
                             "MO_Name": "Dr. NIHAR UPADHYAY",
                             "Remarks": team_remarks,
-                            "Referred_To": selected_refer_to
+                            "Referred_To": _refer_card_facility(p.get("Condition", "")),
+                            "Team": str(p.get("Team", "")).replace("TEAM-", ""),
+                            "InstitutionType": p.get("Type", ""),
+                            "MUAC": p.get("MUAC", ""),
+                            "Reason": p.get("Condition", "")
                         }
                         st.session_state.refer_card_ready = True
                     else:
@@ -14633,7 +14831,7 @@ elif menu == "3. 4D Defect Registry":
                             
                             return bytes(pdf.output())
 
-                        pdf_bytes = generate_gujarati_refer_card(st.session_state.report_data)
+                        pdf_bytes = _refer_card_pdf(st.session_state.report_data, include_sign_seal=(_m2_preset(current_user) == "Super Admin"))
                         
                         import base64
                         b64 = base64.b64encode(pdf_bytes).decode()
