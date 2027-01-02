@@ -4623,12 +4623,28 @@ REP_MANUAL_FIELDS = (
     ("form1_deliveries_1240309_female", "Form I deliveries 309 Female"),
     ("form1_deliveries_1240315_male", "Form I deliveries 315 Male"),
     ("form1_deliveries_1240315_female", "Form I deliveries 315 Female"),
+    ("form1_prior_born_1240309_male", "Form I PRIOR cumulative born 309 Male (prev month total)"),
+    ("form1_prior_born_1240309_female", "Form I PRIOR cumulative born 309 Female"),
+    ("form1_prior_born_1240315_male", "Form I PRIOR cumulative born 315 Male"),
+    ("form1_prior_born_1240315_female", "Form I PRIOR cumulative born 315 Female"),
+    ("form1_prior_screened_1240309_male", "Form I PRIOR cumulative screened 309 Male"),
+    ("form1_prior_screened_1240309_female", "Form I PRIOR cumulative screened 309 Female"),
+    ("form1_prior_screened_1240315_male", "Form I PRIOR cumulative screened 315 Male"),
+    ("form1_prior_screened_1240315_female", "Form I PRIOR cumulative screened 315 Female"),
     ("form1_identified_1240309", "Form I defects identified 309"),
     ("form1_identified_1240315", "Form I defects identified 315"),
     ("form2_deliveries_1240309_male", "Form II HBNC deliveries 309 Male"),
     ("form2_deliveries_1240309_female", "Form II HBNC deliveries 309 Female"),
     ("form2_deliveries_1240315_male", "Form II HBNC deliveries 315 Male"),
     ("form2_deliveries_1240315_female", "Form II HBNC deliveries 315 Female"),
+    ("form2_prior_deliveries_1240309_male", "Form II PRIOR cumulative deliveries 309 Male (prev month total)"),
+    ("form2_prior_deliveries_1240309_female", "Form II PRIOR cumulative deliveries 309 Female"),
+    ("form2_prior_deliveries_1240315_male", "Form II PRIOR cumulative deliveries 315 Male"),
+    ("form2_prior_deliveries_1240315_female", "Form II PRIOR cumulative deliveries 315 Female"),
+    ("form2_prior_screened_1240309_male", "Form II PRIOR cumulative screened 309 Male"),
+    ("form2_prior_screened_1240309_female", "Form II PRIOR cumulative screened 309 Female"),
+    ("form2_prior_screened_1240315_male", "Form II PRIOR cumulative screened 315 Male"),
+    ("form2_prior_screened_1240315_female", "Form II PRIOR cumulative screened 315 Female"),
     ("form2_identified_1240309", "Form II defects identified 309"),
     ("form2_identified_1240315", "Form II defects identified 315"),
     ("referral_confirmed", "Referral confirmed (all conditions)"),
@@ -8256,6 +8272,17 @@ def _rep_fill_excel(template_bytes, result, manual=None):
         ws["K11"] = manual.get("form1_deliveries_1240309_female", 0)
         ws["M11"] = manual.get("form1_deliveries_1240315_male", 0)
         ws["O11"] = manual.get("form1_deliveries_1240315_female", 0)
+        for _cell, _key, _cur in (
+                ("I14", "form1_prior_born_1240309_male", "I13"),
+                ("K14", "form1_prior_born_1240309_female", "K13"),
+                ("M14", "form1_prior_born_1240315_male", "M13"),
+                ("O14", "form1_prior_born_1240315_female", "O13"),
+                ("I15", "form1_prior_screened_1240309_male", "I13"),
+                ("K15", "form1_prior_screened_1240309_female", "K13"),
+                ("M15", "form1_prior_screened_1240315_male", "M13"),
+                ("O15", "form1_prior_screened_1240315_female", "O13")):
+            ws[_cell] = "={}+{}".format(
+                int(manual.get(_key, 0) or 0), _cur)
         ws["I16"] = manual.get("form1_identified_1240309", 0)
         ws["M16"] = manual.get("form1_identified_1240315", 0)
     if "Form_II" in wb.sheetnames:
@@ -8267,6 +8294,17 @@ def _rep_fill_excel(template_bytes, result, manual=None):
         ws["K9"] = manual.get("form2_deliveries_1240309_female", 0)
         ws["M9"] = manual.get("form2_deliveries_1240315_male", 0)
         ws["O9"] = manual.get("form2_deliveries_1240315_female", 0)
+        for _cell, _key, _cur in (
+                ("I12", "form2_prior_deliveries_1240309_male", "I11"),
+                ("K12", "form2_prior_deliveries_1240309_female", "K11"),
+                ("M12", "form2_prior_deliveries_1240315_male", "M11"),
+                ("O12", "form2_prior_deliveries_1240315_female", "O11"),
+                ("I13", "form2_prior_screened_1240309_male", "I11"),
+                ("K13", "form2_prior_screened_1240309_female", "K11"),
+                ("M13", "form2_prior_screened_1240315_male", "M11"),
+                ("O13", "form2_prior_screened_1240315_female", "O11")):
+            ws[_cell] = "={}+{}".format(
+                int(manual.get(_key, 0) or 0), _cur)
         ws["I14"] = manual.get("form2_identified_1240309", 0)
         ws["M14"] = manual.get("form2_identified_1240315", 0)
     # District summary sheet: rename NOV -> month abbr, manual rows.
